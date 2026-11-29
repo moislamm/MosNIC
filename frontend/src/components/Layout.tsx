@@ -337,7 +337,7 @@ export default function Layout() {
       >
         <div className={`border-b border-slate-200 py-4 dark:border-slate-800 ${navCollapsed ? 'px-0' : 'px-5'}`}>
           <div className={`flex items-center gap-2 ${navCollapsed ? 'justify-center' : ''}`}>
-            <img src="/app-icon.png" alt="Mo" title={navCollapsed ? "MosNIC — Mo's Network Intelligence Centre" : undefined} className="h-9 w-9 shrink-0 rounded-full object-cover ring-1 ring-slate-200 dark:ring-slate-700" />
+            <img src="/mo-icon.png" alt="Mo" title={navCollapsed ? "MosNIC — Mo's Network Intelligence Centre" : undefined} className="h-9 w-9 shrink-0 rounded-full object-cover ring-1 ring-slate-200 dark:ring-slate-700" />
             {!navCollapsed && (
               <div>
                 <p className="text-base font-bold leading-tight">MosNIC</p>
@@ -408,7 +408,7 @@ export default function Layout() {
             </svg>
           </button>
           <div className="flex min-w-0 flex-1 items-center gap-2">
-            <img src="/app-icon.png" alt="Mo" className="h-7 w-7 shrink-0 rounded-full object-cover lg:hidden" />
+            <img src="/mo-icon.png" alt="Mo" className="h-7 w-7 shrink-0 rounded-full object-cover lg:hidden" />
             <p className="truncate text-sm font-semibold">Network Operations Centre</p>
           </div>
           <button

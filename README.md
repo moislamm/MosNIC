@@ -1,5 +1,7 @@
 # MosNIC — Mo's Network Intelligence Centre
 
+<img src="frontend/public/mo-icon.png" alt="Mo" width="128" />
+
 MosNIC turns network scanning into a living inventory: discover the
 devices on your networks, map their open ports and services, check
 them for known vulnerabilities, score the posture of each device,

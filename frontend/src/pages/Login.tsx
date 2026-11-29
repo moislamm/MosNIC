@@ -83,7 +83,7 @@ export default function Login() {
     <div className="flex min-h-screen items-center justify-center bg-slate-100 px-4 dark:bg-slate-950">
       <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 shadow-lg dark:border-slate-800 dark:bg-slate-900">
         <div className="mb-6 text-center">
-          <img src="/app-icon.png" alt="Mo" className="mx-auto mb-3 h-12 w-12 rounded-full object-cover ring-1 ring-slate-200 dark:ring-slate-700" />
+          <img src="/mo-icon.png" alt="Mo" className="mx-auto mb-3 h-12 w-12 rounded-full object-cover ring-1 ring-slate-200 dark:ring-slate-700" />
           <h1 className="text-2xl font-bold">MosNIC</h1>
           <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">Mo's Network Intelligence Centre</p>
           {radiusEnabled && (
