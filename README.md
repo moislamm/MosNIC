@@ -106,7 +106,7 @@ pretending otherwise.
 ## Quickstart
 
 ```bash
-git clone https://github.com/<your-org>/mosnic.git mosnic   # placeholder URL — replace with the real repository URL
+git clone https://github.com/moislamm/MosNIC.git MosNIC
 cd mosnic
 ./install.sh
 ```
