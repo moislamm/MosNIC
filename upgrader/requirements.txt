@@ -1,0 +1,4 @@
+# No Python dependencies — the upgrader service is stdlib-only
+# (http.server, hmac, hashlib, json, subprocess). This file exists
+# only to document that fact; do not add packages here without
+# updating the image-size note in UPGRADER_CONTRACT.md section 8.

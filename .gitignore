@@ -1,0 +1,77 @@
+# MosNIC — .gitignore
+# Never commit secrets, real scan data, or personal information.
+
+# --- Secrets & local config (NEVER commit) -------------------------------
+.env
+.env.local
+.env.*.local
+!.env.example
+# Private audit file (staging copy only — must never be committed).
+AUDIT-PRIVATE.md
+
+# --- TLS certificates ----------------------------------------------------
+nginx/certs/
+
+# --- Backups, snapshots & release bundles --------------------------------
+backups/
+snapshots/
+releases/
+*.tar.gz
+*.sql.gz
+*.sql
+*.sqlite3
+*.db
+
+# --- Logs -----------------------------------------------------------------
+*.log
+logs/
+
+# --- Python ---------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+build/
+*.whl
+
+# --- Node / frontend ------------------------------------------------------
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/tsconfig.tsbuildinfo
+dist/
+build/
+.next/
+.nuxt/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+package-lock.json
+!frontend/package-lock.json
+
+# --- Build artefacts ------------------------------------------------------
+*.o
+*.so
+*.out
+*.tmp
+*.bak
+*.swp
+*~
+
+# --- OS / editor ----------------------------------------------------------
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.code-workspace
+.cache/
+
+# --- Docker ---------------------------------------------------------------
+.docker/

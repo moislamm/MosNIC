@@ -1,0 +1,14 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root { color-scheme: light; --mosnic-tooltip-bg: #ffffff; --mosnic-tooltip-border: #cbd5e1; --mosnic-tooltip-text: #0f172a; }
+.dark { color-scheme: dark; --mosnic-tooltip-bg: #1e293b; --mosnic-tooltip-border: #475569; --mosnic-tooltip-text: #f1f5f9; }
+
+body { @apply bg-slate-100 text-slate-900 dark:bg-slate-950 dark:text-slate-100 antialiased; }
+
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { @apply bg-slate-300 dark:bg-slate-700 rounded-full; }
+::-webkit-scrollbar-track { background: transparent; }
+
+.terminal-scroll::-webkit-scrollbar-thumb { @apply bg-slate-600; }

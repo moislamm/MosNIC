@@ -1,0 +1,21 @@
+# MosNIC — .dockerignore
+# Keeps build contexts small (server disk is tight: ~4.3G free)
+# and secrets / local junk out of images.
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+backups/
+*.log
+__pycache__/
+*.pyc
+.pytest_cache/
+node_modules/
+dist/
+.venv/
+venv/
+*.md
+docs/
+scripts/
+nginx/

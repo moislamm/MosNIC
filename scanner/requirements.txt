@@ -1,0 +1,3 @@
+# Scanner shares the backend requirements (same code, nmap via apt).
+# See ../backend/requirements.txt — kept in sync: redis==6.4.0, packaging==26.4.
+-r ../backend/requirements.txt

@@ -1,0 +1,204 @@
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { api, setToken as storeToken, getToken } from '../api/client'
+import type { Role } from '../api/types'
+import { displayRoleName, permissionsForRoleName } from '../api/permissions'
+
+/**
+ * /auth/me shape (RBAC contract): the logged-in user including
+ * `role: {id, name, description, is_builtin}` and `permissions: string[]`.
+ * Older backends return `role` as a plain string and no permissions list;
+ * those are normalised here so the UI keeps working either way.
+ */
+export interface Me {
+  username: string
+  email?: string | null
+  role: string | Role | null
+  role_id?: string | number | null
+  permissions?: string[]
+}
+
+interface AuthState {
+  token: string | null
+  user: Me | null
+  isAuthenticated: boolean
+  /** True while /auth/me has not resolved yet (or the user is logged out).
+   *  Route guards wait for this before deciding access, so a slow /me
+   *  never flashes a "no access" panel. */
+  meLoaded: boolean
+  /** The user's role object (null when /me has not loaded or the backend
+   *  only sent a role name). */
+  role: Role | null
+  /** Display name of the role (legacy names mapped: admin -> superadmin,
+   *  network_admin -> senior, readonly -> junior). */
+  roleName: string
+  /** Permission keys from /auth/me — the single source of truth for
+   *  gating. Falls back to the role's default set when the backend
+   *  returns no permissions list (old backend). */
+  permissions: string[]
+  hasPermission: (key: string) => boolean
+  /** Back-compat: true for superadmin (and the legacy 'admin' name).
+   *  New code should use hasPermission() instead. */
+  isAdmin: boolean
+  login: (username: string, password: string) => Promise<LoginResult>
+  /** Second login step: exchange a totp_token + 6-digit code (or a
+   *  backup code) for a JWT. Used by the Login page after login()
+   *  reports totpRequired. */
+  completeTotpLogin: (totpToken: string, code: string) => Promise<void>
+  logout: () => void
+  refreshMe: () => Promise<void>
+}
+
+/** What login() returns. A plain login resolves with
+ *  {totpRequired: false} and stores the JWT. A TOTP user resolves
+ *  with {totpRequired: true, totpToken} and NO stored token — the
+ *  caller must show the code step and call completeTotpLogin().
+ *  totpSetupRequired means the user's role requires TOTP but it is
+ *  not enabled yet: the token authorises setup instead of login. */
+export interface LoginResult {
+  totpRequired: boolean
+  totpSetupRequired?: boolean
+  totpToken?: string
+}
+
+const AuthContext = createContext<AuthState | null>(null)
+
+function roleNameOf(me: Me | null): string {
+  if (!me) return ''
+  if (me.role && typeof me.role === 'object') return me.role.name || ''
+  if (typeof me.role === 'string') return displayRoleName(me.role)
+  return ''
+}
+
+function permissionsOf(me: Me | null): string[] {
+  if (!me) return []
+  if (Array.isArray(me.permissions) && me.permissions.length > 0) return me.permissions
+  if (me.role && typeof me.role === 'object' && Array.isArray(me.role.permissions) && me.role.permissions.length > 0) {
+    return me.role.permissions
+  }
+  const name = typeof me.role === 'string' ? me.role : me.role?.name
+  return permissionsForRoleName(name)
+}
+
+function roleObjectOf(me: Me | null): Role | null {
+  if (!me || !me.role || typeof me.role !== 'object') return null
+  const r = me.role
+  return {
+    id: r.id,
+    name: r.name,
+    description: r.description ?? null,
+    is_builtin: r.is_builtin ?? false,
+    permissions: Array.isArray(r.permissions) ? r.permissions : [],
+  }
+}
+
+export function AuthProvider({ children }: { children: ReactNode }) {
+  const [token, setTokenState] = useState<string | null>(() => getToken())
+  const [user, setUser] = useState<Me | null>(null)
+  const [meLoaded, setMeLoaded] = useState(false)
+
+  const refreshMe = useCallback(async () => {
+    if (!getToken()) {
+      setUser(null)
+      setMeLoaded(true)
+      return
+    }
+    try {
+      const me = await api.get<Me>('/auth/me')
+      setUser(me)
+    } catch {
+      setUser(null)
+    } finally {
+      setMeLoaded(true)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (token) {
+      setMeLoaded(false)
+      refreshMe()
+    } else {
+      setUser(null)
+      setMeLoaded(true)
+    }
+  }, [token, refreshMe])
+
+  async function login(username: string, password: string): Promise<LoginResult> {
+    const form = new URLSearchParams()
+    form.append('username', username)
+    form.append('password', password)
+    const res = await api.postForm<{
+      access_token?: string
+      totp_required?: boolean
+      totp_setup_required?: boolean
+      totp_token?: string
+    }>('/auth/login', form)
+    if (res.totp_required) {
+      // Password was correct, but the second factor is still needed
+      // (or, when totp_setup_required, TOTP setup is). No JWT stored.
+      return {
+        totpRequired: true,
+        totpSetupRequired: res.totp_setup_required === true,
+        totpToken: res.totp_token,
+      }
+    }
+    if (!res.access_token) throw new Error('Sign-in failed: no token returned')
+    storeToken(res.access_token)
+    setTokenState(res.access_token)
+    return { totpRequired: false }
+  }
+
+  async function completeTotpLogin(totpToken: string, code: string) {
+    const res = await api.post<{ access_token: string }>('/auth/login/totp', {
+      totp_token: totpToken,
+      code: code.trim(),
+    })
+    storeToken(res.access_token)
+    setTokenState(res.access_token)
+  }
+
+  function logout() {
+    storeToken(null)
+    setTokenState(null)
+    setUser(null)
+    setMeLoaded(true)
+  }
+
+  const role = useMemo(() => roleObjectOf(user), [user])
+  const roleName = useMemo(() => roleNameOf(user), [user])
+  const permissions = useMemo(() => permissionsOf(user), [user])
+  const hasPermission = useCallback((key: string) => permissions.includes(key), [permissions])
+
+  return (
+    <AuthContext.Provider
+      value={{
+        token,
+        user,
+        isAuthenticated: !!token,
+        meLoaded,
+        role,
+        roleName,
+        permissions,
+        hasPermission,
+        isAdmin: roleName === 'superadmin',
+        login,
+        completeTotpLogin,
+        logout,
+        refreshMe,
+      }}
+    >
+      {children}
+    </AuthContext.Provider>
+  )
+}
+
+export function useAuth(): AuthState {
+  const ctx = useContext(AuthContext)
+  if (!ctx) throw new Error('useAuth must be used inside AuthProvider')
+  return ctx
+}
+
+/** Permissions anywhere in the app: `const { hasPermission } = usePermissions()`. */
+export function usePermissions(): Pick<AuthState, 'permissions' | 'hasPermission' | 'role' | 'roleName' | 'meLoaded'> {
+  const { permissions, hasPermission, role, roleName, meLoaded } = useAuth()
+  return { permissions, hasPermission, role, roleName, meLoaded }
+}

@@ -1,0 +1,134 @@
+"""MosNIC FastAPI application — Mo's Network Intelligence Centre.
+
+Mounts /api/v1, CORS, /health, OpenAPI at /docs. On startup creates tables
+(Alembic is the migration path; create_all is the first-run fallback) and
+seeds the 8 built-in scan profiles. Rate limiting (slowapi) on auth + scan
+start; secure-headers middleware; JSON-ish stdout logging.
+"""
+from __future__ import annotations
+
+import logging
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from .config import get_settings
+from .database import Base, SessionLocal, engine
+from .permissions import ensure_builtin_roles
+from .ratelimit import limiter
+from .services.seed import seed_asset_classes, seed_profiles
+
+settings = get_settings()
+logging.basicConfig(level=logging.INFO, format='{"time":"%(asctime)s","level":"%(levelname)s","msg":"%(message)s"}')
+logger = logging.getLogger("mosnic")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    Base.metadata.create_all(bind=engine)
+    db = SessionLocal()
+    try:
+        # RBAC (roles coordinator's design — see permissions.py):
+        # seed the four built-in roles so role lookups by name work on
+        # a fresh install (create_all path, before any migration runs).
+        ensure_builtin_roles(db)
+        n = seed_profiles(db)
+        if n:
+            logger.info("Seeded %d built-in scan profiles", n)
+        n_classes = seed_asset_classes(db)
+        if n_classes:
+            logger.info("Seeded %d default asset classes", n_classes)
+    finally:
+        db.close()
+    yield
+
+
+app = FastAPI(title="MosNIC", version=settings.APP_VERSION,
+              description="Mo's Network Intelligence Centre",
+              lifespan=lifespan)
+app.state.limiter = limiter
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origins_list,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.middleware("http")
+async def secure_headers(request: Request, call_next):
+    resp = await call_next(request)
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["X-XSS-Protection"] = "1; mode=block"
+    return resp
+
+
+# Rate limits are applied per-route in the routers via @limiter.limit;
+# the limiter instance is registered here so slowapi works app-wide.
+from slowapi.errors import RateLimitExceeded  # noqa: E402
+from slowapi.middleware import SlowAPIMiddleware  # noqa: E402
+from fastapi.responses import JSONResponse  # noqa: E402
+
+app.add_middleware(SlowAPIMiddleware)
+
+
+@app.exception_handler(RateLimitExceeded)
+async def _rate_limit_handler(request: Request, exc: RateLimitExceeded):
+    return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded"})
+
+
+from .api.v1 import (  # noqa: E402
+    api_keys, auth, branding, classification, dashboard, devices, exposure, findings, health, inventory_views, logs, my_settings, netbox, notifications, ports, posture,
+    profiles, reports, roles, scheduled_reports, schedules, scans, seed_discovery, settings as settings_router, setup, system,
+    target_presets, timeline, topology, upgrades, users, vuln_updates, watchlist, webhooks,
+)
+from .websocket import router as ws_router  # noqa: E402
+
+app.include_router(health.router, prefix="/api/v1", tags=["health"])
+app.include_router(setup.router, prefix="/api/v1", tags=["setup"])
+app.include_router(auth.router, prefix="/api/v1", tags=["auth"])
+app.include_router(dashboard.router, prefix="/api/v1", tags=["dashboard"])
+app.include_router(classification.router, prefix="/api/v1", tags=["classification"])
+app.include_router(scans.router, prefix="/api/v1", tags=["scans"])
+app.include_router(watchlist.router, prefix="/api/v1", tags=["watchlist"])
+app.include_router(findings.router, prefix="/api/v1", tags=["findings"])
+app.include_router(exposure.router, prefix="/api/v1", tags=["exposure"])
+app.include_router(devices.router, prefix="/api/v1", tags=["devices"])
+app.include_router(seed_discovery.router, prefix="/api/v1", tags=["seed-discovery"])
+app.include_router(inventory_views.router, prefix="/api/v1", tags=["inventory-views"])
+app.include_router(posture.router, prefix="/api/v1", tags=["posture"])
+app.include_router(topology.router, prefix="/api/v1", tags=["topology"])
+app.include_router(ports.router, prefix="/api/v1", tags=["ports"])
+app.include_router(profiles.router, prefix="/api/v1", tags=["profiles"])
+app.include_router(schedules.router, prefix="/api/v1", tags=["schedules"])
+app.include_router(target_presets.router, prefix="/api/v1", tags=["target-presets"])
+app.include_router(reports.router, prefix="/api/v1", tags=["reports"])
+app.include_router(branding.router, prefix="/api/v1", tags=["branding"])
+app.include_router(scheduled_reports.router, prefix="/api/v1", tags=["scheduled_reports"])
+app.include_router(api_keys.router, prefix="/api/v1", tags=["api_keys"])
+app.include_router(webhooks.router, prefix="/api/v1", tags=["webhooks"])
+app.include_router(users.router, prefix="/api/v1", tags=["users"])
+app.include_router(roles.router, prefix="/api/v1", tags=["roles"])
+app.include_router(logs.router, prefix="/api/v1", tags=["logs"])
+app.include_router(settings_router.router, prefix="/api/v1", tags=["settings"])
+app.include_router(system.router, prefix="/api/v1", tags=["system"])
+app.include_router(upgrades.router, prefix="/api/v1", tags=["upgrades"])
+app.include_router(vuln_updates.router, prefix="/api/v1", tags=["vuln_updates"])
+app.include_router(notifications.router, prefix="/api/v1", tags=["notifications"])
+app.include_router(netbox.router, prefix="/api/v1", tags=["netbox"])
+app.include_router(my_settings.router, prefix="/api/v1", tags=["my_settings"])
+app.include_router(timeline.router, prefix="/api/v1", tags=["timeline"])
+app.include_router(ws_router, tags=["websocket"])
+
+
+@app.get("/")
+def root():
+    return {"app": "MosNIC", "version": settings.APP_VERSION, "docs": "/docs"}
+
+
+@app.get("/health")
+def health_root():
+    return {"status": "ok"}

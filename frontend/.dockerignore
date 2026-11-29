@@ -1,0 +1,3 @@
+# Frontend build context is ./frontend — keep node_modules/dist out of it.
+node_modules/
+dist/

@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE nmaprun>
+<nmaprun scanner="nmap" args="nmap -oX - -sV -O 192.168.1.0/30" start="1793000000" version="7.94" xmloutputversion="1.05">
+<scaninfo type="syn" protocol="tcp" numservices="1000" services="1-1000"/>
+<host starttime="1793000000" endtime="1793000001">
+<status state="up" reason="arp-response" reason_ttl="0"/>
+<address addr="192.168.1.1" addrtype="ipv4"/>
+<address addr="AA:BB:CC:DD:EE:01" addrtype="mac" vendor="Test Vendor Inc"/>
+<hostnames><hostname name="router.local" type="PTR"/></hostnames>
+<ports>
+<port protocol="tcp" portid="22"><state state="open" reason="syn-ack" reason_ttl="64"/><service name="ssh" product="OpenSSH" version="8.9p1" extrainfo="Ubuntu" method="probed" conf="10"/></port>
+<port protocol="tcp" portid="80"><state state="open" reason="syn-ack" reason_ttl="64"/><service name="http" product="nginx" version="1.18.0" method="probed" conf="10"/><script id="http-title" output="Welcome"/></port>
+<port protocol="tcp" portid="443"><state state="closed" reason="reset" reason_ttl="64"/><service name="https" method="table" conf="3"/></port>
+</ports>
+<os><osmatch name="Linux 5.15" accuracy="95" line="1"/></os>
+</host>
+<host starttime="1793000000" endtime="1793000001">
+<status state="up" reason="arp-response" reason_ttl="0"/>
+<address addr="192.168.1.2" addrtype="ipv4"/>
+<hostnames><hostname name="printer.local" type="PTR"/></hostnames>
+<ports>
+<port protocol="tcp" portid="9100"><state state="open" reason="syn-ack" reason_ttl="64"/><service name="jetdirect" method="table" conf="3"/></port>
+</ports>
+</host>
+<host starttime="1793000000" endtime="1793000001">
+<status state="down" reason="no-response" reason_ttl="0"/>
+<address addr="192.168.1.3" addrtype="ipv4"/>
+</host>
+<runstats><finished time="1793000001" timestr="Fri Nov 27 00:00:01 2026" elapsed="1.00" summary="Nmap done at Fri Nov 27 00:00:01 2026; 3 IP addresses (2 hosts up) scanned in 1.00 seconds" exit="success"/><hosts up="2" down="1" total="3"/></runstats>
+</nmaprun>

@@ -1,0 +1,232 @@
+"""Per-user settings (Alembic 0025).
+
+The global ``settings`` table stays system-level (superadmin-only):
+SMTP server config, the Telegram bot token, scanning scope, RADIUS,
+roles, backups/updates. This module is the per-user counterpart: one
+``user_settings`` row per (user, key), readable/writable only by that
+user — see api/v1/my_settings.py, which enforces ownership (even a
+superadmin gets 403 on another user's rows).
+
+Keys and defaults (effective value = stored row, else the default
+below; report_email defaults to the user's own account email):
+  telegram_chat_id        "" — the user's own Telegram chat id; the
+                          bot token is the SYSTEM setting
+                          telegram_bot_token, never per-user.
+  telegram_enabled        "true" — per-user Telegram kill-switch.
+  notifications_enabled   "true" — per-user kill-switch; when false,
+                          the dispatcher skips that user's rows.
+  report_email            "" (= user's account email) — default
+                          recipient for the user's scheduled reports.
+  report_default_tier     "senior" — default tier for reports the
+                          user schedules (executive|senior|junior).
+  report_default_sections "[]" — JSON list of report section names
+                          (services.reports.ALL_SECTIONS); [] = the
+                          type+tier defaults.
+  netbox_url              "" — the user's own NetBox base URL.
+  netbox_token            "" — the user's own NetBox API token.
+                          SECRET: same pattern as the global
+                          smtp_password / radius_secret / netbox_token
+                          — stored as-is, never returned by GET
+                          (shown as "********"), PUT keeps the stored
+                          value when sent the mask or "".
+
+Resolution order for NetBox (services/netbox.load_netbox_config):
+per-user rows > global settings rows > env vars. The global rows are
+the system default for users who never connected their own NetBox.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+
+from sqlalchemy.orm import Session
+
+from ..models import Setting, UserSetting
+
+MASKED_SECRET = "********"
+
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+# Report tiers / sections are validated against the report service's
+# own vocabularies so a per-user default can never name a tier or
+# section the generator does not understand.
+REPORT_TIERS = ("executive", "senior", "junior")
+
+USER_SETTING_KEYS = (
+    "telegram_chat_id",
+    "telegram_enabled",
+    "notifications_enabled",
+    "report_email",
+    "report_default_tier",
+    "report_default_sections",
+    "netbox_url",
+    "netbox_token",
+)
+
+# Secrets among the per-user keys: never returned by GET, kept on a
+# masked/empty PUT (same convention as the global secrets).
+SECRET_KEYS = frozenset({"netbox_token"})
+
+
+def _default(key: str, user=None) -> str:
+    if key == "telegram_enabled":
+        return "true"
+    if key == "notifications_enabled":
+        return "true"
+    if key == "report_email":
+        return (getattr(user, "email", None) or "") if user is not None else ""
+    if key == "report_default_tier":
+        return "senior"
+    if key == "report_default_sections":
+        return "[]"
+    return ""
+
+
+def get_user_setting(db: Session | None, user_id, key: str, user=None) -> str:
+    """Effective value for one per-user key: stored row, else default."""
+    if db is not None and user_id is not None:
+        try:
+            row = (db.query(UserSetting)
+                   .filter(UserSetting.user_id == user_id,
+                           UserSetting.key == key).first())
+            if row is not None and row.value is not None:
+                return row.value
+        except Exception:
+            pass
+    return _default(key, user)
+
+
+def get_user_settings(db: Session | None, user) -> dict:
+    """All per-user keys for `user`, defaults merged over stored rows.
+    Secrets are returned masked (or "" when nothing is stored)."""
+    out = {k: _default(k, user) for k in USER_SETTING_KEYS}
+    if db is not None and user is not None:
+        try:
+            rows = (db.query(UserSetting)
+                    .filter(UserSetting.user_id == user.id).all())
+            for r in rows:
+                if r.key in out and r.value is not None:
+                    out[r.key] = r.value
+        except Exception:
+            pass
+    for k in SECRET_KEYS:
+        out[k] = MASKED_SECRET if out.get(k) else ""
+    return out
+
+
+def load_telegram_bot_token(db: Session | None = None) -> str:
+    """The SYSTEM Telegram bot token: settings row telegram_bot_token,
+    env TELEGRAM_BOT_TOKEN as fallback. Per-user rows never hold a bot
+    token (the API rejects one in a notification row's config)."""
+    if db is not None:
+        try:
+            row = (db.query(Setting)
+                   .filter(Setting.key == "telegram_bot_token").first())
+            if row is not None and row.value:
+                return row.value
+        except Exception:
+            pass
+    return (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+
+
+def resolve_telegram(db: Session | None, config: dict | None,
+                     user_id=None) -> tuple[str | None, str | None]:
+    """(bot_token, chat_id) for a Telegram delivery.
+
+    Token: a real (unmasked) bot_token in the row's config — legacy
+    rows written before 0025 still carry one — else the system bot
+    token. Chat: the row's config chat_id, else the row owner's
+    per-user telegram_chat_id. Either may be None (caller skips).
+    """
+    cfg = config or {}
+    token = cfg.get("bot_token")
+    if not token or token == MASKED_SECRET:
+        token = None
+    if not token:
+        token = load_telegram_bot_token(db) or None
+    chat = cfg.get("chat_id") or None
+    if not chat and user_id is not None:
+        chat = get_user_setting(db, user_id, "telegram_chat_id") or None
+    return token, (str(chat) if chat is not None else None)
+
+
+def validate_user_setting(key: str, value, user=None) -> str:
+    """Validate one per-user value; returns the canonical string to
+    store. Raises ValueError on any bad value (the API turns it into
+    a 400)."""
+    if key not in USER_SETTING_KEYS:
+        raise ValueError(f"Unknown per-user setting: {key!r}")
+    if key in ("telegram_enabled", "notifications_enabled"):
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if str(value).lower() in ("true", "false"):
+            return str(value).lower()
+        raise ValueError(f"{key} must be true or false")
+    if key == "telegram_chat_id":
+        chat = str(value or "").strip()
+        if len(chat) > 64:
+            raise ValueError("telegram_chat_id is too long")
+        if chat and not re.fullmatch(r"[+-]?\d+", chat):
+            raise ValueError("telegram_chat_id must be a numeric chat id "
+                             "(e.g. 1537591525 or -1001234567890)")
+        return chat
+    if key == "report_email":
+        addr = str(value or "").strip()
+        if not addr:
+            return ""
+        if len(addr) > 255 or not _EMAIL_RE.match(addr):
+            raise ValueError("report_email must be a valid email address")
+        return addr
+    if key == "report_default_tier":
+        tier = str(value or "").strip().lower()
+        if tier not in REPORT_TIERS:
+            raise ValueError("report_default_tier must be executive, senior or junior")
+        return tier
+    if key == "report_default_sections":
+        if isinstance(value, (list, tuple)):
+            sections = [str(s).strip() for s in value if str(s).strip()]
+        elif isinstance(value, str):
+            try:
+                parsed = json.loads(value) if value.strip() else []
+            except ValueError:
+                raise ValueError("report_default_sections must be a JSON list of section names")
+            if not isinstance(parsed, list):
+                raise ValueError("report_default_sections must be a JSON list of section names")
+            sections = [str(s).strip() for s in parsed if str(s).strip()]
+        else:
+            raise ValueError("report_default_sections must be a JSON list of section names")
+        # Late import: the report service is the authority on section
+        # names; an unknown name is a 400, never silently dropped.
+        from .reports import ALL_SECTIONS
+        bad = sorted(set(sections) - set(ALL_SECTIONS))
+        if bad:
+            raise ValueError(f"report_default_sections: unknown section(s) {bad} "
+                             f"(valid: {', '.join(ALL_SECTIONS)})")
+        if len(sections) > len(ALL_SECTIONS):
+            raise ValueError("report_default_sections has too many entries")
+        return json.dumps(sections, sort_keys=True)
+    if key == "netbox_url":
+        url = str(value or "").strip().rstrip("/")
+        if not url:
+            return ""
+        if len(url) > 255:
+            raise ValueError("netbox_url is too long")
+        if not url.startswith(("http://", "https://")):
+            raise ValueError("netbox_url must start with http:// or https://")
+        return url
+    if key == "netbox_token":
+        token = str(value or "")
+        if len(token) > 512:
+            raise ValueError("netbox_token is too long")
+        return token
+    raise ValueError(f"Unknown per-user setting: {key!r}")
+
+
+def report_email_for(db: Session | None, user) -> str:
+    """The default report recipient for `user`: their per-user
+    report_email, else their account email, else ""."""
+    if user is None:
+        return ""
+    email = get_user_setting(db, user.id, "report_email", user=user)
+    return email or (getattr(user, "email", None) or "")
