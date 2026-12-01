@@ -35,6 +35,33 @@ const TIERS = [
 
 const WEEKDAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
 
+/** The nine 1.10.0 engines (backend/app/engines.py). masscan/zmap runs
+ *  live on the scans table; the other seven have their own run lists. */
+const ENGINES = [
+  { value: 'harvester', label: 'theHarvester' },
+  { value: 'masscan', label: 'Masscan' },
+  { value: 'amass', label: 'Amass' },
+  { value: 'whatweb', label: 'WhatWeb' },
+  { value: 'nikto', label: 'Nikto' },
+  { value: 'gobuster', label: 'Gobuster' },
+  { value: 'ffuf', label: 'ffuf' },
+  { value: 'snmp', label: 'SNMP' },
+  { value: 'zmap', label: 'ZMap' },
+] as const
+
+const SCAN_ENGINES = ['masscan', 'zmap']
+
+interface EngineRunOption {
+  id: string
+  target: string
+  status: string
+  created_at?: string | null
+}
+
+function engineLabel(slug?: string | null): string {
+  return ENGINES.find((e) => e.value === slug)?.label ?? slug ?? ''
+}
+
 function scheduleText(r: ScheduledReport): string {
   if (r.schedule_type === 'weekly') {
     const day = r.day_of_week !== null && r.day_of_week !== undefined ? WEEKDAYS[r.day_of_week] : '?'
@@ -55,6 +82,13 @@ export default function ScheduledReports() {
   const [dayOfMonth, setDayOfMonth] = useState(1)
   const [recipients, setRecipients] = useState('')
   const [format, setFormat] = useState('pdf')
+  // Engine scope (1.10.1, optional): one engine run whose results
+  // the scheduled report covers on every send. Blank = whole
+  // inventory, as before.
+  const [engine, setEngine] = useState('')
+  const [engineRunId, setEngineRunId] = useState('')
+  const [engineRuns, setEngineRuns] = useState<EngineRunOption[]>([])
+  const [engineRunsLoading, setEngineRunsLoading] = useState(false)
   const [busy, setBusy] = useState(false)
   const [sending, setSending] = useState<string | null>(null)
   const [deleting, setDeleting] = useState<ScheduledReport | null>(null)
@@ -94,8 +128,38 @@ export default function ScheduledReports() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  async function loadDeliveries(id: string) {
-    setDeliveriesLoading(true)
+  // Engine run list for the chosen engine (1.10.1). Scan-engines
+  // are read from the scans list; table engines from their own run
+  // list. A disabled engine 403s — the picker then shows no runs.
+  useEffect(() => {
+    if (!engine) {
+      setEngineRuns([])
+      return
+    }
+    setEngineRunsLoading(true)
+    const url = SCAN_ENGINES.includes(engine)
+      ? `/scans?scan_type=${engine}&skip=0&limit=500`
+      : `/${engine}/runs?skip=0&limit=500`
+    api
+      .get(url)
+      .then((d) => {
+        const list = asArray<Record<string, unknown>>(d)
+        const rows: EngineRunOption[] = list.map((x) => ({
+          id: String(x.id),
+          target: Array.isArray(x.targets)
+            ? (x.targets as unknown[]).join(', ')
+            : String(x.target ?? ''),
+          status: String(x.status ?? ''),
+          created_at: (x.created_at as string | null) ?? null,
+        }))
+        rows.sort((a, b) => String(b.created_at ?? '').localeCompare(String(a.created_at ?? '')))
+        setEngineRuns(rows)
+      })
+      .catch(() => setEngineRuns([]))
+      .finally(() => setEngineRunsLoading(false))
+  }, [engine])
+
+  async function loadDeliveries(id: string) {    setDeliveriesLoading(true)
     try {
       const rows = await api.listReportDeliveries(id)
       setDeliveries((prev) => ({ ...prev, [id]: asArray<ReportDelivery>(rows) }))
@@ -123,6 +187,10 @@ export default function ScheduledReports() {
       push('error', 'Give the scheduled report a name.')
       return
     }
+    if (engine && !engineRunId) {
+      push('error', 'Pick the engine run this scheduled report should cover — or clear the engine.')
+      return
+    }
     // No recipients typed: the backend uses the caller's own report
     // email (My settings) instead of erroring.
     setBusy(true)
@@ -136,10 +204,13 @@ export default function ScheduledReports() {
         day_of_month: scheduleType === 'monthly' ? dayOfMonth : null,
         recipients: list,
         format,
+        ...(engine ? { engine, engine_run_id: engineRunId } : {}),
       })
       push('success', 'Scheduled report created')
       setName('')
       setRecipients('')
+      setEngine('')
+      setEngineRunId('')
       load()
     } catch (err) {
       push('error', getErrorMessage(err))
@@ -257,6 +328,39 @@ export default function ScheduledReports() {
                   <option value="csv">CSV</option>
                 </select>
               </Field>
+              <Field label="Engine run (optional)" htmlFor="sr-engine" hint="Cover one engine run instead of the whole inventory. The scheduled report generates that run's results on every send.">
+                <select
+                  id="sr-engine"
+                  className={inputCls}
+                  value={engine}
+                  onChange={(e) => {
+                    setEngine(e.target.value)
+                    setEngineRunId('')
+                  }}
+                >
+                  <option value="">Whole inventory (no engine)</option>
+                  {ENGINES.map((en) => (
+                    <option key={en.value} value={en.value}>{en.label}</option>
+                  ))}
+                </select>
+              </Field>
+              {engine && (
+                <Field
+                  label="Engine run"
+                  htmlFor="sr-engine-run"
+                  hint={engineRunsLoading ? 'Loading runs…' : engineRuns.length === 0 ? 'No runs found yet — run this engine first (or enable it in Settings).' : undefined}
+                >
+                  <select id="sr-engine-run" className={inputCls} value={engineRunId} onChange={(e) => setEngineRunId(e.target.value)}>
+                    <option value="">Choose a run…</option>
+                    {engineRuns.map((run) => (
+                      <option key={run.id} value={run.id}>
+                        {run.target}
+                        {run.created_at ? ` — ${new Date(run.created_at).toLocaleDateString()}` : ''} ({run.status})
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+              )}
               <Button type="submit" disabled={busy} className="w-full">
                 {busy ? 'Creating…' : 'Create scheduled report'}
               </Button>
@@ -310,6 +414,7 @@ export default function ScheduledReports() {
                             <td className="px-4 py-3">{scheduleText(r)}</td>
                             <td className="px-4 py-3">
                               {r.report_type} · {r.tier} · {String(r.format).toUpperCase()}
+                              {r.engine && <span className="block text-xs text-slate-500">{engineLabel(r.engine)} run</span>}
                             </td>
                             <td className="px-4 py-3 text-xs">{r.recipients.join(', ')}</td>
                             <td className="px-4 py-3 text-xs text-slate-500">{r.last_run ? formatDateTime(r.last_run) : 'Never'}</td>

@@ -67,9 +67,9 @@ export function Button({
   )
 }
 
-export function Card({ className = '', children }: { className?: string; children: ReactNode }) {
+export function Card({ className = '', children, id }: { className?: string; children: ReactNode; id?: string }) {
   return (
-    <div className={`rounded-xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900 ${className}`}>
+    <div id={id} className={`rounded-xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900 ${className}`}>
       {children}
     </div>
   )
@@ -112,9 +112,9 @@ export function statusColor(status: string): keyof typeof badgeStyles {
   return 'blue'
 }
 
-export function Field({ label, hint, children, htmlFor }: { label: string; hint?: string; children: ReactNode; htmlFor?: string }) {
+export function Field({ label, hint, children, htmlFor, dense }: { label: string; hint?: string; children: ReactNode; htmlFor?: string; dense?: boolean }) {
   return (
-    <div className="mb-4">
+    <div className={dense ? 'mb-3' : 'mb-4'}>
       <label htmlFor={htmlFor} className="mb-1 block text-sm font-medium text-slate-700 dark:text-slate-300">
         {label}
       </label>
@@ -126,6 +126,15 @@ export function Field({ label, hint, children, htmlFor }: { label: string; hint?
 
 export const inputCls =
   'w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-teal-500 focus:outline-none focus:ring-2 focus:ring-teal-500/30 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100'
+
+/** inputCls WITHOUT w-full, for selects that must size to their
+ *  longest option (1.17.14: `${inputCls} w-auto` does NOT reliably
+ *  beat w-full in the built CSS — w-full won, so the widget size
+ *  select filled its container and pushed the rename pencil onto a
+ *  second line, making every non-KPI row 81px tall instead of ~40px).
+ *  Use this wherever a select needs auto width. */
+export const selectAutoCls =
+  'w-auto rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 focus:border-teal-500 focus:outline-none focus:ring-2 focus:ring-teal-500/30 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100'
 
 export function Spinner({ className = '' }: { className?: string }) {
   return (

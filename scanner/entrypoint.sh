@@ -31,4 +31,19 @@ else
     echo "[entrypoint] NUCLEI_UPDATE_TEMPLATES=false — skipping template update."
 fi
 
+# 1.10.0 engine version probes (best-effort, never fatal — the
+# container must still start if a probe is noisy; a missing binary
+# fails loudly at run time instead, naming the Dockerfile).
+# masscan --version exits 1 (upstream quirk) and onesixtyone -h
+# exits non-zero, so both are probed tolerantly.
+for _bin in theHarvester amass whatweb nikto gobuster ffuf snmpwalk zmap; do
+    if command -v "$_bin" >/dev/null 2>&1; then
+        echo "[entrypoint] engine present: $_bin"
+    else
+        echo "[entrypoint] WARNING: engine binary missing: $_bin (rebuild the scanner image)"
+    fi
+done
+command -v masscan >/dev/null 2>&1 && echo "[entrypoint] engine present: masscan" || echo "[entrypoint] WARNING: engine binary missing: masscan (rebuild the scanner image)"
+command -v onesixtyone >/dev/null 2>&1 && echo "[entrypoint] engine present: onesixtyone" || echo "[entrypoint] WARNING: engine binary missing: onesixtyone (rebuild the scanner image)"
+
 exec "$@"

@@ -6,7 +6,7 @@ Live reproduction (2026-11-28, 23 devices): the old PDF
   (0 of 23 IPs in the extracted text) and hostnames were clipped
   ("ostname");
 * hard-sliced the Ports cell to 120 chars (``r["ports"][:120]``), dropping
-  e.g. ports 8081/8200/9000 on 192.168.11.254 (184-char ports string);
+  e.g. ports 8081/8200/9000 on 192.168.6.254 (184-char ports string);
 * used raw-string cells that never wrap, so over-long values overflowed
   their column instead of flowing to the next line;
 * had no page numbers.
@@ -28,7 +28,7 @@ pdfinfo = shutil.which("pdfinfo")
 needs_tools = pytest.mark.skipif(not pdftotext or not pdfinfo,
                                  reason="pdftotext/pdfinfo not available")
 
-# The exact 11-port string from live device 192.168.11.254 (184 chars) —
+# The exact 11-port string from live device 192.168.6.254 (184 chars) —
 # the old code cut it to 120 chars, losing 8081/8200/9000.
 LIVE_254_PORTS = (
     "21/tcp ftp, 22/tcp ssh, 80/tcp http, 111/tcp rpcbind, 443/tcp https, "
@@ -89,21 +89,21 @@ def _present(needle, text):
 @needs_tools
 def test_pdf_contains_every_ip_hostname_and_port(client, auth_headers):
     _seed([
-        ("192.168.11.254", None, None,
+        ("192.168.6.254", None, None,
          [(21, "ftp"), (22, "ssh"), (80, "http"), (111, "rpcbind"), (443, "https"),
           (4443, "pharos"), (8000, "http-alt"), (8010, "xmpp"),
           (8081, "blackice-icecap"), (8200, "trivnet1"), (9000, "cslistener")]),
-        ("192.168.11.60", "nas & backup <unit>", None,
+        ("192.168.6.60", "nas & backup <unit>", None,
          [(21, "ftp"), (22, "ssh"), (23, "telnet"), (80, "http"), (111, "rpcbind"),
           (445, "microsoft-ds"), (2049, "nfs"), (8001, "vcom-tunnel"),
           (8002, "teradataordbms")]),
-        ("192.168.11.62", "very-long-hostname-number-062.corp.example", "Linux 5.4 - 5.10",
+        ("192.168.6.62", "very-long-hostname-number-062.corp.example", "Linux 5.4 - 5.10",
          [(443, "https"), (554, "rtsp"), (1024, "kdm"), (2020, "xinupageserver"),
           (8443, "https-alt"), (8800, "sunwebadmin")]),
     ])
     pdf = _make_pdf(client, auth_headers)
     text = _pdf_text(pdf)
-    for ip in ("192.168.11.254", "192.168.11.60", "192.168.11.62"):
+    for ip in ("192.168.6.254", "192.168.6.60", "192.168.6.62"):
         assert _present(ip, text), f"IP missing from PDF: {ip}"
     assert _present("nas & backup <unit>", text)  # XML-special chars escaped, not lost
     assert _present("very-long-hostname-number-062.corp.example", text)
@@ -159,7 +159,7 @@ def test_pdf_paginates_large_dataset_with_repeated_header(client, auth_headers):
 
 
 def test_csv_report_keeps_full_ports_string(client, auth_headers):
-    _seed([("192.168.11.254", None, None,
+    _seed([("192.168.6.254", None, None,
             [(21, "ftp"), (22, "ssh"), (80, "http"), (111, "rpcbind"), (443, "https"),
              (4443, "pharos"), (8000, "http-alt"), (8010, "xmpp"),
              (8081, "blackice-icecap"), (8200, "trivnet1"), (9000, "cslistener")])])

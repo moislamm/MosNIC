@@ -1,0 +1,3 @@
+{"name":"example.com.","type":"A","class":"IN","error":"TIMEOUT"}
+{"name":"www.example.com.","type":"A","class":"IN","error":"TIMEOUT"}
+{"name":"nonexistent-name-xyz123.example.com.","type":"A","class":"IN","error":"TIMEOUT"}

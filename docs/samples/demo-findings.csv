@@ -1,0 +1,7 @@
+severity,source,template,finding,cve,cvss,host,port,protocol
+critical,nuclei,http/cve/2023/CVE-2023-44487,HTTP/2 Rapid Reset (CVE-2023-44487),CVE-2023-44487,7.5,203.0.113.10,443,tcp
+critical,nuclei,http/cve/2021/CVE-2021-44228,Log4Shell remote code execution (CVE-2021-44228),CVE-2021-44228,10.0,203.0.113.10,8080,tcp
+high,nuclei,http/cve/2024/CVE-2024-21893,Ivanti server-side request forgery (CVE-2024-21893),CVE-2024-21893,8.2,203.0.113.30,443,tcp
+high,nuclei,network/cve/2023/CVE-2023-48795,Terrapin SSH prefix truncation (CVE-2023-48795),CVE-2023-48795,5.9,203.0.113.11,22,tcp
+medium,nuclei,http/cve/2024/CVE-2024-3400,PAN-OS command injection (CVE-2024-3400),CVE-2024-3400,7.0,203.0.113.30,443,tcp
+low,nuclei,http/cve/2023/CVE-2023-20198,Cisco IOS XE privilege escalation (CVE-2023-20198),CVE-2023-20198,7.2,203.0.113.40,80,tcp

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import { api, asArray, buildQuery, getErrorMessage } from '../api/client'
+import { api, asArray, buildQuery, getErrorMessage, saveBlob } from '../api/client'
 import { BULK_MAX, bulkDeleteByIds, fetchAllMatching, skippedCount } from '../api/bulk'
 import type { AssetClass, Finding, FindingsSummary, TagInfo } from '../api/types'
 import { SEVERITY_ORDER } from '../api/types'
@@ -146,6 +146,39 @@ export default function Vulnerabilities() {
   const [purgeSeverity, setPurgeSeverity] = useState('')
   const [purgeArchivedOnly, setPurgeArchivedOnly] = useState(false)
   const [purgeOpen, setPurgeOpen] = useState(false)
+
+  const [exportBusy, setExportBusy] = useState(false)
+
+  // 1.10.6: CSV export — the same filter query the list uses (keep in
+  // step with load() below), so the file holds exactly the rows the
+  // filters match, not just the visible page. GET /findings/export
+  // takes the same params as GET /findings, minus pagination.
+  async function exportCsv() {
+    setExportBusy(true)
+    try {
+      const { blob, filename } = await api.download(
+        `/findings/export${buildQuery({
+          scan_id: scanId || undefined,
+          device_id: deviceId || undefined,
+          severity: severity || undefined,
+          source: source || undefined,
+          search: search.trim() || undefined,
+          has_cve: hasCve || undefined,
+          host: host || undefined,
+          cve: cve || undefined,
+          asset_class: assetClass || undefined,
+          tag: tagFilter || undefined,
+          archived: tab === 'archived' ? true : undefined,
+        })}`,
+      )
+      saveBlob(blob, filename)
+      push('success', `Exported findings to ${filename}`)
+    } catch (e) {
+      push('error', getErrorMessage(e))
+    } finally {
+      setExportBusy(false)
+    }
+  }
 
   const load = useCallback(() => {
     setLoading(true)
@@ -520,15 +553,20 @@ export default function Vulnerabilities() {
               : 'Findings from Nuclei, ZAP and Metasploit across all scans — click a number above to filter the list, click a row for full detail'
         }
         actions={
-          scanId ? (
-            <Link to={`/scans/${scanId}`}>
-              <Button variant="secondary">View scan</Button>
-            </Link>
-          ) : deviceId ? (
-            <Link to={`/devices/${deviceId}`}>
-              <Button variant="secondary">View host</Button>
-            </Link>
-          ) : undefined
+          <>
+            {scanId ? (
+              <Link to={`/scans/${scanId}`}>
+                <Button variant="secondary">View scan</Button>
+              </Link>
+            ) : deviceId ? (
+              <Link to={`/devices/${deviceId}`}>
+                <Button variant="secondary">View host</Button>
+              </Link>
+            ) : null}
+            <Button variant="secondary" disabled={exportBusy} onClick={() => void exportCsv()}>
+              {exportBusy ? 'Exporting…' : 'Export CSV'}
+            </Button>
+          </>
         }
       />
 

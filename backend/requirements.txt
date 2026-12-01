@@ -1,7 +1,7 @@
 fastapi==0.115.6
 uvicorn[standard]==0.34.0
-sqlalchemy==2.0.36
-psycopg2-binary==2.9.10
+sqlalchemy==2.0.51  # 2.0.36's typing util crashes on Python 3.14 (theHarvester import: Union.__getitem__ TypeError) — 2.0.51 is theHarvester's own pin and the first version verified with cp314 wheels + 3.14 typing fixes.
+psycopg2-binary==2.9.11
 redis==6.4.0
 celery==5.4.0
 packaging==26.4
@@ -15,11 +15,12 @@ python-multipart==0.0.20
 httpx==0.28.1
 email-validator==2.2.0
 alembic==1.14.0
-pydantic==2.10.4
+pydantic==2.12.0  # 2.10.4's pydantic-core 2.27.2 has no cp314 wheel — the 3.14 scanner image build failed trying to compile it from source (no cc). 2.12.0's core 2.41.1 ships a cp314 wheel (verified by pip dry-run --python-version 3.14 --only-binary :all:).
 croniter==6.0.0
 pyrad==2.6.0
 pyotp==2.9.0
 qrcode[pil]==7.4.2
+pysnmp==7.1.21  # ARP sync (1.10.7): SNMP walks (.22/.35) incl. v3 USM — Deep Discovery brief §2.1/§15.2 pin, proven on another project
 paramiko==3.5.1  # SSH default-credential login test (scanner/default_creds.py); lazy import, banner-only fallback without it
 impacket==0.12.0  # WMI seed discovery (scanner/seed_discovery.py); lazy import — without it WMI probes nothing and records "not installed"
 tzdata==2025.2  # IANA timezone database for stdlib zoneinfo (A2 schedule_time.py); slim images have no /usr/share/zoneinfo

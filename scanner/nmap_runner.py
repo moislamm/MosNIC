@@ -253,6 +253,27 @@ def _validate_extra_args(extra_args: list[str] | None) -> list[str]:
     return out
 
 
+def _strip_port_flags(extra_args: list[str]) -> list[str]:
+    """Drop -p/--top-ports pairs from validated extra args.
+
+    Port selection is owned by the `ports` field (see build_nmap_args);
+    a port flag hiding in extra_args would be emitted twice and nmap
+    quits ("Only 1 -p option allowed"). The flag and its following
+    value are removed together; every other flag passes through
+    untouched. Only separate flag+value pairs occur here — the
+    validator only approves those forms.
+    """
+    out: list[str] = []
+    i = 0
+    while i < len(extra_args):
+        if extra_args[i] in ("-p", "--top-ports"):
+            i += 2  # skip the flag and its value
+            continue
+        out.append(extra_args[i])
+        i += 1
+    return out
+
+
 def _validate_nse_scripts(scripts: list[str] | None) -> list[str]:
     out = []
     for s in scripts or []:
@@ -301,6 +322,13 @@ def build_nmap_args(*, targets: list[str], profile: dict | None = None,
         if "vuln" not in scripts:
             scripts = [*scripts, "vuln"]
 
+    # 1.10.0: scan_type "service" IS the service-detection scan
+    # (used by the masscan/zmap/harvester Nmap handoffs, which create
+    # scans with no profile — without this the handoff would run
+    # without -sV and fingerprint nothing).
+    if scan_type == "service":
+        service_detection = True
+
     argv: list[str] = []
     # "Quick" is a ping sweep (-sn) ONLY when no ports were requested.
     # With explicit ports the user wants a port scan: -sn + -p is an
@@ -322,25 +350,45 @@ def build_nmap_args(*, targets: list[str], profile: dict | None = None,
         argv.append("-n")
     if timing and re.fullmatch(r"T[0-5]", timing):
         argv.append(f"-{timing}")
+    # Port selection comes ONLY from the `ports` field (profile or
+    # explicit override). `ports_emitted` records whether it produced a
+    # flag, so a stale -p/--top-ports in extra_args can be dropped
+    # below instead of emitted twice (nmap quits on a second -p).
+    ports_emitted = False
     if ports and not ping_only:
         if ports.startswith("top-"):
             n = ports.split("-", 2)[1]
             if n.isdigit():
                 argv += ["--top-ports", n]
+                ports_emitted = True
         elif re.fullmatch(r"[0-9,\-]+", ports):
             argv += ["-p", ports]
+            ports_emitted = True
     if scan_type == "udp":
         argv.append("-sU")
     if scripts:
         argv += ["--script", ",".join(scripts)]
     if is_vuln and "--script-timeout" not in extra:
         argv += ["--script-timeout", "10m"]
+    # 1.17.1: the ports field wins. A profile whose extra_args also
+    # carried -p/--top-ports (Full TCP Scan + Comprehensive Assessment
+    # did: ports="1-65535" AND extra_args ["-sS"/"-A", "-p",
+    # "1-65535"]) used to emit the flag twice and nmap quit with
+    # "Only 1 -p option allowed". Drop any port flag (and its value)
+    # from extra when the ports field already produced one — this also
+    # cures profiles already stored in the DB with the duplicate,
+    # which the seed fix alone cannot reach. When no port flag was
+    # produced (no ports requested), extra's -p is left alone.
+    if ports_emitted:
+        extra = _strip_port_flags(extra)
     argv += extra
-    # de-duplicate while preserving order
+    # De-duplicate while preserving order. No flag is exempt: nmap
+    # allows only one -p (and one --top-ports), so a duplicate of
+    # either must collapse here rather than reach the command line.
     seen: set[str] = set()
     deduped = []
     for a in argv:
-        if a not in seen or a in ("-p", "--top-ports"):
+        if a not in seen:
             deduped.append(a)
         seen.add(a)
     validate_targets(targets, exclude, user=user, role=role,
@@ -533,7 +581,8 @@ _RCE_SCRIPT_IDS = {
 
 
 def nse_severity_for(script_id: str, output: str, cves: list[str]) -> str:
-    """Documented NSE severity heuristic (recorded via the reporting rework):
+    """Documented NSE severity heuristic (2026-11-28, recorded in
+    the project notes via the reporting rework):
 
     * "high" — the script output says the flaw allows remote code
       execution ("remote code execution" in the output text), or the
@@ -1010,7 +1059,8 @@ def _vendor_for(mac: str | None, xml_vendor: str | None) -> str | None:
         return None
 
 
-def _upsert_results(db, scan, result: dict, probed_ports: set[tuple[int, str]] | None = None) -> dict:
+def _upsert_results(db, scan, result: dict, probed_ports: set[tuple[int, str]] | None = None,
+                    *, close_ports: bool = True, host_lost: bool = True) -> dict:
     """Upsert devices/ports from parsed nmap output.
 
     Port-closure rule (fixed 2026-11-28): a previously-open port is marked
@@ -1021,6 +1071,13 @@ def _upsert_results(db, scan, result: dict, probed_ports: set[tuple[int, str]] |
     8080/8443 open, and a ping-only (-sn) scan closes nothing. port_closed
     / port_opened history events are only emitted for genuinely probed
     changes. Ports that were open before and were not probed stay open.
+
+    Masscan/ZMap mode (1.10.0): those tools give NO negative evidence —
+    they report only open ports and no host records for hosts with zero
+    open ports — so callers pass close_ports=False, host_lost=False and
+    the upsert only ADDS/confirms open ports (and refreshes last_seen).
+    Without this a masscan run over a range would wrongly mark every
+    previously-seen host in that range inactive.
     """
     from backend.app.models import Device, DeviceHistory, Port
     now = datetime.utcnow()
@@ -1112,12 +1169,31 @@ def _upsert_results(db, scan, result: dict, probed_ports: set[tuple[int, str]] |
                 row.banner = p.get("banner")
                 row.last_seen = now
         for row in db.query(Port).filter(Port.device_id == dev.id, Port.state == "open").all():
+            if not close_ports:
+                break
             if (row.port, row.protocol) in probed_for_host and (row.port, row.protocol) not in current_ports:
                 row.state = "closed"
                 db.add(DeviceHistory(device_id=dev.id, event_type="port_closed",
                                      description=f"Port {row.port}/{row.protocol} closed on {ip}",
                                      old_value=f"{row.port}/{row.protocol} open", new_value="closed"))
         db.flush()
+        # 1.10.5: auto-fill device_type from the same scan evidence
+        # (stored OS/vendor/hostname + this scan's open ports).
+        # fill_device_type only writes when device_type is empty —
+        # a manually set value is never overwritten — and leaves
+        # "unknown" NULL so a later scan can still fill it. Guarded
+        # like apply_classification: a failure here must never fail
+        # the scan.
+        try:
+            from backend.app.services.device_type import fill_device_type
+            open_services = [(p.get("service"), p["port"])
+                             for p in h.get("ports", [])
+                             if p.get("state") == "open"]
+            fill_device_type(dev, open_services)
+        except Exception:
+            import logging as _logging
+            _logging.getLogger("mosnic.scanner").warning(
+                "Device-type fill failed for %s", ip, exc_info=True)
         # A10: auto-classification from the scan evidence (open ports /
         # services, OS, vendor). Suggest-only by default — the device's
         # class is never changed unless the setting says "apply", and a
@@ -1135,7 +1211,11 @@ def _upsert_results(db, scan, result: dict, probed_ports: set[tuple[int, str]] |
             _logging.getLogger("mosnic.scanner").warning(
                 "Auto-classification failed for %s", ip, exc_info=True)
     # host_lost: previously-seen devices in the scanned target set, absent now.
+    # Skipped in masscan/ZMap mode (close_ports=False callers pass
+    # host_lost=False): silence is not evidence a host is gone.
     for ip, dev in previous.items():
+        if not host_lost:
+            break
         if ip not in seen_ips and _ip_in_targets(ip, scan.targets or []):
             if dev.status != "inactive":
                 dev.status = "inactive"

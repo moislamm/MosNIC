@@ -260,20 +260,38 @@ def test_device_delete_cascades_posture_and_nulls_proof_rows(db):
         dev = Device(ip="192.168.99.99", hostname="scale-test", notes="SCALE-TEST-20261128")
         s.add(dev)
         s.commit()
-        s.add(PostureHistory(device_id=dev.id, score=80))
-        s.add(VulnerabilityFinding(device_id=dev.id, host="192.168.99.99",
-                                   template_id="t1", name="n1", severity="high"))
-        s.add(MetasploitSession(device_id=dev.id, host="192.168.99.99"))
+        dev_id = dev.id
+        s.add(PostureHistory(device_id=dev_id, score=80))
+        finding = VulnerabilityFinding(device_id=dev_id, host="192.168.99.99",
+                                       template_id="t1", name="n1", severity="high")
+        s.add(finding)
+        sess = MetasploitSession(device_id=dev_id, host="192.168.99.99")
+        s.add(sess)
         s.commit()
+        finding_id, sess_id = finding.id, sess.id
         # The exact statement the scale-proof cleanup runs:
         s.execute(text("DELETE FROM devices WHERE notes='SCALE-TEST-20261128'"))
         s.commit()
         assert s.query(Device).filter(Device.ip == "192.168.99.99").first() is None
-        assert s.query(PostureHistory).count() == 0, "posture rows must cascade"
-        finding = s.query(VulnerabilityFinding).first()
+        # Scoped to THIS device's rows (1.14.0 fix): the old global
+        # PostureHistory count failed in full-suite runs whenever an
+        # earlier test left an unrelated posture row behind — the
+        # cascade itself was never broken (passes in isolation).
+        assert s.query(PostureHistory).filter(
+            PostureHistory.device_id == dev_id).count() == 0, "posture rows must cascade"
+        finding = s.query(VulnerabilityFinding).filter(
+            VulnerabilityFinding.id == finding_id).first()
         assert finding is not None and finding.device_id is None
         assert finding.host == "192.168.99.99"
-        sess = s.query(MetasploitSession).first()
+        sess = s.query(MetasploitSession).filter(
+            MetasploitSession.id == sess_id).first()
         assert sess is not None and sess.device_id is None
+        # Clean up the surviving proof rows so the next test sees a
+        # clean table (they proved survival; they need not linger).
+        s.query(VulnerabilityFinding).filter(
+            VulnerabilityFinding.id == finding_id).delete()
+        s.query(MetasploitSession).filter(
+            MetasploitSession.id == sess_id).delete()
+        s.commit()
     finally:
         s.close()

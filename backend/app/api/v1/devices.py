@@ -1,14 +1,16 @@
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy import func
 from sqlalchemy.orm import Session
+import csv
+import io
 import uuid
 
 import ipaddress
 
 from ...database import get_db
-from ...permissions import require_permission
+from ...permissions import refresh_role_permissions, require_permission
 from ...models import (AssetClass, Device, DeviceHistory, DeviceTag, MetasploitSession, Port,
                        PostureHistory, Tag, User, VulnerabilityFinding)
 from ...schemas import (BulkActionIn, BulkClassifyIn, BulkIdsIn, DeviceOut, DevicePatch,
@@ -18,6 +20,7 @@ from ...services.bulk import (BULK_MAX, describe_filter, describe_ids,
                               require_superadmin, resolve_bulk_action)
 from ...services.classification import (resolve_asset_class, set_device_tags,
                                         tag_names_for_devices)
+from ...services.device_type import suggestion_agrees
 from ...services.inventory_grouping import GROUP_BY_KEYS, group_devices, group_devices_2level
 
 router = APIRouter()
@@ -42,6 +45,10 @@ def _to_device_out(db: Session, devices, counts: dict | None = None) -> list[Dev
     if class_ids:
         class_names = {c.id: c.name for c in
                        db.query(AssetClass).filter(AssetClass.id.in_(class_ids)).all()}
+    # 1.17.12 (§6.2): latest ARP entry per IP, bulk-joined (one query
+    # for the entries, one for the source names — never N+1).
+    from ...services.inventory_columns import latest_arp_by_ip
+    arp_map = latest_arp_by_ip(db, [d.ip for d in devices])
     out = []
     for d in devices:
         o = DeviceOut.model_validate(d)
@@ -53,6 +60,11 @@ def _to_device_out(db: Session, devices, counts: dict | None = None) -> list[Dev
         o.asset_class = class_names.get(d.asset_class_id) if d.asset_class_id else None
         o.suggested_asset_class = (class_names.get(d.suggested_asset_class_id)
                                    if d.suggested_asset_class_id else None)
+        arp = arp_map.get(d.ip)
+        if arp:
+            o.arp_source = arp["source"]
+            o.arp_last_seen = arp["last_seen_at"]
+            o.arp_interface = arp["interface"]
         out.append(o)
     return out
 
@@ -199,6 +211,8 @@ def list_devices(response: Response, search: str | None = None, status: str | No
                  tag: str | None = Query(None, description="Filter by tag name (case-insensitive)"),
                  trusted: bool | None = Query(None, description="Filter by trust: true = trusted only, false = unknown (untrusted) only"),
                  archived: bool = Query(False, description="True lists only archived devices; default lists only non-archived"),
+                 from_: str | None = Query(None, alias="from", description="Only devices first seen at or after this ISO 8601 UTC time"),
+                 to: str | None = Query(None, description="Only devices first seen before this ISO 8601 UTC time"),
                  skip: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=500),
                  db: Session = Depends(get_db), user: User = Depends(require_permission("inventory.view"))):
     if group_by is not None and group_by not in GROUP_BY_KEYS:
@@ -224,6 +238,16 @@ def list_devices(response: Response, search: str | None = None, status: str | No
                            asset_class=asset_class, tag=tag, db=db)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    # Range (§6.2): GET /devices filters on first_seen.
+    from ...services.dashboard_widgets import parse_range_params
+    try:
+        range_from, range_to = parse_range_params(from_, to)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if range_from is not None:
+        q = q.filter(Device.first_seen >= range_from)
+    if range_to is not None:
+        q = q.filter(Device.first_seen < range_to)
     col = _SORT_COLUMNS[sort]
     direction = order.lower() if order else ("desc" if sort in ("last_seen", "first_seen") else "asc")
     # Deterministic secondary key (device id, same direction): the
@@ -240,6 +264,236 @@ def list_devices(response: Response, search: str | None = None, status: str | No
     response.headers["X-Total-Count"] = str(total)
     rows = q.order_by(*order_clause).offset(skip).limit(limit).all()
     return _to_device_out(db, rows)
+
+
+@router.get("/devices/export")
+def export_devices(search: str | None = None, status: str | None = None,
+                   os_name: str | None = None, sort: str = "last_seen",
+                   order: str | None = Query(None, description="asc|desc — default desc for dates, asc otherwise"),
+                   vendor: str | None = Query(None, description="Filter by MAC vendor (substring match)"),
+                   subnet: str | None = Query(None, description="Filter by subnet: /8, /16 or /24 CIDR, or a 192.168.1. prefix"),
+                   group_by: str | None = Query(None, description="Group filter key: subnet|type|vendor|os|status|trusted (with `group`)"),
+                   group: str | None = Query(None, description="Group value to show, with `group_by`"),
+                   subgroup_by: str | None = Query(None, description="Subgroup filter key (with `subgroup`); must differ from group_by"),
+                   subgroup: str | None = Query(None, description="Subgroup value to show, with `subgroup_by`"),
+                   device_type: str | None = Query(None, description="Filter by device type (exact; 'Unclassified' = no type set)"),
+                   asset_class: str | None = Query(None, description="Filter by asset class: name, id, or 'Unclassified' (no class set)"),
+                   tag: str | None = Query(None, description="Filter by tag name (case-insensitive)"),
+                   trusted: bool | None = Query(None, description="Filter by trust: true = trusted only, false = unknown (untrusted) only"),
+                   archived: bool = Query(False, description="True exports only archived devices; default exports only non-archived"),
+                   columns: str | None = Query(None, description="1.17.12 (§8): comma-separated inventory column keys, in the order they should appear in the file. Absent, the export is today's fixed set."),
+                   db: Session = Depends(get_db), user: User = Depends(require_permission("inventory.view"))):
+    """Export the Inventory as CSV — exactly the rows the caller's
+    current filters match (1.10.6). Same filter params and validation
+    as GET /devices, but NO pagination: every matching row is in the
+    file, in the same order the list would show. The Inventory page's
+    Export button sends the same query it lists with, minus skip/limit.
+    Keep this param list in step with list_devices."""
+    if group_by is not None and group_by not in GROUP_BY_KEYS:
+        raise HTTPException(status_code=400, detail=f"group_by must be one of: {', '.join(GROUP_BY_KEYS)}")
+    if (group_by is None) != (group is None):
+        raise HTTPException(status_code=400, detail="group_by and group must be sent together")
+    if subgroup_by is not None and subgroup_by not in GROUP_BY_KEYS:
+        raise HTTPException(status_code=400, detail=f"subgroup_by must be one of: {', '.join(GROUP_BY_KEYS)}")
+    if (subgroup_by is None) != (subgroup is None):
+        raise HTTPException(status_code=400, detail="subgroup_by and subgroup must be sent together")
+    if subgroup_by is not None and subgroup_by == group_by:
+        raise HTTPException(status_code=400, detail="subgroup_by must differ from group_by")
+    if subgroup_by is not None and group_by is None:
+        raise HTTPException(status_code=400, detail="subgroup_by needs group_by + group first")
+    if sort not in _SORT_COLUMNS:
+        raise HTTPException(status_code=400, detail=f"sort must be one of: {', '.join(_SORT_COLUMNS)}")
+    if order is not None and order.lower() not in ("asc", "desc"):
+        raise HTTPException(status_code=400, detail="order must be 'asc' or 'desc'")
+    try:
+        q = _apply_filters(db.query(Device).filter(Device.archived == archived),
+                           search, status, os_name, trusted, vendor, subnet, group_by, group,
+                           device_type=device_type, subgroup_by=subgroup_by, subgroup=subgroup,
+                           asset_class=asset_class, tag=tag, db=db)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    col = _SORT_COLUMNS[sort]
+    direction = order.lower() if order else ("desc" if sort in ("last_seen", "first_seen") else "asc")
+    order_clause = ([col.desc(), Device.id.desc()] if direction == "desc"
+                    else [col.asc(), Device.id.asc()])
+    # 1.17.12 (§8): an optional `columns` parameter — the visible
+    # columns in order. Absent (or empty), the export is today's fixed
+    # set, byte-identical. Unknown key → 400 naming it; `ip` is always
+    # included first even if omitted; a column whose data permission
+    # the caller lacks → 400 naming it (D10 — the export must not
+    # leak counts the caller may not see).
+    export_columns = _parse_export_columns(columns, refresh_role_permissions(db, user))
+    rows = _to_device_out(db, q.order_by(*order_clause).all())
+    if export_columns is not None:
+        return _export_with_columns(db, rows, export_columns,
+                                    refresh_role_permissions(db, user))
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=["ip", "hostname", "mac_address", "mac_vendor",
+                                             "os_name", "device_type", "asset_class",
+                                             "suggested_asset_class", "tags", "status",
+                                             "trusted", "open_ports", "first_seen", "last_seen"])
+    writer.writeheader()
+    for o in rows:
+        writer.writerow({
+            "ip": o.ip, "hostname": o.hostname or "", "mac_address": o.mac_address or "",
+            "mac_vendor": o.mac_vendor or "", "os_name": o.os_name or "",
+            "device_type": o.device_type or "", "asset_class": o.asset_class or "",
+            "suggested_asset_class": o.suggested_asset_class or "",
+            "tags": ";".join(o.tags or []), "status": o.status,
+            "trusted": "yes" if o.trusted else "no", "open_ports": o.open_ports,
+            "first_seen": o.first_seen.isoformat() if o.first_seen else "",
+            "last_seen": o.last_seen.isoformat() if o.last_seen else "",
+        })
+    return Response(content=buf.getvalue(), media_type="text/csv",
+                    headers={"Content-Disposition":
+                             f"attachment; filename=mosnic-inventory-{date.today().isoformat()}.csv"})
+
+
+def _parse_export_columns(columns: str | None, permissions) -> list[str] | None:
+    """Parse the export `columns` parameter (§8). None = the fixed
+    default set. Otherwise the requested registry keys in order,
+    `ip` forced first, duplicates removed."""
+    if columns is None:
+        return None
+    from ...services.inventory_columns import COLUMN_BY_KEY, expand_legacy_columns
+    keys = [c.strip() for c in columns.split(",") if c.strip()]
+    if not keys:
+        return None
+    expanded = expand_legacy_columns(keys)
+    unknown = sorted(set(expanded) - set(COLUMN_BY_KEY))
+    if unknown:
+        raise HTTPException(status_code=400,
+                            detail=f"Unknown column(s): {', '.join(unknown)}")
+    perms = set(permissions or [])
+    gated = sorted({k for k in expanded
+                    if COLUMN_BY_KEY[k]["permission"] not in perms})
+    if gated:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Export names column(s) you do not have permission "
+                   f"to see: {', '.join(gated)} "
+                   f"(requires {COLUMN_BY_KEY[gated[0]]['permission']})")
+    out: list[str] = []
+    for k in expanded:
+        if k not in out:
+            out.append(k)
+    # §8: `ip` is always included first even if omitted — move it to
+    # the front rather than only inserting it when absent.
+    if "ip" in out:
+        out.remove("ip")
+    out.insert(0, "ip")
+    return out
+
+
+def _export_cell(key: str, o, agg: dict | None, scores: dict | None):
+    """One CSV cell for a requested column (§8): values match their
+    on-screen values — counts as numbers, "—" as an empty cell,
+    badges as plain text, ISO timestamps."""
+    if key == "ip":
+        return o.ip
+    if key == "hostname":
+        return o.hostname or ""
+    if key == "first_seen":
+        return o.first_seen.isoformat() if o.first_seen else ""
+    if key == "notes":
+        return o.notes or ""
+    if key == "os":
+        return o.os_name or ""
+    if key == "mac_address":
+        return o.mac_address or ""
+    if key == "mac_vendor":
+        return o.mac_vendor or ""
+    if key == "mac_source":
+        return o.arp_source or ""
+    if key == "arp_last_seen":
+        return o.arp_last_seen.isoformat() if o.arp_last_seen else ""
+    if key == "arp_interface":
+        return o.arp_interface or ""
+    if key == "snmp":
+        return " ".join(p for p in (o.snmp_sysname, o.snmp_sysdescr) if p)
+    if key == "wmi":
+        return o.wmi_hostname or o.wmi_os_name or ""
+    if key == "findings":
+        a = (agg or {}).get(str(o.id)) or {}
+        total = a.get("findings_total")
+        if total is None:
+            return ""
+        worst = a.get("findings_worst")
+        return f"{total} ({worst})" if total and worst else str(total)
+    if key == "resolved_names":
+        a = (agg or {}).get(str(o.id)) or {}
+        return "" if a.get("resolved_names") is None else str(a["resolved_names"])
+    if key == "subdomains":
+        a = (agg or {}).get(str(o.id)) or {}
+        return "" if a.get("subdomains") is None else str(a["subdomains"])
+    if key == "score":
+        return "" if scores is None or str(o.id) not in scores else str(scores[str(o.id)])
+    if key == "status":
+        return o.status
+    if key == "trusted":
+        return "Trusted" if o.trusted else "Unknown device"
+    if key == "type":
+        return o.device_type or ""
+    if key == "class":
+        return o.asset_class or ""
+    if key == "tags":
+        return ";".join(o.tags or [])
+    if key == "open_ports":
+        return o.open_ports
+    if key == "last_seen":
+        return o.last_seen.isoformat() if o.last_seen else ""
+    return ""
+
+
+def _export_with_columns(db: Session, rows, export_columns: list[str],
+                         permissions):
+    """Export every matching row with exactly the requested columns
+    in order (§8). Aggregates are computed in bulk for the exported
+    set (same queries as §6.2, without the 100-id cap); scores reuse
+    the live posture computation behind GET /posture."""
+    from ...services.inventory_columns import compute_aggregates
+    agg = None
+    if {"findings", "resolved_names", "subdomains"} & set(export_columns):
+        agg = compute_aggregates(db, [o.id for o in rows], permissions)
+    scores = None
+    if "score" in export_columns:
+        from .posture import _device_scores
+        scores = {d["device_id"]: d["score"] for d in _device_scores(db)}
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=export_columns)
+    writer.writeheader()
+    for o in rows:
+        writer.writerow({k: _export_cell(k, o, agg, scores) for k in export_columns})
+    return Response(content=buf.getvalue(), media_type="text/csv",
+                    headers={"Content-Disposition":
+                             f"attachment; filename=mosnic-inventory-{date.today().isoformat()}.csv"})
+
+
+@router.get("/devices/aggregates")
+def device_aggregates(ids: str = Query(..., description="Comma-separated device UUIDs, at most 100"),
+                      db: Session = Depends(get_db),
+                      user: User = Depends(require_permission("inventory.view"))):
+    """Batched per-device aggregates for the Inventory columns
+    (1.17.12, §6.2): one object per requested device id —
+    {device_id, findings_total, findings_worst, resolved_names,
+    subdomains}. One bulk query per aggregate, never N+1. A field is
+    null when the caller may not see it (D10 — the frontend renders
+    "—" for null and "0" for a real zero). At most 100 ids per call
+    (the page size); more is a 400."""
+    raw = [s.strip() for s in (ids or "").split(",") if s.strip()]
+    if not raw:
+        raise HTTPException(status_code=400, detail="ids must list at least one device id")
+    if len(raw) > 100:
+        raise HTTPException(status_code=400,
+                            detail="at most 100 device ids per call")
+    try:
+        parsed = [uuid.UUID(s) for s in raw]
+    except ValueError:
+        raise HTTPException(status_code=400, detail="ids must be device UUIDs")
+    from ...services.inventory_columns import compute_aggregates
+    perms = refresh_role_permissions(db, user)
+    agg = compute_aggregates(db, parsed, perms)
+    return [{"device_id": str(i), **agg[str(i)]} for i in parsed]
 
 
 @router.get("/devices/groups")
@@ -515,6 +769,40 @@ def _filter_devices_query(db: Session, filt: dict):
         raise HTTPException(status_code=400, detail=str(e))
 
 
+@router.get("/devices/suggestions/review")
+def review_suggestions(db: Session = Depends(get_db),
+                       user: User = Depends(require_permission("inventory.view"))):
+    """Review list for the auto-classifier's suggestions (1.10.5).
+
+    Every still-unclassified device that has a suggested class, with
+    the derived device_type alongside it and an `agrees` flag from
+    the agree-rule (services/device_type.suggestion_agrees): the
+    suggestion may only be applied where the two independent
+    signals agree. The Inventory page shows this list first so the
+    user can review and uncheck items, then applies the chosen ones
+    through the existing POST /devices/bulk-classify endpoint
+    (grouped by class). Nothing here applies anything.
+    """
+    rows = (db.query(Device)
+            .filter(Device.suggested_asset_class_id.isnot(None),
+                    Device.asset_class_id.is_(None))
+            .order_by(Device.ip).all())
+    class_ids = {d.suggested_asset_class_id for d in rows}
+    class_names = {c.id: c.name for c in
+                   db.query(AssetClass)
+                   .filter(AssetClass.id.in_(class_ids)).all()} if class_ids else {}
+    return [{
+        "device_id": str(d.id),
+        "ip": d.ip,
+        "hostname": d.hostname,
+        "device_type": d.device_type,
+        "suggested_asset_class": class_names.get(d.suggested_asset_class_id),
+        "suggested_confidence": d.suggested_confidence,
+        "agrees": suggestion_agrees(d.device_type,
+                                    class_names.get(d.suggested_asset_class_id)),
+    } for d in rows]
+
+
 @router.post("/devices/bulk-archive")
 def bulk_archive_devices(payload: BulkActionIn, request: Request, db: Session = Depends(get_db),
                          user: User = Depends(require_permission("inventory.archive"))):
@@ -763,13 +1051,25 @@ def patch_device(device_id: uuid.UUID, payload: DevicePatch, db: Session = Depen
 
 @router.get("/devices/{device_id}/history")
 def device_history(device_id: uuid.UUID, skip: int = Query(0, ge=0),
-                   limit: int = Query(50, ge=1, le=500), db: Session = Depends(get_db),
+                   limit: int = Query(50, ge=1, le=500),
+                   from_: str | None = Query(None, alias="from", description="Only history events at or after this ISO 8601 UTC time"),
+                   to: str | None = Query(None, description="Only history events before this ISO 8601 UTC time"),
+                   db: Session = Depends(get_db),
                    user: User = Depends(require_permission("inventory.view"))):
     d = db.query(Device).filter(Device.id == device_id).first()
     if not d:
         raise HTTPException(status_code=404, detail="Device not found")
-    rows = (db.query(DeviceHistory).filter(DeviceHistory.device_id == device_id)
-            .order_by(DeviceHistory.created_at.desc()).offset(skip).limit(limit).all())
+    from ...services.dashboard_widgets import parse_range_params
+    try:
+        range_from, range_to = parse_range_params(from_, to)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    q = db.query(DeviceHistory).filter(DeviceHistory.device_id == device_id)
+    if range_from is not None:
+        q = q.filter(DeviceHistory.created_at >= range_from)
+    if range_to is not None:
+        q = q.filter(DeviceHistory.created_at < range_to)
+    rows = (q.order_by(DeviceHistory.created_at.desc()).offset(skip).limit(limit).all())
     return [{"id": str(r.id), "event_type": r.event_type, "description": r.description,
              "old_value": r.old_value, "new_value": r.new_value,
              "created_at": r.created_at.isoformat() if r.created_at else None} for r in rows]

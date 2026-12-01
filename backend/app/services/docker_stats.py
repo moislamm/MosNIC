@@ -18,7 +18,7 @@ SECURITY TRADEOFF (read this before changing anything here):
       is gated behind the existing `system.view` permission.
     * The container list is FILTERED to the MosNIC project before
       anything is returned: mosnic-* containers plus nnic-zap. Other
-      containers on the host (other projects' containers and anything else)
+      containers on the host (otherapp / netbox and anything else)
       are never inspected, never statted, and never named in the
       response — not even as an aggregate count.
   If the socket is absent (e.g. the mount was not applied, or a dev
@@ -42,9 +42,8 @@ DOCKER_SOCK = os.environ.get("DOCKER_SOCK_PATH", "/var/run/docker.sock")
 
 # MosNIC project containers: mosnic-* (postgres, redis, backend,
 # scanner, worker, scheduler, frontend, nginx, upgrader, metasploit)
-# plus the pre-rebrand nnic-zap (live container name — the local
-# compose zap block is stale, the deployed zap service is named
-# nnic-zap). Nothing else is surfaced.
+# plus the pre-rebrand nnic-zap (the ZAP service container name —
+# kept for historical reasons). Nothing else is surfaced.
 _MOSNIC_NAME_RE = re.compile(r"^/?(mosnic-[A-Za-z0-9_.\-]+|nnic-zap)$")
 
 

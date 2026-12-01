@@ -1,0 +1,7 @@
+# massdns public resolvers (brief §2.2) — the curated list used
+# when the massdns_resolvers setting is "public". One IP per line.
+# Resolving against public resolvers at high volume can look like
+# abuse from the home IP; the default (system DNS) is the polite one.
+1.1.1.1
+8.8.8.8
+9.9.9.9

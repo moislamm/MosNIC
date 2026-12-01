@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
-import { api, asArray, buildQuery, getErrorMessage } from '../api/client'
+import { api, asArray, buildQuery, getErrorMessage, saveBlob } from '../api/client'
 import type { Device, PortRow, ServiceRow } from '../api/types'
-import { Badge, Button, Card, CardHeader, EmptyState, ErrorBox, Skeleton, Spinner, statusColor } from '../components/ui'
+import { Badge, Button, Card, CardHeader, EmptyState, ErrorBox, Skeleton, Spinner, statusColor, useToast } from '../components/ui'
 import { PageHeader } from '../components/Layout'
 
 const COLORS = ['#0d9488', '#0ea5e9', '#f59e0b', '#8b5cf6', '#ef4444', '#22c55e', '#ec4899', '#64748b']
@@ -35,6 +35,26 @@ export default function ServiceDiscovery() {
   // A drill loaded while devices were still empty can legitimately show
   // zero hosts, so it must be re-run once devices arrive (see effect below).
   const drillLoadedWithDevices = useRef(new Set<string>())
+  const { push } = useToast()
+  const [exportBusy, setExportBusy] = useState(false)
+
+  // 1.10.6: CSV export of the service list (service + host count),
+  // honouring the search box — the same substring the page filters
+  // by client-side, applied server-side by GET /services/export.
+  // Host-level detail for one service is the Port Explorer export
+  // with ?service=<name>&state=open.
+  async function exportCsv() {
+    setExportBusy(true)
+    try {
+      const { blob, filename } = await api.download(`/services/export${buildQuery({ search: search.trim() || undefined })}`)
+      saveBlob(blob, filename)
+      push('success', `Exported services to ${filename}`)
+    } catch (e) {
+      push('error', getErrorMessage(e))
+    } finally {
+      setExportBusy(false)
+    }
+  }
 
   useEffect(() => {
     api
@@ -159,7 +179,15 @@ export default function ServiceDiscovery() {
 
   return (
     <div>
-      <PageHeader title="Service Discovery" sub="Services detected by service probes, grouped with host counts — click a bar or a card to see its hosts" />
+      <PageHeader
+        title="Service Discovery"
+        sub="Services detected by service probes, grouped with host counts — click a bar or a card to see its hosts"
+        actions={
+          <Button variant="secondary" disabled={exportBusy} onClick={() => void exportCsv()}>
+            {exportBusy ? 'Exporting…' : 'Export CSV'}
+          </Button>
+        }
+      />
       <div className="mb-4 flex flex-wrap gap-2">
         <input
           aria-label="Search services"

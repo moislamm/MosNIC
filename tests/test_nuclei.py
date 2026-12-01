@@ -5,7 +5,7 @@ binaries are replaced with small fake scripts (tmp_path) that write the
 same outputs the real tools would. What SQLite CANNOT prove (and only
 live Postgres can): the 0003 migration's DDL against a real Postgres
 server, and enum behaviour — 0003 deliberately uses no Postgres ENUM
-for severity, so there is no enum-label trap to hit (see
+for severity, so there is no enum-label trap to hit (see migration 0002,
 migration 0002).
 """
 import importlib.util
@@ -129,10 +129,14 @@ def test_build_nuclei_targets_prefers_http_and_only_open_tcp():
 
 # --- Allowlist enforcement -------------------------------------------------
 
-def test_validate_nuclei_targets_rejects_public_host():
-    with pytest.raises(TargetValidationError):
-        validate_nuclei_targets(["http://8.8.8.8:80", "192.168.1.1:22"])
+def test_validate_nuclei_targets_accepts_public_host():
+    # Public scope checks were removed 2026-11-29: a public Nuclei
+    # target is accepted like any other. Blocked ranges are still
+    # refused (loopback below).
+    validate_nuclei_targets(["http://8.8.8.8:80", "192.168.1.1:22"])  # no raise
     validate_nuclei_targets(["http://192.168.1.1:80", "10.0.0.5:22"])  # no raise
+    with pytest.raises(TargetValidationError):
+        validate_nuclei_targets(["http://127.0.0.1:80"])
 
 
 def _write_script(path: Path, body: str) -> str:
@@ -141,10 +145,11 @@ def _write_script(path: Path, body: str) -> str:
     return str(path)
 
 
-def test_run_nuclei_stage_rejects_out_of_allowlist_before_any_invocation(
+def test_run_nuclei_stage_accepts_public_target_and_invokes_binary(
         client, tmp_path, monkeypatch):
-    """The fake binary records its invocation; an out-of-allowlist target
-    must raise before the binary is ever started."""
+    """Public scope checks were removed 2026-11-29: a public target no
+    longer raises before invocation — the fake binary IS started and
+    the stage returns its (empty) result."""
     log = tmp_path / "invoked.txt"
     fake = _write_script(tmp_path / "fake-nuclei", "#!/bin/sh\necho invoked >> " + str(log) + "\n")
     templates = tmp_path / "templates"
@@ -159,10 +164,10 @@ def test_run_nuclei_stage_rejects_out_of_allowlist_before_any_invocation(
                     status=ScanStatus.RUNNING, vulnerability_scan=True)
         db.add(scan)
         db.commit()
-        with pytest.raises(TargetValidationError):
-            run_nuclei_stage(db, scan, [{"ip": "8.8.8.8", "ports": [
-                {"port": 80, "protocol": "tcp", "state": "open", "service": "http"}]}])
-        assert not log.exists(), "nuclei must not run for an out-of-allowlist target"
+        out = run_nuclei_stage(db, scan, [{"ip": "8.8.8.8", "ports": [
+            {"port": 80, "protocol": "tcp", "state": "open", "service": "http"}]}])
+        assert log.exists(), "nuclei must run for a public target now"
+        assert out["targets"] == 1 and out["findings"] == 0, out
     finally:
         db.close()
 
@@ -491,14 +496,16 @@ def test_findings_api_contract(client, auth_headers):
     assert r.status_code == 200 and r.json() == {
         "critical": 1, "high": 0, "medium": 0, "low": 1, "info": 1, "total": 3,
         "by_source": {"nuclei": 3, "zap": 0, "metasploit": 0, "nse": 0,
-                      "default-creds": 0},
+                      "default-creds": 0, "whatweb": 0, "nikto": 0,
+                      "gobuster": 0, "ffuf": 0, "snmp": 0},
         "with_cve": 1,
         "by_host": [{"host": "192.168.1.10", "device_id": dev_id, "count": 2},
                     {"host": "192.168.1.11", "device_id": None, "count": 1}]}, r.text
     r = client.get(f"/api/v1/findings/summary?device_id={dev_id}", headers=auth_headers)
     assert r.json() == {"critical": 1, "high": 0, "medium": 0, "low": 0, "info": 1, "total": 2,
                         "by_source": {"nuclei": 2, "zap": 0, "metasploit": 0, "nse": 0,
-                                      "default-creds": 0},
+                                      "default-creds": 0, "whatweb": 0, "nikto": 0,
+                                      "gobuster": 0, "ffuf": 0, "snmp": 0},
                         "with_cve": 1,
                         "by_host": [{"host": "192.168.1.10", "device_id": dev_id, "count": 2}]}
     # Per-scan and per-device endpoints.
@@ -549,7 +556,8 @@ def test_findings_cve_and_host_filters(client, auth_headers):
     s = client.get("/api/v1/findings/summary?severity=critical", headers=auth_headers).json()
     assert s["critical"] == 1 and s["info"] == 1 and s["low"] == 1 and s["total"] == 3
     assert s["by_source"] == {"nuclei": 1, "zap": 0, "metasploit": 0, "nse": 0,
-                              "default-creds": 0}
+                              "default-creds": 0, "whatweb": 0, "nikto": 0,
+                              "gobuster": 0, "ffuf": 0, "snmp": 0}
     assert s["with_cve"] == 1 and s["by_host"] == [
         {"host": "192.168.1.10", "device_id": dev_id, "count": 1}]
     s = client.get("/api/v1/findings/summary?source=nuclei", headers=auth_headers).json()

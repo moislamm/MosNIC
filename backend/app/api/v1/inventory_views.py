@@ -26,6 +26,7 @@ from ...database import get_db
 from ...models import InventoryView, User
 from ...permissions import require_permission
 from ...schemas import InventoryViewIn, InventoryViewOut
+from ...services.inventory_columns import COLUMN_BY_KEY, expand_legacy_columns
 from ...services.inventory_grouping import GROUP_BY_KEYS
 
 router = APIRouter()
@@ -38,13 +39,12 @@ _ALLOWED_FILTER_KEYS = {
     "device_type", "group_by", "group", "subgroup_by", "subgroup",
     "sort", "archived",
 }
-# Column keys the Inventory page's column chooser offers. "type" is
-# the device_type column (A6); "tags" is the A10 tagging plug point
-# (the column already exists — A10 owns the tagging UI, not this).
-_ALLOWED_COLUMNS = {
-    "ip", "hostname", "type", "os", "mac", "status", "open_ports",
-    "score", "last_seen", "tags", "trusted",
-}
+# Column keys the Inventory page's column chooser offers (1.17.12):
+# the registry keys, from services/inventory_columns.py — the single
+# source of truth, so a view can store any column the picker offers.
+# The retired `mac` key is NOT in the set: _validate expands it to
+# its two halves (§3.2) before checking, so an old view still saves.
+_ALLOWED_COLUMNS = set(COLUMN_BY_KEY)
 _ALLOWED_DENSITIES = ("comfortable", "compact")
 _ALLOWED_PAGE_SIZES = (10, 25, 50, 100)
 _MAX_VIEWS_PER_USER = 20
@@ -62,10 +62,15 @@ def _validate(payload: InventoryViewIn) -> None:
     if sb is not None and (sb not in GROUP_BY_KEYS or sb == gb):
         raise HTTPException(status_code=400, detail="subgroup_by must be a group key different from group_by")
     if payload.columns is not None:
-        bad_cols = sorted(set(payload.columns) - _ALLOWED_COLUMNS)
+        # The retired `mac` key expands to its two halves in place
+        # (§3.2/§3.3): an old view naming it still applies, with the
+        # split columns. A genuinely unknown key is still a 400.
+        expanded = expand_legacy_columns(payload.columns)
+        bad_cols = sorted(set(expanded) - _ALLOWED_COLUMNS)
         if bad_cols:
             raise HTTPException(status_code=400,
                                 detail=f"Unknown column(s): {', '.join(bad_cols)}")
+        payload.columns = expanded
     if payload.density not in _ALLOWED_DENSITIES:
         raise HTTPException(status_code=400, detail="density must be comfortable or compact")
     if payload.page_size not in _ALLOWED_PAGE_SIZES:

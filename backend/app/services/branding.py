@@ -73,6 +73,15 @@ BRANDING_REPORT_TYPES = (
 BRANDING_ALL_SECTIONS = (
     "summary", "devices", "ports", "services", "vulnerabilities",
     "port_changes", "recommendations", "risks", "changes", "trends",
+    # Report charts (1.17.16): chart sections are sections, so a
+    # branded per-type default can include one without the branding
+    # validation rejecting it.
+    "chart_severity", "chart_posture", "chart_services", "chart_outcome",
+    "chart_os", "chart_class", "chart_cvss", "chart_source", "chart_hosts",
+    "chart_ports", "chart_changes", "chart_trend", "chart_vendors",
+    "chart_interfaces", "chart_arp_changes", "chart_arp_sources",
+    "chart_arp_change_sources", "chart_conflicts", "chart_age",
+    "chart_runs",
 )
 
 MAX_LOGO_BYTES = 1_048_576  # 1 MB

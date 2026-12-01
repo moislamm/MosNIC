@@ -6,9 +6,11 @@ never through the API. Severity is a plain string, not an enum.
 Lifecycle (archive/delete/purge, Alembic 0005) is the exception: it is
 ADMIN + NETWORK_ADMIN, purge ADMIN only.
 """
+import csv
+import io
 import re
 import uuid
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy import func, or_
@@ -24,6 +26,7 @@ from ...services.bulk import (BULK_MAX, describe_filter, describe_ids,
                               require_superadmin, resolve_bulk_action)
 from ...services.classification import devices_matching
 from ...services.cvss import enrich_finding
+from ...services.dashboard_widgets import parse_range_params
 
 router = APIRouter()
 
@@ -143,15 +146,71 @@ def list_findings(response: Response,
                   asset_class: str | None = Query(None, description="Filter to findings on devices in this asset class (name or id)"),
                   tag: str | None = Query(None, description="Filter to findings on devices carrying this tag"),
                   archived: bool = Query(False, description="True lists only archived findings; default lists only non-archived"),
+                  from_: str | None = Query(None, alias="from", description="Only findings created at or after this ISO 8601 UTC time"),
+                  to: str | None = Query(None, description="Only findings created before this ISO 8601 UTC time"),
                   skip: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=500),
                   db: Session = Depends(get_db), user: User = Depends(require_permission("findings.view"))):
     """List findings, newest first. Total matching count (ignoring
     skip/limit) is in the X-Total-Count header, like /scans."""
+    try:
+        range_from, range_to = parse_range_params(from_, to)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     q = _apply_filters(db.query(VulnerabilityFinding).filter(VulnerabilityFinding.archived == archived),
                        scan_id, device_id, severity, search, source=source,
                        host=host, has_cve=has_cve, cve=cve,
                        asset_class=asset_class, tag=tag, db=db)
+    if range_from is not None:
+        q = q.filter(VulnerabilityFinding.created_at >= range_from)
+    if range_to is not None:
+        q = q.filter(VulnerabilityFinding.created_at < range_to)
     return _list(response, q, skip, limit, db)
+
+
+@router.get("/findings/export")
+def export_findings(scan_id: uuid.UUID | None = None,
+                    device_id: uuid.UUID | None = None,
+                    severity: str | None = None,
+                    source: str | None = Query(None, description="Filter by tool: nuclei | zap | metasploit | nse | default-creds"),
+                    search: str | None = Query(None, description="Match template id, name, host or matched URL"),
+                    host: str | None = Query(None, description="Filter to one host (exact IP/hostname)"),
+                    has_cve: bool | None = Query(None, description="True lists only findings carrying a CVE id; false lists only findings without one"),
+                    cve: str | None = Query(None, description="Filter to findings carrying one CVE id, e.g. CVE-2021-44228"),
+                    asset_class: str | None = Query(None, description="Filter to findings on devices in this asset class (name or id)"),
+                    tag: str | None = Query(None, description="Filter to findings on devices carrying this tag"),
+                    archived: bool = Query(False, description="True exports only archived findings; default exports only non-archived"),
+                    db: Session = Depends(get_db), user: User = Depends(require_permission("findings.view"))):
+    """Export the Vulnerabilities list as CSV — exactly the rows the
+    caller's current filters match (1.10.6). Same filter params and
+    validation as GET /findings, but NO pagination: every matching row
+    is in the file, newest first. The Vulnerabilities page's Export
+    button sends the same query it lists with, minus skip/limit."""
+    q = _apply_filters(db.query(VulnerabilityFinding).filter(VulnerabilityFinding.archived == archived),
+                       scan_id, device_id, severity, search, source=source,
+                       host=host, has_cve=has_cve, cve=cve,
+                       asset_class=asset_class, tag=tag, db=db)
+    rows = q.order_by(VulnerabilityFinding.created_at.desc()).all()
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=["host", "port", "protocol", "severity",
+                                             "source", "template_id", "name",
+                                             "cve_ids", "cvss_score", "created_at"])
+    writer.writeheader()
+    for r in rows:
+        # cve_ids / cvss_score are enrichment, not columns — same
+        # cache-only _enrich_out the list endpoint uses (no NVD fetch
+        # in the request path).
+        o = _enrich_out(db, r)
+        writer.writerow({
+            "host": o.host, "port": o.port if o.port is not None else "",
+            "protocol": o.protocol, "severity": o.severity, "source": o.source,
+            "template_id": o.template_id, "name": o.name,
+            "cve_ids": ";".join(o.cve_ids or []),
+            "cvss_score": o.cvss_score if o.cvss_score is not None else "",
+            "created_at": o.created_at.isoformat() if o.created_at else "",
+        })
+    return Response(content=buf.getvalue(), media_type="text/csv",
+                    headers={"Content-Disposition":
+                             f"attachment; filename=mosnic-findings-{date.today().isoformat()}.csv"})
 
 
 def _ip(request: Request) -> str | None:
@@ -381,7 +440,7 @@ def _by_host(scope_q):
 def _summary_scope(db, scan_id=None, device_id=None, archived=False,
                    severity=None, source=None, search=None,
                    has_cve=None, cve=None, host=None, exclude=frozenset(),
-                   asset_class=None, tag=None):
+                   asset_class=None, tag=None, range_from=None, range_to=None):
     """Base query for one summary facet: every active filter applies
     EXCEPT the facet's own dimension, so each count shown reconciles
     with the list under the other filters (e.g. the Critical card still
@@ -392,6 +451,10 @@ def _summary_scope(db, scan_id=None, device_id=None, archived=False,
     previously it counted archived rows too and the totals disagreed
     with the list."""
     q = db.query(VulnerabilityFinding).filter(VulnerabilityFinding.archived == archived)
+    if range_from is not None:
+        q = q.filter(VulnerabilityFinding.created_at >= range_from)
+    if range_to is not None:
+        q = q.filter(VulnerabilityFinding.created_at < range_to)
     return _apply_filters(
         q,
         scan_id=scan_id if "scan_id" not in exclude else None,
@@ -419,6 +482,8 @@ def findings_summary(scan_id: uuid.UUID | None = None,
                      asset_class: str | None = Query(None, description="Scope the summary to findings on devices in this asset class"),
                      tag: str | None = Query(None, description="Scope the summary to findings on devices carrying this tag"),
                      archived: bool = Query(False, description="True counts only archived findings; default counts only non-archived (same as the list)"),
+                     from_: str | None = Query(None, alias="from", description="Only findings created at or after this ISO 8601 UTC time"),
+                     to: str | None = Query(None, description="Only findings created before this ISO 8601 UTC time"),
                      db: Session = Depends(get_db), user: User = Depends(require_permission("findings.view"))):
     """{"critical": n, "high": n, "medium": n, "low": n, "info": n,
     "total": n, "by_source": {"nuclei": n, "zap": n, "metasploit": n,
@@ -429,11 +494,17 @@ def findings_summary(scan_id: uuid.UUID | None = None,
     so callers can rely on the keys. Each facet excludes its own
     filter dimension (see _summary_scope) so the numbers shown always
     reconcile with the filtered list totals. by_host is the top 10
-    hosts by finding count."""
+    hosts by finding count. `from`/`to` scope every facet by
+    created_at (§6.2)."""
+    try:
+        range_from, range_to = parse_range_params(from_, to)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     common = dict(scan_id=scan_id, device_id=device_id, archived=archived,
                   severity=severity, source=source, search=search,
                   has_cve=has_cve, cve=cve, host=host,
-                  asset_class=asset_class, tag=tag)
+                  asset_class=asset_class, tag=tag,
+                  range_from=range_from, range_to=range_to)
     sev_q = _summary_scope(db, **common, exclude={"severity"})
     counts = dict(sev_q.with_entities(
         VulnerabilityFinding.severity,

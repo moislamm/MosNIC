@@ -16,7 +16,7 @@ interchangeable, and it is clearly labelled as the fallback.
 
 Archive layout (both paths): ``snapshots/<snapshot_id>.tar.gz``
 containing ``db.sql`` (pg_dump of the RUNNING postgres — never a
-stopped DB, never ``down -v`` on real data),
+stopped DB, never ``down -v`` on real data; the otherapp lesson),
 ``.env``, ``docker-compose.yml``, ``nginx/``, ``VERSION`` (the file
 itself — rollback restores it so the version endpoint reports the
 snapshot's version again; deploy fix 2026-11-28), ``manifest.json``
@@ -273,7 +273,7 @@ def _parse_database_url(url: str) -> dict:
 
 def _pg_dump(db_url: str, dest: Path, timeout: int = 900) -> int:
     """pg_dump the LIVE running database to `dest`. Never pg_dumpall,
-    never on a stopped DB (pg_dumpall while
+    never on a stopped DB (the otherapp lesson: pg_dumpall while
     postgres was down + `down -v` deleted the volume and the data).
     Raises SnapshotError when pg_dump is missing or fails."""
     pg_dump = shutil.which("pg_dump")

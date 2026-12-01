@@ -1,6 +1,6 @@
 """Nuclei vulnerability-scan stage — runs AFTER nmap in the scan pipeline.
 
-Runner choice: the nuclei BINARY is
+Runner choice (recorded 2026-11-28): the nuclei BINARY is
 installed into the existing nmap-scanner image (scanner/Dockerfile),
 NOT a 9th compose service running projectdiscovery/nuclei. Measured
 sizes (2026-11-28, public sources + measured against the real

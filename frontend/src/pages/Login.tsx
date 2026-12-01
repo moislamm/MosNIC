@@ -1,14 +1,26 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 import { api, getErrorMessage } from '../api/client'
+import { takeLoginNotice } from '../api/dashboard'
 import { Button, Field, inputCls, useToast } from '../components/ui'
 import TotpSection from '../components/TotpSection'
 
 export default function Login() {
   const { login, completeTotpLogin } = useAuth()
   const navigate = useNavigate()
+  const location = useLocation()
   const { push } = useToast()
+  // 1.13.0 (D6): after a username/password change the user lands here
+  // with a notice ("Your username changed — sign in again with your
+  // new one") instead of a bare 401 error. The notice is stored in
+  // sessionStorage by the Profile page before logout, so it survives
+  // the api client's 401 redirect (which uses window.location.href).
+  const [notice, setNotice] = useState<string | null>(null)
+  useEffect(() => {
+    const fromState = (location.state as { notice?: string } | null)?.notice
+    setNotice(fromState ?? takeLoginNotice())
+  }, [location.state])
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
@@ -144,6 +156,11 @@ export default function Login() {
           )
         ) : (
         <form onSubmit={onSubmit}>
+          {notice && (
+            <p className="mb-4 rounded-lg border border-teal-300 bg-teal-50 px-3 py-2 text-sm text-teal-800 dark:border-teal-800 dark:bg-teal-950 dark:text-teal-200" role="status">
+              {notice}
+            </p>
+          )}
           <Field label="Username" htmlFor="username">
             <input id="username" className={inputCls} value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username" required autoFocus />
           </Field>

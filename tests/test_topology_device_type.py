@@ -63,7 +63,7 @@ def test_classify_server_workstation_mobile():
     assert classify_device_type("Microsoft Windows 11 Pro") == "workstation"
     assert classify_device_type("macOS 14.2") == "workstation"
     assert classify_device_type("Apple iOS 17") == "mobile"
-    assert classify_device_type("Android 14", None, "tablet-01") == "mobile"
+    assert classify_device_type("Android 14", None, "webserver") == "mobile"
 
 
 def test_classify_iot_and_unknown():

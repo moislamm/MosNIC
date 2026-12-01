@@ -26,7 +26,7 @@ audit-logged at scan / schedule creation (scans.py, schedules.py).
 import logging
 from pathlib import Path
 
-from fastapi import (APIRouter, Depends, File, Form, HTTPException,
+from fastapi import (APIRouter, Depends, File, Form, HTTPException, Query,
                      Request, UploadFile)
 from sqlalchemy.orm import Session
 
@@ -38,7 +38,8 @@ from ...schemas import (ScanListUploadOut, WatchlistRefreshIn,
 from ...services.audit import write_audit
 from ...services.watchlist import (
     MAX_WATCHLIST_BYTES, WatchlistError, cached_watchlist_targets,
-    load_watchlist_config, record_fetch_failure, refresh_watchlist,
+    load_watchlist_config, parse_target_lines, record_fetch_failure,
+    refresh_watchlist, validate_target_lines_for_engine,
     validate_target_text,
 )
 
@@ -57,10 +58,14 @@ def _ip(request: Request) -> str | None:
 async def upload_scan_list(
         request: Request, file: UploadFile = File(...),
         public_confirmed: bool = Form(False),
+        engine: str | None = Query(None),
+        mode: str | None = Query(None),
         db: Session = Depends(get_db),
         user: User = Depends(get_current_user)):
     """Upload a scan-list file. Dry run: validates, returns the verdict,
-    creates nothing."""
+    creates nothing. With ?engine=slug the lines are validated with
+    that engine's own rules (1.17.4; ?mode= for Gobuster dns/dir) —
+    so a line accepted here is accepted by that engine's run form."""
     filename = file.filename or ""
     suffix = Path(filename).suffix.lower()
     if suffix not in _ALLOWED_EXTENSIONS:
@@ -78,8 +83,17 @@ async def upload_scan_list(
         raise HTTPException(
             status_code=400,
             detail="Scan list must be UTF-8 text")
-    result = validate_target_text(text, user=user,
-                                  public_confirmed=public_confirmed, db=db)
+    if engine:
+        try:
+            result = validate_target_lines_for_engine(
+                parse_target_lines(text), engine, user=user,
+                public_confirmed=public_confirmed, db=db,
+                mode=mode or "dir")
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+    else:
+        result = validate_target_text(text, user=user,
+                                      public_confirmed=public_confirmed, db=db)
     if not result["accepted"] and not result["rejected"]:
         raise HTTPException(
             status_code=400,

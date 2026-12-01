@@ -12,6 +12,14 @@ import { displayRoleName, permissionsForRoleName } from '../api/permissions'
 export interface Me {
   username: string
   email?: string | null
+  /** Display name (1.13.0, GET /my-profile): shown in the header in
+   *  place of the username when set. Merged into /auth/me here when
+   *  the backend provides it (see refreshMe). */
+  display_name?: string | null
+  /** Avatar URL from GET /my-profile (a path such as
+   *  /api/v1/my-profile/avatar?v=...); the image itself is fetched
+   *  with auth as a blob URL — see api/dashboard fetchMyAvatarUrl. */
+  avatar_url?: string | null
   role: string | Role | null
   role_id?: string | number | null
   permissions?: string[]
@@ -104,6 +112,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
     try {
       const me = await api.get<Me>('/auth/me')
+      // 1.13.0: /auth/me may not carry display_name / avatar_url yet —
+      // merge them from GET /my-profile when the backend provides them.
+      // A 404 here (pre-1.13.0 backend) is fine: /auth/me stands alone.
+      try {
+        const profile = await api.get<{ display_name?: string | null; avatar_url?: string | null }>('/my-profile')
+        if (profile.display_name !== undefined) me.display_name = profile.display_name
+        if (profile.avatar_url !== undefined) me.avatar_url = profile.avatar_url
+      } catch {
+        // Profile endpoint not deployed yet — nothing to merge.
+      }
       setUser(me)
     } catch {
       setUser(null)

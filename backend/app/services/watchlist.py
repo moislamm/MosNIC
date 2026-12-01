@@ -50,6 +50,7 @@ logged — audit rows carry counts only.
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -155,6 +156,247 @@ def validate_target_text(text: str, *, user=None, role=None,
         public_confirmed=public_confirmed, db=db)
     result["lines_read"] = len((text or "").splitlines())
     return result
+
+
+# --- Per-engine list validation (1.17.4 engine lists, brief 2.3) --------
+
+_MASSDNS_NAME_RE = re.compile(r"[A-Za-z0-9_.*-]+(\.[A-Za-z0-9_.*-]+)*")
+_MAX_MASSDNS_NAMES = 10000
+
+
+def _validate_url_line(token: str, *, db=None, cache=None) -> str | None:
+    """URL validation mirroring _engine_factory._validate_url_target:
+    http/https, a host, and the host passes scope. Returns a
+    plain-language reason when invalid, else None."""
+    parts = urllib.parse.urlparse(
+        token if "://" in token else f"http://{token}")
+    if parts.scheme not in ("http", "https"):
+        return "target URL must start with http:// or https://"
+    host = parts.hostname
+    if not host:
+        return "target URL has no host"
+    try:
+        from .scope import TargetValidationError, enforce
+        if cache is not None:
+            if host not in cache:
+                try:
+                    enforce([host], db=db)
+                    cache[host] = None
+                except TargetValidationError as e:
+                    cache[host] = str(e)
+            err = cache[host]
+            if err is not None:
+                return err
+        else:
+            enforce([host], db=db)
+    except TargetValidationError as e:
+        return str(e)
+    return None
+
+
+def _ipv4_merged_count(parsed_entries) -> int:
+    """Merged IPv4 host count across parsed scope entries (version-4
+    intervals only; the same interval merge as scope's host count)."""
+    spans = sorted((s, e) for entry in parsed_entries
+                   for (s, e, v) in entry.intervals if v == 4)
+    total = 0
+    cur_start = cur_end = None
+    for s, e in spans:
+        if cur_start is None:
+            cur_start, cur_end = s, e
+        elif s <= cur_end + 1:
+            cur_end = max(cur_end, e)
+        else:
+            total += cur_end - cur_start + 1
+            cur_start, cur_end = s, e
+    if cur_start is not None:
+        total += cur_end - cur_start + 1
+    return total
+
+
+def validate_target_lines_for_engine(lines, engine, *, user=None, role=None,
+                                     public_confirmed=False,
+                                     db=None, mode="dir"):
+    """Validate parsed (line, target) pairs with ONE engine's rules
+    (1.17.4 engine lists, brief 2.3) — the same rules the engine's
+    create path uses, so a line accepted here is accepted there.
+    Returns the shared TargetListResult shape (accepted, rejected
+    with per-line reasons, total_hosts, allowed, errors, over_limit).
+
+    Per-engine rules, exactly as the brief specifies:
+    - masscan/zmap: scope rules + the 1.15.0 IPv4-only filter — a line
+      that resolves only to IPv6 is rejected with the same
+      plain-language reason the run would give.
+    - massdns: the name regex + best-effort resolve — an unresolvable
+      name is accepted (massdns records NXDOMAIN evidence); a
+      blocked/invalid name is rejected.
+    - domain/host engines: enforce([line]) — blocked ranges and
+      unresolvable names rejected with the reason.
+    - url engines: URL parse + host scope; ffuf additionally requires
+      FUZZ in the line.
+    - Gobuster: mode-aware — dns mode validates as a domain, dir/vhost
+      as a URL, using the form's current mode.
+    Raises ValueError for an unknown engine or for Prowler (its target
+    is provider:account, not a list) — the caller turns it into a 400.
+    """
+    from ..engines import ENGINE_SPECS
+    from .scope import (TargetValidationError, enforce, expand_targets,
+                        load_scope)
+    spec = ENGINE_SPECS.get(engine or "")
+    if spec is None:
+        raise ValueError(f"Unknown engine: {engine!r}")
+    kind = spec["target_kind"]
+    label = spec["label"]
+    if kind == "cloud":
+        raise ValueError(
+            "Prowler takes a provider:account, not a target list")
+    if not lines:
+        return {"accepted": [], "rejected": [], "total_hosts": 0,
+                "requires_public_confirmation": False, "allowed": False,
+                "errors": ["No targets found — the list is empty."],
+                "over_limit": False}
+    # Dedupe the expensive part (live finding 2026-12-01): enforce() /
+    # expand_targets() fetch crt.sh + DNS per token, and this loop calls
+    # them once per line — 51 identical domain lines stalled the async
+    # upload endpoint's event loop for minutes (one 15 s CT timeout
+    # each). Each distinct token is validated once per call; the verdict
+    # is reused for its duplicate lines. Per-line verdicts, line numbers
+    # and totals are unchanged — _ipv4_merged_count merges identical
+    # intervals, so duplicates do not inflate the host count.
+    _enforce_cache: dict[str, str | None] = {}
+    _expand_cache: dict[str, tuple] = {}
+
+    def _enforce_once(tok: str) -> None:
+        if tok not in _enforce_cache:
+            try:
+                enforce([tok], db=db)
+                _enforce_cache[tok] = None
+            except TargetValidationError as e:
+                _enforce_cache[tok] = str(e)
+        err = _enforce_cache[tok]
+        if err is not None:
+            raise TargetValidationError(err)
+
+    def _expand_once(tok: str):
+        if tok not in _expand_cache:
+            _expand_cache[tok] = expand_targets([tok], db=db)
+        return _expand_cache[tok]
+
+    accepted = []
+    rejected = []
+    v4_parsed = []  # parsed entries for accepted masscan/zmap lines
+    for lineno, tok in lines:
+        if kind == "targets":
+            # masscan/zmap: the create path in order — expand,
+            # enforce, then the IPv4-only filter.
+            try:
+                expanded, parsed = _expand_once(tok)
+                _enforce_once(tok)
+            except TargetValidationError as e:
+                rejected.append({"line": lineno, "input": tok,
+                                 "reason": str(e)})
+                continue
+            from scanner.engine_common import ipv4_only_targets
+            kept, _dropped = ipv4_only_targets(expanded)
+            if not kept:
+                rejected.append({
+                    "line": lineno, "input": tok,
+                    "reason": f"{tok} resolved only to IPv6 addresses; "
+                              f"{label} scans IPv4 only"})
+                continue
+            accepted.append(tok)
+            v4_parsed.extend(parsed)
+        elif kind == "domain_list":
+            # massdns: one token may hold several space/comma-separated
+            # names (the create path splits on [\s,;]+); each name is
+            # validated on its own line number.
+            names = [n.strip().rstrip(".") for n in
+                     re.split(r"[\s,;]+", tok) if n.strip()]
+            for name in names:
+                if not _MASSDNS_NAME_RE.fullmatch(name):
+                    rejected.append({"line": lineno, "input": name,
+                                     "reason": f"not a valid name: {name!r}"})
+                    continue
+                try:
+                    _enforce_once(name)
+                except TargetValidationError as e:
+                    # Only "Cannot resolve hostname" is tolerated —
+                    # massdns records it as NXDOMAIN evidence.
+                    if "Cannot resolve hostname" not in str(e):
+                        rejected.append({"line": lineno, "input": name,
+                                         "reason": str(e)})
+                        continue
+                accepted.append(name)
+        elif kind in ("domain", "host"):
+            try:
+                _enforce_once(tok)
+            except TargetValidationError as e:
+                rejected.append({"line": lineno, "input": tok,
+                                 "reason": str(e)})
+                continue
+            accepted.append(tok)
+        elif kind == "url":
+            reason = _validate_url_line(tok, db=db, cache=_enforce_cache)
+            if reason is not None:
+                rejected.append({"line": lineno, "input": tok,
+                                 "reason": reason})
+                continue
+            if engine == "ffuf" and "FUZZ" not in tok:
+                rejected.append({
+                    "line": lineno, "input": tok,
+                    "reason": "ffuf URL must contain the FUZZ keyword"})
+                continue
+            accepted.append(tok)
+        elif kind == "url_or_domain":
+            if str(mode or "dir").lower() == "dns":
+                try:
+                    _enforce_once(tok)
+                except TargetValidationError as e:
+                    rejected.append({"line": lineno, "input": tok,
+                                     "reason": str(e)})
+                    continue
+            else:
+                reason = _validate_url_line(tok, db=db, cache=_enforce_cache)
+                if reason is not None:
+                    rejected.append({"line": lineno, "input": tok,
+                                     "reason": reason})
+                    continue
+            accepted.append(tok)
+        else:
+            # Fallback: scope rules (same as the Nmap path).
+            try:
+                _enforce_once(tok)
+            except TargetValidationError as e:
+                rejected.append({"line": lineno, "input": tok,
+                                 "reason": str(e)})
+                continue
+            accepted.append(tok)
+    scope = load_scope(db)
+    errors = []
+    over_limit = False
+    if kind == "targets":
+        total_hosts = _ipv4_merged_count(v4_parsed)
+        if total_hosts > scope.max_hosts:
+            over_limit = True
+            errors.append(
+                f"Scan would cover {total_hosts} hosts, over the limit of "
+                f"{scope.max_hosts} — narrow the targets or raise "
+                f"'Max scan hosts' in Settings (admin only)")
+    elif kind == "domain_list":
+        total_hosts = len(accepted)
+        if len(accepted) > _MAX_MASSDNS_NAMES:
+            over_limit = True
+            errors.append(
+                f"massdns takes at most 10,000 names per run "
+                f"({len(accepted)} given)")
+    else:
+        total_hosts = len(accepted)
+    allowed = not rejected and not over_limit
+    return {"accepted": accepted, "rejected": rejected,
+            "total_hosts": total_hosts,
+            "requires_public_confirmation": False,
+            "allowed": allowed, "errors": errors,
+            "over_limit": over_limit}
 
 
 # --- settings-table access (watchlist_* keys, no migration) -------------

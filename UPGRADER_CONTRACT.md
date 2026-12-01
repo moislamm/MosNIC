@@ -210,8 +210,8 @@ returned by `GET /status`.
    stop app services (`docker compose stop backend nmap-scanner
    worker scheduler frontend nginx`), **keep postgres up**, drop
    + recreate the database, `psql < db.sql`. Never `docker compose
-   down -v` on real data (that deletes the pgdata volume — and the
-   data with it).
+   down -v` on real data (that deletes the pgdata volume — the
+   other-project lesson).
 3. `restore_images` — `docker compose pull` the image tags recorded
    in the snapshot manifest; if a tag is unavailable, rebuild from
    the restored tree instead. `result.restored_via` records which
@@ -290,11 +290,11 @@ path will read a manifest it does not understand).
   archive is the only durable artifact.
 - **Ownership (rule, found live 2026-11-28):** the upgrader runs as
   root, but every file it writes into the project tree must stay
-  owned by the project directory's owner.
-  An auto-rollback once restored `.env` / `docker-compose.yml` /
-  `VERSION` as root-owned 640, so `docker compose` as the project
-  owner failed with "permission denied" and the stack could not be
-  managed until ownership was restored by hand. Every script that writes into the
+  owned by the project directory's owner (mosnic on the server).
+  The 05:02 auto-rollback restored `.env` / `docker-compose.yml` /
+  `VERSION` as root-owned 640, so `docker compose` as mosnic failed
+  with "permission denied" and the stack could not be managed until
+  ownership was restored by hand. Every script that writes into the
   tree defines `fix_owner` (chown to the project directory's owner,
   failures swallowed) and calls it on what it writes:
   `snapshot.sh` chowns the staging dir BEFORE tarring (busybox tar

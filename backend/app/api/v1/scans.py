@@ -92,6 +92,14 @@ def create_scan(payload: ScanCreate, request: Request,
         if not has_permission(user, msf_perm):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
                                 detail=f"Requires permission '{msf_perm}'")
+    # 1.10.0: masscan/zmap scans are only created through their own
+    # validated paths (POST /masscan-runs, POST /zmap-runs) — the
+    # generic scan endpoint rejects them so a masscan run can never
+    # be created without its rate/ports validation.
+    if str(payload.scan_type or "").lower() in ("masscan", "zmap"):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f"scan_type {payload.scan_type!r} must be created via "
+                                   f"POST /{payload.scan_type}-runs, not POST /scans")
     # Resolve targets: an explicit list, a target preset, or a tag /
     # asset-class selector (A10 — the schema guarantees exactly one is
     # given). A preset is re-validated against the CURRENT scope here —
@@ -268,6 +276,8 @@ def list_scans(response: Response,
                asset_class: str | None = Query(None, description="Filter to scans that targeted devices in this asset class (name or id)"),
                tag: str | None = Query(None, description="Filter to scans that targeted devices carrying this tag"),
                archived: bool = Query(False, description="True lists only archived scans; default lists only non-archived"),
+               from_: str | None = Query(None, alias="from", description="Only scans created at or after this ISO 8601 UTC time"),
+               to: str | None = Query(None, description="Only scans created before this ISO 8601 UTC time"),
                skip: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=500),
                db: Session = Depends(get_db), user: User = Depends(require_permission("scans.view"))):
     """List scans, newest first. Response is still a bare JSON list (no
@@ -275,7 +285,16 @@ def list_scans(response: Response,
     (ignoring skip/limit) is returned in the X-Total-Count header for
     pagination. `search` matches targets (IP/hostname/CIDR text), status
     or scan_type, case-insensitive."""
+    try:
+        from ...services.dashboard_widgets import parse_range_params
+        range_from, range_to = parse_range_params(from_, to)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     q = db.query(Scan).filter(Scan.archived == archived)
+    if range_from is not None:
+        q = q.filter(Scan.created_at >= range_from)
+    if range_to is not None:
+        q = q.filter(Scan.created_at < range_to)
     if status_:
         q = q.filter(Scan.status == status_)
     if scan_type:
@@ -618,7 +637,25 @@ def restart_scan(scan_id: uuid.UUID, request: Request, db: Session = Depends(get
     write_audit(db, action="scan_restarted", component="scans",
                 description=f"Scan {scan.id} restarted", user=user,
                 ip_address=request.client.host if request.client else None)
-    _enqueue_scan(scan.id, db)
+    # 1.10.0: restart dispatches on scan_type — a masscan/zmap row
+    # re-enqueues run_masscan/run_zmap, everything else run_scan.
+    # (Otherwise a restarted masscan run would silently become an
+    # nmap run.) The send is best-effort like _enqueue_scan: a broker
+    # outage must leave the row PENDING (the worker picks it up on
+    # restart), never 500 the restart itself.
+    try:
+        if scan.scan_type == "masscan":
+            from worker.celery_app import celery_app
+            celery_app.send_task("worker.celery_app.run_masscan",
+                                 args=[str(scan.id)], queue="scans")
+        elif scan.scan_type == "zmap":
+            from worker.celery_app import celery_app
+            celery_app.send_task("worker.celery_app.run_zmap",
+                                 args=[str(scan.id)], queue="scans")
+        else:
+            _enqueue_scan(scan.id, db)
+    except Exception:
+        logger.exception("Failed to enqueue restarted scan %s", scan.id)
     return scan
 
 

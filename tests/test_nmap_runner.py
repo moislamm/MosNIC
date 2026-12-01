@@ -31,11 +31,14 @@ def test_validate_loopback_blocked():
             validate_targets([target])
 
 
-def test_validate_public_target_rejected():
+def test_validate_public_target_accepted():
+    # Public scope checks were removed 2026-11-29: public IPs and
+    # ranges are accepted like any other target. Blocked ranges
+    # (loopback etc.) are still refused — see the test above.
+    validate_targets(["8.8.8.8"])  # no raise
+    validate_targets(["1.2.3.0/24"])  # no raise
     with pytest.raises(TargetValidationError):
-        validate_targets(["8.8.8.8"])
-    with pytest.raises(TargetValidationError):
-        validate_targets(["1.2.3.0/24"])
+        validate_targets(["127.0.0.1"])
 
 
 def test_validate_bad_targets_rejected():
@@ -126,6 +129,64 @@ def test_build_args_vuln_with_explicit_ports():
     args = build_nmap_args(targets=["192.168.1.1"], scan_type="vuln", ports="22,80")
     assert "-p" in args and "22,80" in args
     assert "--script" in args and "vuln" in args
+
+
+def _profile(name: str) -> dict:
+    """One of the built-in seed profiles, by name (the real rows)."""
+    from backend.app.services.seed import BUILTIN_PROFILES
+
+    return next(p for p in BUILTIN_PROFILES if p["name"] == name)
+
+
+def test_build_args_full_tcp_scan_emits_one_p():
+    # 1.17.1: Full TCP Scan used to carry ports="1-65535" AND
+    # extra_args ["-sS", "-p", "1-65535"], so nmap got -p twice and
+    # quit with "Only 1 -p option allowed". Exactly one -p now.
+    args = build_nmap_args(targets=["192.168.1.1"], profile=_profile("Full TCP Scan"))
+    assert args.count("-p") == 1
+    assert args[args.index("-p") + 1] == "1-65535"
+    assert "--top-ports" not in args
+
+
+def test_build_args_comprehensive_emits_one_p():
+    args = build_nmap_args(targets=["192.168.1.1"], profile=_profile("Comprehensive Assessment"))
+    assert args.count("-p") == 1
+    assert args[args.index("-p") + 1] == "1-65535"
+    assert "--top-ports" not in args
+
+
+def test_build_args_user_ports_override_wins():
+    # An explicit ports override replaces the profile's ports — the
+    # profile's 1-65535 must not survive alongside the override.
+    args = build_nmap_args(targets=["192.168.1.1"], profile=_profile("Full TCP Scan"),
+                           ports="22,80")
+    assert args.count("-p") == 1
+    assert args[args.index("-p") + 1] == "22,80"
+    assert "1-65535" not in args
+
+
+def test_build_args_top_ports_profiles_emit_one_flag():
+    # Same duplicate pattern, --top-ports flavour: Network Inventory,
+    # Standard TCP Scan and UDP Discovery all carried the flag in both
+    # `ports` and `extra_args`.
+    for name, want in (("Network Inventory", "100"),
+                       ("Standard TCP Scan", "1000"),
+                       ("UDP Discovery", "100")):
+        args = build_nmap_args(targets=["192.168.1.1"], profile=_profile(name))
+        assert args.count("--top-ports") == 1, name
+        assert args[args.index("--top-ports") + 1] == want, name
+        assert "-p" not in args, name
+
+
+def test_build_args_stale_port_flag_in_extra_is_stripped():
+    # Defence in depth: a profile already stored in the DB with the
+    # duplicate (the seed fix alone cannot reach stored rows) is
+    # cured at build time — the ports field wins.
+    stale = dict(_profile("Full TCP Scan"))
+    stale["extra_args"] = ["-sS", "-p", "1-65535"]
+    args = build_nmap_args(targets=["192.168.1.1"], profile=stale)
+    assert args.count("-p") == 1
+    assert args[args.index("-p") + 1] == "1-65535"
 
 
 def test_probed_ports_explicit_and_range():

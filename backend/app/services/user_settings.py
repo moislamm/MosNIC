@@ -43,6 +43,7 @@ import re
 from sqlalchemy.orm import Session
 
 from ..models import Setting, UserSetting
+from .dashboard_widgets import default_layout
 
 MASKED_SECRET = "********"
 
@@ -62,6 +63,26 @@ USER_SETTING_KEYS = (
     "report_default_sections",
     "netbox_url",
     "netbox_token",
+    # Dashboard widgets + range (Alembic 0033, 1.13.0): one layout
+    # object (hidden + sizes + labels), the user's own custom widgets,
+    # and the per-user date range. Validated in validate_user_setting
+    # against the widget registry (§2.1/§7.1).
+    "dashboard_layout",
+    "dashboard_custom_widgets",
+    "dashboard_range",
+    # Dashboard tabs (1.17.7, multi-dashboard-tabs-brief.md): which
+    # tab is active, each engine tab's own layout + range, and the
+    # last-seen timestamp per tab (for the unread-critical badge).
+    # No migration — one more per-user key, validated the same way.
+    "dashboard_tabs",
+    # Columns per breakpoint (1.17.4, brief §3.3): how many grid
+    # columns the card grid uses on a wide screen, a tablet and a
+    # phone. Validated in validate_user_setting, 1–12 each.
+    "dashboard_columns",
+    # Inventory columns (1.17.12, inventory-columns-brief.md §3):
+    # the user's chosen columns in display order, {"columns": [...]}.
+    # Validated in validate_user_setting against the column registry.
+    "inventory_columns",
 )
 
 # Secrets among the per-user keys: never returned by GET, kept on a
@@ -80,6 +101,28 @@ def _default(key: str, user=None) -> str:
         return "senior"
     if key == "report_default_sections":
         return "[]"
+    if key == "dashboard_layout":
+        # 1.15.0 (§2.6): the empty default — every registered widget
+        # hidden. Computed from the registry at runtime, so a 35th
+        # widget stays hidden for no-row users too.
+        return json.dumps(default_layout(), sort_keys=True)
+    if key == "dashboard_custom_widgets":
+        return "[]"
+    if key == "dashboard_range":
+        return '{"from": null, "preset": "24h", "to": null}'
+    if key == "dashboard_tabs":
+        # 1.17.7: Global active, no per-tab entries yet (every tab
+        # starts EMPTY), nothing seen yet.
+        return '{"active": "global", "seen": {}, "tabs": {}}'
+    if key == "dashboard_columns":
+        # 1.17.4 (§3.3): the card grid is 6 columns wide on a desktop,
+        # 3 on a tablet, 1 on a phone unless the user changed it.
+        return '{"desktop": 6, "phone": 1, "tablet": 3}'
+    if key == "inventory_columns":
+        # 1.17.12 (§2/D14): today's 11 columns mapped through the
+        # `mac` split — the default renders identically to today.
+        from .inventory_columns import default_columns
+        return json.dumps({"columns": default_columns()}, sort_keys=True)
     return ""
 
 
@@ -151,12 +194,77 @@ def resolve_telegram(db: Session | None, config: dict | None,
     return token, (str(chat) if chat is not None else None)
 
 
-def validate_user_setting(key: str, value, user=None) -> str:
+def validate_user_setting(key: str, value, user=None, permissions=None) -> str:
     """Validate one per-user value; returns the canonical string to
     store. Raises ValueError on any bad value (the API turns it into
-    a 400)."""
+    a 400). `permissions` is the caller's permission keys (used only
+    by dashboard_layout's save-time gating, §7.1); when omitted it is
+    read from the user's role."""
     if key not in USER_SETTING_KEYS:
         raise ValueError(f"Unknown per-user setting: {key!r}")
+    if key in ("dashboard_layout", "dashboard_custom_widgets", "dashboard_range",
+               "dashboard_tabs"):
+        # Late import: the widget registry is the authority, and
+        # importing it here avoids a module-level cycle.
+        from .dashboard_widgets import (
+            validate_custom_widgets, validate_dashboard_tabs,
+            validate_layout, validate_range)
+        if key == "dashboard_layout":
+            if permissions is None:
+                permissions = list(getattr(getattr(user, "role", None),
+                                           "permissions", None) or [])
+            return validate_layout(value, permissions)
+        if key == "dashboard_custom_widgets":
+            return validate_custom_widgets(value)
+        if key == "dashboard_tabs":
+            if permissions is None:
+                permissions = list(getattr(getattr(user, "role", None),
+                                           "permissions", None) or [])
+            return validate_dashboard_tabs(value, permissions)
+        return validate_range(value)
+    if key == "dashboard_columns":
+        # 1.17.4 (§3.3): {desktop, tablet, phone}, each 1–12. A bad
+        # value is a 400 naming the range — never silently clamped.
+        raw = value
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw) if raw.strip() else {}
+            except ValueError:
+                raise ValueError(
+                    "dashboard_columns must be an object of desktop/tablet/phone to a column count")
+        if not isinstance(raw, dict):
+            raise ValueError(
+                "dashboard_columns must be an object of desktop/tablet/phone to a column count")
+        unknown = sorted(set(raw) - {"desktop", "tablet", "phone"})
+        if unknown:
+            raise ValueError(
+                f"dashboard_columns has unknown field(s): {', '.join(unknown)} "
+                f"(allowed: desktop, tablet, phone)")
+        defaults = {"desktop": 6, "tablet": 3, "phone": 1}
+        out = {}
+        for bp, default in defaults.items():
+            v = raw.get(bp, default)
+            if isinstance(v, bool) or not isinstance(v, int):
+                raise ValueError(
+                    f"dashboard_columns.{bp} must be a whole number from 1 to 12")
+            if v < 1 or v > 12:
+                raise ValueError(
+                    f"dashboard_columns.{bp} must be from 1 to 12 (got {v})")
+            out[bp] = v
+        return json.dumps(out, sort_keys=True)
+    if key == "inventory_columns":
+        # 1.17.12 (§3.1): {"columns": [...]} in display order,
+        # validated against the column registry — one validation path,
+        # shared by PUT /my-settings and any future caller. The
+        # caller's permissions gate which columns may be saved (§7);
+        # the inventory.customise save-time gate itself lives in
+        # api/v1/my_settings.py (a 403, not a 400).
+        from .inventory_columns import validate_columns
+        if permissions is None:
+            permissions = list(getattr(getattr(user, "role", None),
+                                       "permissions", None) or [])
+        return json.dumps({"columns": validate_columns(value, permissions)},
+                          sort_keys=True)
     if key in ("telegram_enabled", "notifications_enabled"):
         if isinstance(value, bool):
             return "true" if value else "false"

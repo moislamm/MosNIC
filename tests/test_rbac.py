@@ -171,7 +171,12 @@ def _seed_profile():
 
 def test_catalogue_has_34_contract_keys_plus_two_adopted():
     keys = [p["key"] for group in PERMISSION_GROUPS for p in group["permissions"]]
-    assert len(keys) == len(set(keys)) == 36
+    # 36 pre-1.10.0 keys + 84 engine keys (12 engines x 7 actions:
+    # 9 from 1.10.0 + Prowler/massdns/subfinder in 1.14.0)
+    # + 3 ARP sync keys (1.10.7) + 2 syslog / SIEM keys (1.12.0)
+    # + 2 dashboard/profile keys (1.13.0)
+    # + 1 inventory.customise key (1.17.12).
+    assert len(keys) == len(set(keys)) == 128
     assert set(ALL_PERMISSIONS) == set(keys)
     # The 34 contract keys are all present.
     contract = {
@@ -190,14 +195,34 @@ def test_catalogue_has_34_contract_keys_plus_two_adopted():
     assert contract <= set(ALL_PERMISSIONS)
     # Adopted WS-C keys (scheduled reports / webhooks) round out the 36.
     assert {"reports.schedule", "integrations.manage"} <= set(ALL_PERMISSIONS)
+    # 1.10.0 + 1.14.0 engine keys: 12 engines x 7 actions, uniform
+    # across engines.
+    from backend.app.engines import ENGINE_ACTIONS, ENGINE_SPECS
+    engine_keys = {f"{slug}.{a}" for slug in ENGINE_SPECS for a in ENGINE_ACTIONS}
+    assert len(engine_keys) == 84
+    assert engine_keys <= set(ALL_PERMISSIONS)
+    # 1.10.7 ARP sync keys: view for all roles, manage/sync at senior.
+    assert {"arpsync.view", "arpsync.manage", "arpsync.sync"} <= set(ALL_PERMISSIONS)
+    # 1.12.0 syslog / SIEM keys: view for all roles, manage at senior.
+    assert {"syslog.view", "syslog.manage"} <= set(ALL_PERMISSIONS)
 
 
 def test_base_role_default_sets_match_contract():
+    # 1.10.0 engine keys in the tier defaults (harvester-brief pattern):
+    # junior gets every engine's .view only; senior/manager get all 7
+    # per engine (manager inherits senior's set below). 1.10.7 ARP sync
+    # follows the same tiers: junior gets arpsync.view only, senior
+    # gets manage/sync too. 1.12.0 syslog / SIEM follows them too:
+    # junior gets syslog.view only, senior gets syslog.manage.
+    from backend.app.engines import ENGINE_ACTIONS, ENGINE_SPECS
+    engine_view = {f"{slug}.view" for slug in ENGINE_SPECS}
+    engine_all = {f"{slug}.{a}" for slug in ENGINE_SPECS for a in ENGINE_ACTIONS}
     assert set(BASE_ROLES["junior"]["permissions"]) == {
-        "dashboard.view", "system.view", "scans.view", "scans.create",
+        "dashboard.view", "dashboard.customise", "profile.edit",
+        "system.view", "scans.view", "scans.create",
         "scans.cancel", "findings.view", "reports.view", "reports.generate",
-        "inventory.view",
-    }
+        "inventory.view", "inventory.customise", "arpsync.view", "syslog.view",
+    } | engine_view
     assert set(BASE_ROLES["senior"]["permissions"]) == (
         set(BASE_ROLES["junior"]["permissions"]) | {
             "scans.restart", "scans.archive", "scans.delete",
@@ -205,7 +230,8 @@ def test_base_role_default_sets_match_contract():
             "reports.archive", "vuln.run", "pentest.zap",
             "pentest.metasploit.check", "schedules.manage", "profiles.manage",
             "reports.schedule", "integrations.manage",
-        })
+            "arpsync.manage", "arpsync.sync", "syslog.manage",
+        } | (engine_all - engine_view))
     assert set(BASE_ROLES["manager"]["permissions"]) == (
         set(BASE_ROLES["senior"]["permissions"]) | {
             "reports.delete", "inventory.delete", "notifications.manage",
@@ -217,8 +243,10 @@ def test_base_role_default_sets_match_contract():
 
 
 def test_permission_matrix_every_key_times_every_role():
-    """Every permission key x the four base roles (36 x 4 = 144
-    assertions), via the same has_permission() the endpoints use."""
+    """Every permission key x the four base roles (128 x 4 = 512
+    assertions — 36 pre-1.10.0 keys + 84 engine keys + 3 ARP sync keys
+    + 2 syslog / SIEM keys + 2 dashboard/profile keys (1.13.0)
+    + 1 inventory.customise key (1.17.12)), via the same has_permission() the endpoints use."""
     for role_name, spec in BASE_ROLES.items():
         user = SimpleNamespace(role=SimpleNamespace(permissions=list(spec["permissions"])))
         for key in ALL_PERMISSIONS:
@@ -440,12 +468,17 @@ def test_roles_catalogue_endpoint(rbac):
                            headers=rbac["headers"]["junior"])
     assert r.status_code == 200, r.text
     body = r.json()
-    assert len(body["all_permissions"]) == 36
+    # 36 pre-1.10.0 keys + 84 engine keys (12 engines x 7 actions)
+    # + 3 ARP sync keys (1.10.7) + 2 syslog / SIEM keys (1.12.0)
+    # + 2 dashboard/profile keys (1.13.0)
+    # + 1 inventory.customise key (1.17.12).
+    assert len(body["all_permissions"]) == 128
     assert set(body["all_permissions"]) == set(ALL_PERMISSIONS)
     assert {g["group"] for g in body["groups"]} >= {
         "Dashboard & System", "Scans", "Inventory",
         "Vulnerabilities & pen testing", "Reports", "Schedules & profiles",
         "Notifications", "Settings", "Users & roles", "Integrations",
+        "ARP sync", "SIEM / syslog",
     }
     for group in body["groups"]:
         for perm in group["permissions"]:
@@ -651,8 +684,17 @@ def test_migration_upgrade_on_sqlite(tmp_path):
             text("SELECT name, permissions FROM roles")).fetchall()}
         assert set(roles) == {"junior", "senior", "manager", "superadmin"}
         import json
-        assert set(json.loads(roles["superadmin"])) == set(ALL_PERMISSIONS)
-        assert set(json.loads(roles["junior"])) == set(BASE_ROLES["junior"]["permissions"])
+        # The migration seeds its OWN snapshot of the role defaults
+        # (BUILTIN_ROLES, duplicated in 000X on purpose — migrations
+        # must never import live code). It predates the 1.10.0 engine
+        # keys, so the seeded sets are the 36-key snapshot, NOT the
+        # live ALL_PERMISSIONS (99 keys); migration 0027 backfills
+        # the engine keys onto existing roles afterwards. Assert
+        # against the snapshot the migration actually carries.
+        snapshot = {name: set(perms)
+                    for name, _desc, perms in mig.BUILTIN_ROLES}
+        assert set(json.loads(roles["superadmin"])) == snapshot["superadmin"]
+        assert set(json.loads(roles["junior"])) == snapshot["junior"]
         users = {row[0]: row[1] for row in conn.execute(text(
             "SELECT u.username, r.name FROM users u JOIN roles r ON r.id = u.role_id"))}
         assert users == {"old_admin": "superadmin", "old_net": "senior",

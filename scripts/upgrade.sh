@@ -33,13 +33,13 @@ cd "${PROJECT_DIR}"
 
 # Ownership (found live 2026-11-28): this script runs as root (via the
 # upgrader sidecar), but every file it writes into the project tree must
-# stay owned by the project directory's owner (the project owner).
-# Root-owned .env (640) makes `docker compose` as the project owner fail with
+# stay owned by the project directory's owner (mosnic on the server).
+# Root-owned .env (640) makes `docker compose` as mosnic fail with
 # "permission denied" — exactly what the 05:02 auto-rollback did when
 # restore_tree copied root-owned files back into the tree.
 # fix_owner chowns to the project owner when it can be determined;
-# failures are swallowed (when run as the project owner the files are already
-# owned by the project owner, so the chown is a no-op).
+# failures are swallowed (when run as mosnic the files are already
+# mosnic-owned, so the chown is a no-op).
 PROJECT_OWNER="$(stat -c '%u:%g' "${PROJECT_DIR}" 2>/dev/null || echo "")"
 fix_owner() { [[ -n "${PROJECT_OWNER}" ]] && chown "${PROJECT_OWNER}" "$@" 2>/dev/null || true; }
 
@@ -267,9 +267,9 @@ tar xzf "${BUNDLE}" -C "${PROJECT_DIR}" \
     || fail "failed to extract bundle over the project tree"
 # Ownership (found live 2026-11-28): the bundle is extracted as root
 # (upgrader), so extracted files would land root-owned and `docker
-# compose` as the project owner would fail on the project files. Chown the whole
+# compose` as mosnic would fail on the project files. Chown the whole
 # tree back to the project owner — snapshots/, backups/ and releases/
-# are owned by the project owner too, so nothing is exempted.
+# are mosnic-owned too, so nothing is exempted.
 fix_owner -R "${PROJECT_DIR}"
 
 # 5. Rebuild ALL Python images ---------------------------------------------------
@@ -297,7 +297,7 @@ docker compose build backend worker nmap-scanner scheduler frontend \
 # flaw): a plain `docker compose up -d` compares every service's
 # resolved config, and the upgrader's bind mount `./:/project`
 # resolves to `/project` from inside its own container but to
-# `~/Downloads/nnic` from the host — the two views
+# `/home/mosnic/Downloads/nnic` from the host — the two views
 # always disagree, so `up` recreates the upgrader container even
 # when its image is unchanged (proven by differing
 # com.docker.compose.config-hash labels on the old/new containers,
@@ -326,9 +326,35 @@ docker compose exec -T backend sh -c "cd /app/backend && alembic upgrade head" \
 
 # 7. Restart nginx ------------------------------------------------------------------
 step "restart_nginx"
-# nginx caches the backend upstream IP at startup; after a backend
-# recreate it 502s until restarted (found live 2026-11-27).
-docker compose restart nginx || fail "nginx restart failed"
+# nginx caches the backend/frontend upstream IPs at startup; after an
+# app-container recreate it dials STALE addresses and 502s until
+# restarted (found live 2026-11-27, and again 2026-11-30 ~23:59: the
+# 1.17.0 restore recreated backend/frontend with new IPs while nginx
+# kept dialling 172.20.0.7 — health through nginx failed until nginx
+# was restarted; parent-verified, Mo: "go with the fix for now").
+# `docker compose up -d nginx` is NOT enough — it did NOT recreate the
+# container in the 1.18.1 attempt (update-20261130-231548): the
+# container stayed the 2026-11-28 one, so a release that adds a volume
+# (1.18.0 adds ./nginx/certs for HTTPS :8443) left it without the
+# mount and nginx died with "cannot load certificate" (emerg in the
+# log 23:31:17/20/23). Use --force-recreate: it always stops, removes
+# and creates a fresh container with the CURRENT mounts, and the fresh
+# nginx resolves the upstreams at startup (the backend is already up
+# — migrate just exec'd into it — so the "host not found in upstream"
+# failure that kept nginx out of the step-5 `up -d` list does not
+# apply here). `restart` alone would also re-resolve upstreams, but
+# it keeps the old container's mounts, so it cannot fix the missing-
+# mount failure.
+# Cert pre-flight (only when the live config actually requires the
+# cert — an uncommented ssl_certificate line): a missing cert must
+# fail HERE with a named message, never again as a mysterious nginx
+# death at health-check time. The deploy driver generates the
+# self-signed cert before triggering the upgrade.
+if grep -q "^[^#]*ssl_certificate" nginx/default.conf 2>/dev/null; then
+    [[ -f "nginx/certs/fullchain.pem" ]] || fail "nginx cert missing: nginx/certs/fullchain.pem not found but default.conf requires it (expected the deploy driver to generate it)"
+    [[ -f "nginx/certs/privkey.pem" ]] || fail "nginx cert missing: nginx/certs/privkey.pem not found but default.conf requires it (expected the deploy driver to generate it)"
+fi
+docker compose up -d --force-recreate nginx || fail "nginx up failed"
 
 # 8. Health checks --------------------------------------------------------------------
 step "health_checks"
@@ -337,10 +363,30 @@ for _ in $(seq 1 24); do
     sleep 5
 done
 backend_healthy || fail "backend /health did not return 200 after the upgrade"
+# Through-nginx check: backend_healthy hits the backend DIRECTLY
+# (http://backend:8000), so it cannot see a stale-upstream nginx.
+# A stale nginx (Up but dialling old upstream IPs) passes every check
+# above — and the compose-ps check below cannot see it either, because
+# "(unhealthy)" contains the substring "healthy" (the grep -viE
+# "healthy|Up" filters it out). Ask nginx itself for /api/v1/health
+# through its proxy; this is the check the parent runs live
+# (curl :8080/api/v1/health) and the one that caught the 2026-11-30
+# ~23:59 outage (stale 172.20.0.7, nginx (unhealthy), backend fine).
+NGINX_OK=0
+for _ in $(seq 1 12); do
+    if docker compose exec -T nginx wget -q -O- http://127.0.0.1:80/api/v1/health 2>/dev/null | grep -q '"status":"ok"'; then NGINX_OK=1; break; fi
+    sleep 5
+done
+[[ "${NGINX_OK}" == "1" ]] || fail "health through nginx did not return {\"status\":\"ok\"} — nginx may be dialling stale upstream addresses (restart/recreate it)"
+log "    health through nginx: ok"
 if [[ -n "${ALEMBIC_HEAD}" ]]; then
     CURRENT="$(docker compose exec -T backend sh -c "cd /app/backend && alembic current" 2>/dev/null | grep -oE '^[0-9a-zA-Z_]+' | head -n1 || true)"
     [[ "${CURRENT}" == "${ALEMBIC_HEAD}" ]] || fail "alembic current (${CURRENT}) != target head (${ALEMBIC_HEAD})"
     log "    alembic current: ${CURRENT}"
+fi
+if docker compose ps --format '{{.Name}} {{.Status}}' | grep -qi "unhealthy"; then
+    docker compose ps || true
+    fail "a service is unhealthy after the upgrade (see docker compose ps above)"
 fi
 if ! docker compose ps --format '{{.Name}} {{.Status}}' | grep -viE "healthy|Up" | grep -q .; then
     log "    all services up"

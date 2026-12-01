@@ -1,8 +1,29 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react'
-import { Link } from 'react-router-dom'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
+import { Link, useLocation } from 'react-router-dom'
 import { api, asArray, getErrorMessage } from '../api/client'
 import type { NotificationSetting, ScheduledReport } from '../api/types'
-import { Badge, Button, Card, CardHeader, EmptyState, ErrorBox, Field, Skeleton, inputCls, useToast } from '../components/ui'
+import {
+  DASHBOARD_TABS,
+  DEFAULT_COLUMNS,
+  DEFAULT_LAYOUT,
+  DEFAULT_RANGE,
+  DEFAULT_TABS_STATE,
+  normaliseWidgetsResponse,
+  parseColumns,
+  parseDashboardTabs,
+  parseLayout,
+  sizeLabel,
+  tabLabel,
+  widgetPermitted,
+  withForbiddenHidden,
+  type CustomWidget,
+  type DashboardColumns,
+  type DashboardLayout,
+  type DashboardTabBadge,
+  type DashboardTabs,
+  type WidgetEntry,
+} from '../api/dashboard'
+import { Badge, Button, Card, CardHeader, ConfirmDialog, EmptyState, ErrorBox, Field, Skeleton, inputCls, selectAutoCls, useToast } from '../components/ui'
 import { PageHeader } from '../components/Layout'
 import { useAuth } from '../context/AuthContext'
 
@@ -13,7 +34,7 @@ import { useAuth } from '../context/AuthContext'
  *  own scheduled reports. Nothing here shows or edits another user's
  *  settings (the backend 403s any such attempt, even for a
  *  superadmin). System-wide settings (SMTP server, Telegram bot
- *  token, scanning scope, RADIUS, roles, backups) live under System
+ *  token, RADIUS, roles, backups) live under System
  *  settings instead and are superadmin-only. */
 
 const CHANNELS = ['email', 'telegram', 'webhook'] as const
@@ -67,7 +88,8 @@ function parseSections(raw: string | undefined): string[] {
 
 export default function MySettings() {
   const { push } = useToast()
-  const { user } = useAuth()
+  const { user, hasPermission } = useAuth()
+  const canCustomise = hasPermission('dashboard.customise')
   const [settings, setSettings] = useState<MySettings | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -102,6 +124,36 @@ export default function MySettings() {
   const [netboxSource, setNetboxSource] = useState<string>('none')
   const [netboxTesting, setNetboxTesting] = useState(false)
   const [netboxTestResult, setNetboxTestResult] = useState('')
+
+  // Dashboard section (1.13.0): the toggle list — only widgets the
+  // user may see, never a forbidden widget, not even disabled.
+  // dashWidgetsAll keeps the FULL registry (unfiltered) so layout saves
+  // can carry the forbidden widgets in `hidden` (withForbiddenHidden);
+  // dashWidgets is the permitted-only display list.
+  const [dashWidgets, setDashWidgets] = useState<WidgetEntry[]>([])
+  const [dashWidgetsAll, setDashWidgetsAll] = useState<WidgetEntry[]>([])
+  const [dashLayout, setDashLayout] = useState<DashboardLayout>(DEFAULT_LAYOUT)
+  // The Global layout, kept apart from the selected tab's layout
+  // (1.17.7): dashLayout is always the SELECTED tab's working copy.
+  const [dashGlobalLayout, setDashGlobalLayout] = useState<DashboardLayout>(DEFAULT_LAYOUT)
+  // The tab the Dashboard card is editing (1.17.7) + the stored
+  // envelope + the visible tabs (for the selector + the custom
+  // widgets' tab picker).
+  const [dashTab, setDashTab] = useState('global')
+  const [dashTabsState, setDashTabsState] = useState<DashboardTabs>(DEFAULT_TABS_STATE)
+  const [dashTabBadges, setDashTabBadges] = useState<DashboardTabBadge[]>([])
+  const [dashCustomWidgets, setDashCustomWidgets] = useState<CustomWidget[]>([])
+  const [dashColumns, setDashColumns] = useState<DashboardColumns>(DEFAULT_COLUMNS)
+  const [columnsDraft, setColumnsDraft] = useState<Record<keyof DashboardColumns, string>>({ desktop: '6', tablet: '3', phone: '1' })
+  const columnsTimer = useRef<number | null>(null)
+  const [resetOpen, setResetOpen] = useState(false)
+  const [resetting, setResetting] = useState(false)
+  // 1.17.13: rename is click-to-edit — the name is plain text until
+  // the pencil is tapped, then an inline input (Enter or blur saves,
+  // Esc cancels). The old always-visible rename input cost a line
+  // of width on every widget row.
+  const [renamingWidget, setRenamingWidget] = useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
 
   const loadRows = useCallback(() => {
     api
@@ -142,10 +194,85 @@ export default function MySettings() {
       .get<{ source?: string }>('/netbox/status')
       .then((s) => setNetboxSource(s.source ?? 'none'))
       .catch(() => undefined)
+    // Dashboard widgets (1.13.0): registry + this user's layout.
+    // The layout comes from the same /my-settings response above, so
+    // this fetch reads it from the state setter's source via a second
+    // read of the settings object (kept in a local for this load).
+    api
+      .get<MySettings>('/my-settings')
+      .then((s) => {
+        const layout = parseLayout(s.dashboard_layout)
+        setDashLayout(layout)
+        setDashGlobalLayout(layout)
+        setDashTabsState(parseDashboardTabs(s.dashboard_tabs))
+        const cols = parseColumns(s.dashboard_columns)
+        setDashColumns(cols)
+        setColumnsDraft({ desktop: String(cols.desktop), tablet: String(cols.tablet), phone: String(cols.phone) })
+        return api
+          .get('/dashboard/widgets')
+          .then((w) => normaliseWidgetsResponse(w, layout))
+          .catch(() => normaliseWidgetsResponse(null, layout))
+      })
+      .then((norm) => {
+        setDashWidgetsAll(norm.widgets)
+        setDashWidgets(norm.widgets.filter((x) => widgetPermitted(x, hasPermission)))
+        setDashCustomWidgets(norm.custom_widgets)
+      })
+      .catch(() => undefined)
+    // The visible tabs (1.17.7): the Dashboard card's tab selector
+    // and the custom widgets' tab picker list these only.
+    api
+      .get<{ tabs: DashboardTabBadge[] }>('/dashboard/tabs')
+      .then((b) => setDashTabBadges(b.tabs ?? []))
+      .catch(() => undefined)
     loadRows()
     loadScheduled()
-  }, [loadRows, loadScheduled])
+  }, [loadRows, loadScheduled, hasPermission])
   useEffect(load, [load])
+
+  /** The tabs the Dashboard card may offer: the visible tabs when
+   *  known, else Global + every engine tab. */
+  const dashTabOptions: DashboardTabBadge[] =
+    dashTabBadges.length > 0
+      ? dashTabBadges
+      : [{ slug: 'global', label: 'Global', running: false, critical_since_seen: null },
+         ...DASHBOARD_TABS.map((t) => ({ slug: t.slug, label: t.label, running: false, critical_since_seen: null }))]
+
+  /** Switch the Dashboard card to another tab (1.17.7): the toggle
+   *  list shows that tab's widgets — the KPIs and other engines'
+   *  summary widgets never appear on an engine tab. */
+  function switchDashTab(tab: string) {
+    setDashTab(tab)
+    const layoutForTab =
+      tab === 'global' ? dashGlobalLayout : (dashTabsState.tabs[tab]?.layout ?? DEFAULT_LAYOUT)
+    setDashLayout(layoutForTab)
+    api
+      .get(`/dashboard/widgets?tab=${tab}`)
+      .then((w) => normaliseWidgetsResponse(w, layoutForTab))
+      .then((norm) => {
+        setDashWidgetsAll(norm.widgets)
+        setDashWidgets(
+          norm.widgets.filter(
+            (x) =>
+              widgetPermitted(x, hasPermission) &&
+              (tab === 'global' || (x.scope ?? 'all') === 'all' || (x.scope ?? 'all') === tab),
+          ),
+        )
+        setDashCustomWidgets(norm.custom_widgets)
+      })
+      .catch(() => undefined)
+  }
+
+  /** Move one of the user's own widgets to another tab (1.17.7). */
+  async function moveCustomWidget(w: CustomWidget, tab: string) {
+    try {
+      const updated = await api.put<CustomWidget>(`/dashboard/custom-widgets/${w.id}`, { tab })
+      setDashCustomWidgets((prev) => prev.map((x) => (x.id === w.id ? updated : x)))
+      push('success', `Moved “${w.label}” to the ${tabLabel(tab)} dashboard`)
+    } catch (err) {
+      push('error', getErrorMessage(err))
+    }
+  }
 
   async function save(section: string, body: Record<string, unknown>): Promise<boolean> {
     setSaving(section)
@@ -248,6 +375,153 @@ export default function MySettings() {
     )
   }
 
+  // ---- Dashboard section (1.13.0) ----
+  async function saveDashboardLayout(next: DashboardLayout) {
+    // The backend gate (§7.1) rejects any save whose visible set
+    // contains a widget the caller may not see — the persisted layout
+    // must carry the forbidden widgets in `hidden` (withForbiddenHidden).
+    // Without this a user lacking one widget's permission could never
+    // save any layout change at all.
+    const toSave = withForbiddenHidden(next, dashWidgetsAll, hasPermission)
+    setDashLayout(toSave)
+    setDashWidgets((prev) =>
+      prev.map((w) => ({
+        ...w,
+        visible: !toSave.hidden.includes(w.key),
+        size: toSave.sizes[w.key] ?? w.size,
+        label: toSave.labels[w.key] || w.title,
+      })),
+    )
+    try {
+      if (dashTab === 'global') {
+        setDashGlobalLayout(toSave)
+        await api.put('/my-settings', { dashboard_layout: toSave })
+      } else {
+        // An engine tab writes its entry in dashboard_tabs (§2.1).
+        const nextTabs: DashboardTabs = {
+          ...dashTabsState,
+          tabs: {
+            ...dashTabsState.tabs,
+            [dashTab]: {
+              layout: toSave,
+              range: dashTabsState.tabs[dashTab]?.range ?? DEFAULT_RANGE,
+            },
+          },
+        }
+        setDashTabsState(nextTabs)
+        await api.put('/my-settings', { dashboard_tabs: nextTabs })
+      }
+    } catch (err) {
+      push('error', getErrorMessage(err))
+    }
+  }
+
+  function toggleDashboardWidget(w: WidgetEntry) {
+    const hidden = dashLayout.hidden.includes(w.key)
+      ? dashLayout.hidden.filter((k) => k !== w.key)
+      : [...dashLayout.hidden, w.key]
+    void saveDashboardLayout({ ...dashLayout, hidden })
+  }
+
+  function resizeDashboardWidget(w: WidgetEntry, size: [number, number]) {
+    void saveDashboardLayout({ ...dashLayout, sizes: { ...dashLayout.sizes, [w.key]: size } })
+  }
+
+  function renameDashboardWidget(w: WidgetEntry, label: string) {
+    const labels = { ...dashLayout.labels }
+    if (label.trim() === '') delete labels[w.key]
+    else labels[w.key] = label.trim().slice(0, 60)
+    void saveDashboardLayout({ ...dashLayout, labels })
+  }
+
+  /** Columns per breakpoint (1.17.4, brief §3.3): saved debounced
+   *  through PUT /my-settings {dashboard_columns}; the backend
+   *  refuses anything outside 1–12, so only a valid number saves.
+   *  Resetting the dashboard to empty leaves the columns alone —
+   *  they are a display preference, not widgets. */
+  function saveColumns(next: DashboardColumns) {
+    setDashColumns(next)
+    if (columnsTimer.current !== null) window.clearTimeout(columnsTimer.current)
+    columnsTimer.current = window.setTimeout(() => {
+      api.put('/my-settings', { dashboard_columns: next }).catch((e) => push('error', getErrorMessage(e)))
+    }, 500)
+  }
+
+  function changeColumns(bp: keyof DashboardColumns, raw: string) {
+    setColumnsDraft((prev) => ({ ...prev, [bp]: raw }))
+    const n = Number(raw)
+    if (!Number.isInteger(n) || n < 1 || n > 12) return
+    saveColumns({ ...dashColumns, [bp]: n })
+  }
+
+  /** The seven KPI widgets are always compact (1.17.4, brief §3.4)
+   *  — their only allowed size is [1, 1]. */
+  function isKpiWidget(w: WidgetEntry): boolean {
+    return w.sizes.length === 1 && w.sizes[0][0] === 1 && w.sizes[0][1] === 1
+  }
+
+  /** The Dashboard card's grouped table (1.17.13, brief §4.2): the
+   *  widget rows in four groups — KPI strip first, then In range,
+   *  Live now, Shortcut. A KPI is never listed twice: the strip
+   *  takes precedence over the kind, and any kind that is neither
+   *  range-aware nor a tool falls under Live now. */
+  const dashGroups: { key: string; label: string; widgets: WidgetEntry[] }[] = [
+    { key: 'kpi', label: 'KPI strip', widgets: dashWidgets.filter(isKpiWidget) },
+    { key: 'range', label: 'In range', widgets: dashWidgets.filter((w) => !isKpiWidget(w) && w.kind === 'range-aware') },
+    { key: 'live', label: 'Live now', widgets: dashWidgets.filter((w) => !isKpiWidget(w) && w.kind !== 'range-aware' && w.kind !== 'tool') },
+    { key: 'tool', label: 'Shortcut', widgets: dashWidgets.filter((w) => !isKpiWidget(w) && w.kind === 'tool') },
+  ].filter((g) => g.widgets.length > 0)
+
+  async function resetDashboard() {
+    setResetting(true)
+    try {
+      // The endpoint returns the empty defaults (§2.6) — set state
+      // from them, never from a hardcoded full layout. Reset clears
+      // every tab (1.17.7), not just Global.
+      const res = await api.del<{ dashboard_layout: unknown; dashboard_range: unknown; dashboard_tabs: unknown }>('/my-settings/dashboard')
+      const layout = parseLayout(res.dashboard_layout)
+      setDashLayout(layout)
+      setDashGlobalLayout(layout)
+      setDashTabsState(parseDashboardTabs(res.dashboard_tabs))
+      setDashTab('global')
+      setDashWidgetsAll((prev) =>
+        prev.map((w) => ({
+          ...w,
+          visible: !layout.hidden.includes(w.key),
+          size: w.default_size,
+          label: w.title,
+        })),
+      )
+      setDashWidgets((prev) =>
+        prev.map((w) => ({
+          ...w,
+          visible: !layout.hidden.includes(w.key),
+          size: w.default_size,
+          label: w.title,
+        })),
+      )
+      push('success', 'Dashboard reset to empty on every tab — your own widgets (notes, feeds, links) were kept.')
+    } catch (err) {
+      push('error', getErrorMessage(err))
+    } finally {
+      setResetting(false)
+      setResetOpen(false)
+    }
+  }
+
+  // 1.17.0 global search deep-link: /my-settings#section-<id> scrolls
+  // that card into view. Runs on hash change and once the page has
+  // loaded, so a link landed on while loading still resolves.
+  const location = useLocation()
+  useEffect(() => {
+    const hash = location.hash || ''
+    if (!hash.startsWith('#section-')) return
+    const t = window.setTimeout(() => {
+      document.getElementById(hash.slice(1))?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }, 100)
+    return () => window.clearTimeout(t)
+  }, [location.hash, loading])
+
   if (loading) {
     return (
       <div>
@@ -265,11 +539,219 @@ export default function MySettings() {
         sub={`Signed in as ${user?.username ?? ''} — these are your own settings. Nobody else sees them, and changing them never affects another user.`}
       />
 
+      {/* Profile card (1.13.0): the profile page lives at /profile. */}
+      <Link to="/profile" className="mb-4 block rounded-xl border border-slate-200 bg-white p-5 shadow-sm hover:ring-1 hover:ring-teal-500/50 dark:border-slate-800 dark:bg-slate-900">
+        <p className="font-semibold">Your profile — name, photo and password</p>
+        <p className="mt-0.5 text-sm text-slate-500 dark:text-slate-400">Change your display name, username, email, profile photo and password.</p>
+      </Link>
+
       <div className="grid gap-4 lg:grid-cols-2">
+        {/* Dashboard (1.13.0) */}
+        <Card id="section-dashboard" className="scroll-mt-20 p-4 lg:col-span-2">
+          <CardHeader
+            title="Dashboard"
+            sub="Your dashboard starts empty — switch on the widgets you want. A hidden widget keeps its size and comes back at that size when shown again."
+          />
+          <div className="space-y-3 p-4">
+            {!canCustomise && (
+              <p className="text-sm text-slate-500 dark:text-slate-400">Your role does not allow changing the dashboard layout.</p>
+            )}
+            {/* Dashboard tab (1.17.7): the toggles, sizes and names
+                below apply to the selected tab — Global first, then
+                one tab per engine. */}
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="text-sm font-medium" htmlFor="ms-dash-tab">
+                Dashboard tab
+              </label>
+              <select
+                id="ms-dash-tab"
+                className={inputCls}
+                value={dashTab}
+                disabled={!canCustomise}
+                onChange={(e) => switchDashTab(e.target.value)}
+              >
+                {dashTabOptions.map((t) => (
+                  <option key={t.slug} value={t.slug}>
+                    {t.label}
+                  </option>
+                ))}
+              </select>
+              <span className="text-xs text-slate-500 dark:text-slate-400">The widgets below belong to this tab.</span>
+            </div>
+            {/* Columns per breakpoint (1.17.4, brief §3.3): how many
+                columns the card grid uses on a wide screen, a tablet
+                and a phone. 1–12 each; widgets wider than the grid
+                shrink to fit. */}
+            <div className="flex flex-wrap items-end gap-4 rounded-lg border border-slate-200 px-3 py-2 dark:border-slate-700">
+              {(
+                [
+                  ['desktop', 'Columns on a wide screen'],
+                  ['tablet', 'Columns on a tablet'],
+                  ['phone', 'Columns on a phone'],
+                ] as [keyof DashboardColumns, string][]
+              ).map(([bp, label]) => (
+                <label key={bp} className="text-sm">
+                  <span className="mb-1 block font-medium">{label}</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={12}
+                    step={1}
+                    className={`${inputCls} w-20 py-1 text-sm`}
+                    value={columnsDraft[bp]}
+                    disabled={!canCustomise}
+                    aria-label={label}
+                    onChange={(e) => changeColumns(bp, e.target.value)}
+                  />
+                </label>
+              ))}
+              <p className="pb-1 text-xs text-slate-500 dark:text-slate-400">1–12 columns each. Widgets wider than the grid shrink to fit.</p>
+            </div>
+            {dashWidgets.length === 0 ? (
+              <p className="text-sm text-slate-500 dark:text-slate-400">Loading widgets…</p>
+            ) : (
+              <div className="space-y-3">
+                {dashGroups.map((g) => (
+                  <div key={g.key}>
+                    <h3 className="mb-1 text-xs font-semibold tracking-wide text-slate-500 uppercase dark:text-slate-400">
+                      {g.label} ({g.widgets.length})
+                    </h3>
+                    <ul className="divide-y divide-slate-200 rounded-lg border border-slate-200 dark:divide-slate-800 dark:border-slate-700">
+                      {g.widgets.map((w) => {
+                        const hidden = dashLayout.hidden.includes(w.key)
+                        const renaming = renamingWidget === w.key
+                        return (
+                          <li key={w.key} className="flex flex-wrap items-center gap-2 px-2 py-1.5 text-sm">
+                            <label className="flex min-w-0 items-center gap-2 font-medium">
+                              <input
+                                type="checkbox"
+                                className="h-4 w-4 shrink-0 accent-teal-600"
+                                checked={!hidden}
+                                disabled={!canCustomise}
+                                onChange={() => toggleDashboardWidget(w)}
+                              />
+                              <span className="truncate">
+                                {w.label}
+                                {w.label !== w.title && <span className="ml-1 text-xs font-normal text-slate-500">({w.title})</span>}
+                              </span>
+                            </label>
+                            {/* 1.17.14: no flex-wrap INSIDE the
+                                controls — the size select used to
+                                fill the span (w-full beat w-auto)
+                                and push the pencil onto a second
+                                line. The row itself still wraps, so
+                                on a phone the whole control group
+                                drops below the label instead. */}
+                            <span className="ml-auto flex items-center gap-2">
+                              {isKpiWidget(w) ? (
+                                <span className="text-xs text-slate-500 dark:text-slate-400">Always compact</span>
+                              ) : (
+                                <select
+                                  className={selectAutoCls}
+                                  value={`${w.size[0]}x${w.size[1]}`}
+                                  disabled={!canCustomise}
+                                  aria-label={`Size of ${w.label}`}
+                                  onChange={(e) => {
+                                    const [c, r] = e.target.value.split('x').map(Number)
+                                    resizeDashboardWidget(w, [c, r])
+                                  }}
+                                >
+                                  {w.sizes.map((s) => (
+                                    <option key={`${s[0]}x${s[1]}`} value={`${s[0]}x${s[1]}`}>
+                                      {sizeLabel(s, dashColumns.desktop)}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                              {renaming ? (
+                                <input
+                                  className={`${inputCls} w-40 py-1 text-xs`}
+                                  value={renameDraft}
+                                  maxLength={60}
+                                  autoFocus
+                                  aria-label={`Rename ${w.title}`}
+                                  onChange={(e) => setRenameDraft(e.target.value)}
+                                  onBlur={() => {
+                                    if (renameDraft !== w.label) renameDashboardWidget(w, renameDraft)
+                                    setRenamingWidget(null)
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      if (renameDraft !== w.label) renameDashboardWidget(w, renameDraft)
+                                      setRenamingWidget(null)
+                                    } else if (e.key === 'Escape') {
+                                      setRenamingWidget(null)
+                                    }
+                                  }}
+                                />
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                                  disabled={!canCustomise}
+                                  aria-label={`Rename ${w.title}`}
+                                  title={`Rename ${w.title}`}
+                                  onClick={() => {
+                                    setRenameDraft(w.label)
+                                    setRenamingWidget(w.key)
+                                  }}
+                                >
+                                  <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                    <path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z" />
+                                  </svg>
+                                </button>
+                              )}
+                            </span>
+                          </li>
+                        )
+                      })}
+                    </ul>
+                  </div>
+                ))}
+              </div>
+            )}
+            {/* My widgets (1.17.7): each of the user's own widgets
+                shows which tab it lives on, and moving it there moves
+                the widget — it leaves the tab it was on. */}
+            {dashCustomWidgets.length > 0 && (
+              <div>
+                <h3 className="mb-2 text-sm font-semibold">My widgets ({dashCustomWidgets.length})</h3>
+                <ul className="space-y-2">
+                  {dashCustomWidgets.map((w) => (
+                    <li key={w.id} className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-sm dark:border-slate-700">
+                      <span className="font-medium">{w.label}</span>
+                      <span className="text-xs text-slate-500 dark:text-slate-400">on: {tabLabel(w.tab ?? 'global')}</span>
+                      <select
+                        className={`${selectAutoCls} ml-auto`}
+                        value={w.tab ?? 'global'}
+                        disabled={!canCustomise}
+                        aria-label={`Move ${w.label} to another dashboard tab`}
+                        onChange={(e) => void moveCustomWidget(w, e.target.value)}
+                      >
+                        {dashTabOptions.map((t) => (
+                          <option key={t.slug} value={t.slug}>
+                            {t.label}
+                          </option>
+                        ))}
+                      </select>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            <div className="flex flex-wrap items-center gap-3">
+              <Button variant="secondary" disabled={!canCustomise || resetting} onClick={() => setResetOpen(true)}>
+                Reset dashboard to empty
+              </Button>
+              <p className="text-xs text-slate-500 dark:text-slate-400">Reset removes all built-in widgets from every dashboard tab. Your own widgets — notes, feeds, links — stay.</p>
+            </div>
+          </div>
+        </Card>
+
         {/* Notifications */}
-        <Card className="p-5">
+        <Card id="section-notifications" className="scroll-mt-20 p-4">
           <CardHeader title="Notifications" sub="Which events alert you, and how. Turn everything off here to silence your own alerts without affecting anyone else." />
-          <div className="space-y-3 p-5">
+          <div className="space-y-3 p-4">
             <label className="flex items-center gap-2 text-sm">
               <input type="checkbox" className="h-4 w-4 accent-teal-600" checked={notificationsEnabled} onChange={(e) => setNotificationsEnabled(e.target.checked)} />
               All notifications for me
@@ -291,46 +773,61 @@ export default function MySettings() {
             </Button>
           </div>
 
-          <div className="border-t border-slate-200 px-5 py-4 dark:border-slate-800">
+          <div className="border-t border-slate-200 px-4 py-3 dark:border-slate-800">
             <h3 className="mb-2 text-sm font-semibold">My notification rules ({rows.length})</h3>
             {rows.length === 0 ? (
               <p className="text-sm text-slate-500 dark:text-slate-400">No rules yet — add one below. Each rule is yours only.</p>
             ) : (
-              <ul className="space-y-2">
-                {rows.map((row) => (
-                  <li key={String(row.id)} className="flex flex-wrap items-center gap-2 text-sm">
-                    <Badge color={row.enabled ? 'green' : 'slate'}>{row.enabled ? 'on' : 'off'}</Badge>
-                    <span className="font-medium">{row.channel}</span>
-                    <span className="text-slate-500">{row.event_type}</span>
-                    <span className="text-xs text-slate-500">
-                      {row.channel === 'telegram'
-                        ? (configString(row.config, 'chat_id') || 'my chat id from below')
-                        : row.channel === 'email'
-                          ? configString(row.config, 'recipients')
-                          : configString(row.config, 'url')}
-                    </span>
-                    <span className="ml-auto flex gap-1">
-                      <Button variant="secondary" onClick={() => void toggleRow(row)}>
-                        {row.enabled ? 'Disable' : 'Enable'}
-                      </Button>
-                      <Button variant="danger" onClick={() => void deleteRow(row)}>
-                        Delete
-                      </Button>
-                    </span>
-                  </li>
-                ))}
-              </ul>
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="text-left text-xs text-slate-500 dark:text-slate-400">
+                    <th scope="col" className="py-1 pr-2 font-medium">Status</th>
+                    <th scope="col" className="py-1 pr-2 font-medium">Channel</th>
+                    <th scope="col" className="py-1 pr-2 font-medium">Event</th>
+                    <th scope="col" className="py-1 pr-2 font-medium">Details</th>
+                    <th scope="col" className="py-1 text-right font-medium">Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map((row) => (
+                    <tr key={String(row.id)} className="border-t border-slate-200 dark:border-slate-800">
+                      <td className="py-1.5 pr-2">
+                        <Badge color={row.enabled ? 'green' : 'slate'}>{row.enabled ? 'on' : 'off'}</Badge>
+                      </td>
+                      <td className="py-1.5 pr-2 font-medium whitespace-nowrap">{row.channel}</td>
+                      <td className="py-1.5 pr-2 whitespace-nowrap text-slate-500">{row.event_type}</td>
+                      <td className="py-1.5 pr-2 text-xs break-all text-slate-500">
+                        {row.channel === 'telegram'
+                          ? (configString(row.config, 'chat_id') || 'my chat id from below')
+                          : row.channel === 'email'
+                            ? configString(row.config, 'recipients')
+                            : configString(row.config, 'url')}
+                      </td>
+                      <td className="py-1.5 text-right whitespace-nowrap">
+                        <span className="inline-flex gap-1">
+                          <Button variant="secondary" onClick={() => void toggleRow(row)}>
+                            {row.enabled ? 'Disable' : 'Enable'}
+                          </Button>
+                          <Button variant="danger" onClick={() => void deleteRow(row)}>
+                            Delete
+                          </Button>
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             )}
             <form onSubmit={createRow} className="mt-4 grid gap-3 border-t border-slate-200 pt-4 dark:border-slate-800">
               <div className="grid gap-3 md:grid-cols-2">
-                <Field label="Channel" htmlFor="ms-channel">
+                <Field dense label="Channel" htmlFor="ms-channel">
                   <select id="ms-channel" className={inputCls} value={newChannel} onChange={(e) => setNewChannel(e.target.value)}>
                     {CHANNELS.map((c) => (
                       <option key={c} value={c}>{c}</option>
                     ))}
                   </select>
                 </Field>
-                <Field label="Event" htmlFor="ms-event">
+                <Field dense label="Event" htmlFor="ms-event">
                   <select id="ms-event" className={inputCls} value={newEvent} onChange={(e) => setNewEvent(e.target.value)}>
                     {EVENT_TYPES.map((t) => (
                       <option key={t.value} value={t.value}>{t.label}</option>
@@ -339,17 +836,17 @@ export default function MySettings() {
                 </Field>
               </div>
               {newChannel === 'telegram' && (
-                <Field label="Chat ID" htmlFor="ms-chat" hint="Leave blank to use your chat id from the Telegram section below.">
+                <Field dense label="Chat ID" htmlFor="ms-chat" hint="Leave blank to use your chat id from the Telegram section below.">
                   <input id="ms-chat" className={inputCls} value={cfgChatId} onChange={(e) => setCfgChatId(e.target.value)} placeholder="e.g. 1537591525" />
                 </Field>
               )}
               {newChannel === 'email' && (
-                <Field label="Recipients" htmlFor="ms-email" hint="Comma-separated email addresses.">
+                <Field dense label="Recipients" htmlFor="ms-email" hint="Comma-separated email addresses.">
                   <input id="ms-email" className={inputCls} value={cfgRecipients} onChange={(e) => setCfgRecipients(e.target.value)} placeholder="noc@example.com" />
                 </Field>
               )}
               {newChannel === 'webhook' && (
-                <Field label="Webhook URL" htmlFor="ms-url" hint="Events are POSTed here as JSON.">
+                <Field dense label="Webhook URL" htmlFor="ms-url" hint="Events are POSTed here as JSON.">
                   <input id="ms-url" type="url" className={inputCls} value={cfgUrl} onChange={(e) => setCfgUrl(e.target.value)} placeholder="https://example.com/mosnic-events" required />
                 </Field>
               )}
@@ -363,10 +860,10 @@ export default function MySettings() {
         </Card>
 
         {/* Telegram */}
-        <Card className="p-5">
+        <Card id="section-telegram" className="scroll-mt-20 p-4">
           <CardHeader title="Telegram" sub="Your own Telegram chat. Messages are sent via the shared bot — the bot token itself is a system setting, set by a superadmin in System settings." />
-          <div className="space-y-4 p-5">
-            <Field label="My Telegram chat ID" htmlFor="ms-telegram-chat" hint="Your personal or group chat id (e.g. 1537591525). Find it by messaging the bot and asking for your chat id, or from a message you already received.">
+          <div className="space-y-3 p-4">
+            <Field dense label="My Telegram chat ID" htmlFor="ms-telegram-chat" hint="Your personal or group chat id (e.g. 1537591525). Find it by messaging the bot and asking for your chat id, or from a message you already received.">
               <input id="ms-telegram-chat" className={inputCls} value={telegramChatId} onChange={(e) => setTelegramChatId(e.target.value)} placeholder="e.g. 1537591525" inputMode="numeric" />
             </Field>
             <div className="flex flex-wrap gap-2">
@@ -382,13 +879,13 @@ export default function MySettings() {
         </Card>
 
         {/* Reports */}
-        <Card className="p-5">
+        <Card id="section-reports" className="scroll-mt-20 p-4">
           <CardHeader title="Reports" sub="Where your scheduled reports go, and how detailed they are by default. The organisation's logo and name are set by an admin in Report Branding, not here." />
-          <div className="space-y-4 p-5">
-            <Field label="My report email" htmlFor="ms-report-email" hint="Scheduled reports you create are emailed here unless you give different recipients. Blank means your account email.">
+          <div className="space-y-3 p-4">
+            <Field dense label="My report email" htmlFor="ms-report-email" hint="Scheduled reports you create are emailed here unless you give different recipients. Blank means your account email.">
               <input id="ms-report-email" type="email" className={inputCls} value={reportEmail} onChange={(e) => setReportEmail(e.target.value)} placeholder={user?.email ?? 'you@example.com'} />
             </Field>
-            <Field label="My default detail level" htmlFor="ms-report-tier" hint="Used when you schedule a report without picking a level.">
+            <Field dense label="My default detail level" htmlFor="ms-report-tier" hint="Used when you schedule a report without picking a level.">
               <select id="ms-report-tier" className={inputCls} value={reportTier} onChange={(e) => setReportTier(e.target.value)}>
                 <option value="executive">For leadership (Executive)</option>
                 <option value="senior">For team leads (Senior)</option>
@@ -442,7 +939,7 @@ export default function MySettings() {
         </Card>
 
         {/* Integrations — own NetBox */}
-        <Card className="p-5">
+        <Card id="section-integrations" className="scroll-mt-20 p-4">
           <CardHeader
             title="Integrations — NetBox"
             sub={
@@ -453,9 +950,9 @@ export default function MySettings() {
                   : 'Connect your own NetBox instance. The API token is stored server-side and never shown here.'
             }
           />
-          <div className="space-y-4 p-5">
-            <Field label="NetBox URL" htmlFor="ms-netbox-url" hint="Base URL of your NetBox, e.g. http://netbox.example.com:8000">
-              <input id="ms-netbox-url" className={inputCls} value={netboxUrl} onChange={(e) => setNetboxUrl(e.target.value)} placeholder="http://netbox.example.com:8000" />
+          <div className="space-y-3 p-4">
+            <Field dense label="NetBox URL" htmlFor="ms-netbox-url" hint="Base URL of your NetBox, e.g. http://192.168.1.17:8000">
+              <input id="ms-netbox-url" className={inputCls} value={netboxUrl} onChange={(e) => setNetboxUrl(e.target.value)} placeholder="http://192.168.1.17:8000" />
             </Field>
             <Field
               label="API token"
@@ -509,10 +1006,19 @@ export default function MySettings() {
 
       {settings !== null && (
         <p className="mt-4 text-xs text-slate-500 dark:text-slate-400">
-          System settings — the SMTP server, the Telegram bot token, scanning scope, RADIUS, roles and backups — are not here. A superadmin manages them in{' '}
+          System settings — the SMTP server, the Telegram bot token, RADIUS, roles and backups — are not here. A superadmin manages them in{' '}
           <Link className="text-teal-600 hover:underline" to="/settings">System settings</Link>.
         </p>
       )}
+
+      <ConfirmDialog
+        open={resetOpen}
+        onClose={() => setResetOpen(false)}
+        onConfirm={() => void resetDashboard()}
+        title="Reset dashboard to empty"
+        message="Resets your dashboard to empty — all built-in widgets are removed. Your own widgets — notes, feeds, links — stay."
+        confirmLabel="Reset dashboard"
+      />
     </div>
   )
 }

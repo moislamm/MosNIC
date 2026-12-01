@@ -2,11 +2,23 @@ import type {
   ApiKey,
   ApiKeyCreated,
   AppVersionInfo,
+  ArpConflict,
+  ArpEntry,
+  ArpPurgeIn,
+  ArpPurgeOut,
+  ArpSource,
+  ArpSourceInput,
+  ArpSyncRun,
+  ArpTestResult,
   AssetClass,
   BulkClassifyResult,
   BulkLifecycleResult,
   ClassificationSettings,
   Device,
+  EngineGraph,
+  EngineResult,
+  EngineRun,
+  EngineValidateResult,
   ExposureCheck,
   Finding,
   NotificationSetting,
@@ -26,6 +38,7 @@ import type {
   Schedule,
   ScheduledReport,
   ScheduledReportCreate,
+  SuggestionReview,
   TagInfo,
   UpdateCheckResult,
   UpgradeHistoryEntry,
@@ -36,8 +49,12 @@ import type {
   Webhook,
   WebhookCreated,
   WebhookDelivery,
+  SyslogDelivery,
+  SyslogDestination,
+  SyslogStatus,
   UpgradeStatus,
   UpgraderDirectStatus,
+  ValidateTargetsResponse,
 } from './types'
 
 const baseURL = import.meta.env.VITE_API_URL ? `${import.meta.env.VITE_API_URL}/api/v1` : '/api/v1'
@@ -242,6 +259,11 @@ export const api = {
   deleteTag: (id: string) => request<{ status: string; unlinked: number }>(`/tags/${id}`, { method: 'DELETE' }),
   bulkClassifyDevices: (body: { ids: (string | number)[]; asset_class?: string | null; asset_class_id?: string | null; clear_asset_class?: boolean; add_tags?: string[]; remove_tags?: string[]; set_tags?: string[] }) =>
     postJson<BulkClassifyResult>('/devices/bulk-classify', body),
+  /** 1.10.5: review list for the auto-classifier's suggestions —
+   *  unclassified devices with a suggestion, the derived device
+   *  type, and the agree-rule flag. Read-only; applying goes
+   *  through bulkClassifyDevices (grouped by class). */
+  getSuggestionReview: () => request<SuggestionReview[]>('/devices/suggestions/review'),
   resolveScanTargets: (params: { tag?: string; asset_class?: string }) => {
     const q = new URLSearchParams()
     if (params.tag) q.set('tag', params.tag)
@@ -375,6 +397,24 @@ export const api = {
   testWebhook: (id: string | number) =>
     postNoBody<{ status: string; status_code?: number; event?: string }>(`/webhooks/${id}/test`),
   listWebhookDeliveries: (id: string | number) => request<WebhookDelivery[]>(`/webhooks/${id}/deliveries`),
+  /* ---------- Syslog / SIEM streaming (1.12.0) ----------
+   * GET /syslog/destinations -> SyslogDestination[] (status attached)
+   * POST /syslog/destinations {name, host, port, protocol, format,
+   *   facility, tls_verify, tls_ca_cert?, channels, categories} ->
+   *   SyslogDestination. PUT / DELETE /syslog/destinations/{id}.
+   * POST /syslog/destinations/{id}/test -> real test event, real
+   *   outcome (502 on failure). GET /{id}/deliveries -> SyslogDelivery[]
+   * GET /syslog/status -> global state + per-destination status. */
+  listSyslogDestinations: () => request<SyslogDestination[]>('/syslog/destinations'),
+  createSyslogDestination: (body: { name: string; host: string; port?: number; protocol?: string; format?: string; facility?: number; tls_verify?: string; tls_ca_cert?: string | null; channels?: string[]; categories?: string[]; enabled?: boolean }) =>
+    postJson<SyslogDestination>('/syslog/destinations', body),
+  updateSyslogDestination: (id: string | number, body: Partial<{ name: string; host: string; port: number; protocol: string; format: string; facility: number; tls_verify: string; tls_ca_cert: string | null; channels: string[]; categories: string[]; enabled: boolean }>) =>
+    request<SyslogDestination>(`/syslog/destinations/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+  deleteSyslogDestination: (id: string | number) => request<{ status: string }>(`/syslog/destinations/${id}`, { method: 'DELETE' }),
+  testSyslogDestination: (id: string | number) =>
+    postNoBody<{ status: string; event?: string; bytes?: number }>(`/syslog/destinations/${id}/test`),
+  listSyslogDeliveries: (id: string | number) => request<SyslogDelivery[]>(`/syslog/destinations/${id}/deliveries`),
+  getSyslogStatus: () => request<SyslogStatus>('/syslog/status'),
 }
 
 /** Direct-upgrader calls (nginx /upgrader/ route, workstream 2).
@@ -458,6 +498,13 @@ export function wsUrl(path: string): string {
   return `${proto}//${host}${path}`
 }
 
+/* ---------- Global search (1.17.0) ---------- */
+/** One debounced request per keystroke; `signal` aborts the
+ *  in-flight request when the next keystroke lands. */
+export function searchGlobal(q: string, signal?: AbortSignal): Promise<import('./types').SearchResponse> {
+  return request<import('./types').SearchResponse>(`/search${buildQuery({ q })}`, { signal })
+}
+
 /* ---------- Health + Inventory workstream (2026-11-28), appended ----------
  * GET /system/docker — per-container status + stats (MosNIC stack
  * only; available=false when the Docker socket is not mounted).
@@ -498,6 +545,28 @@ export function deleteInventoryView(id: string): Promise<{ status: string; id: s
   return request<{ status: string; id: string }>(`/inventory/views/${id}`, { method: 'DELETE' })
 }
 
+/* ---------- Inventory columns (1.17.12) ---------- */
+
+/** GET /inventory/columns — the server-side column registry with the
+ *  caller's availability folded in, plus the default column list. */
+export function getInventoryColumns(): Promise<{
+  columns: import('./types').ColumnDefinition[]
+  default_columns: string[]
+}> {
+  return request<{
+    columns: import('./types').ColumnDefinition[]
+    default_columns: string[]
+  }>('/inventory/columns')
+}
+
+/** GET /devices/aggregates — one batched aggregate per device id
+ *  (findings / resolved names / subdomains for the Inventory columns). */
+export function getDeviceAggregates(ids: (string | number)[]): Promise<import('./types').DeviceAggregate[]> {
+  return request<import('./types').DeviceAggregate[]>(
+    `/devices/aggregates?ids=${ids.map(String).join(',')}`,
+  )
+}
+
 /* ---------- Scan-list upload + external watchlist (2026-11-28) ----------
  * POST /scans/targets/upload takes multipart form data (a File, not
  * JSON), so it uses raw fetch + the shared handle() instead of the
@@ -506,16 +575,53 @@ export function deleteInventoryView(id: string): Promise<{ status: string; id: s
  * helpers; saving the URL / file path goes through PUT /settings
  * (superadmin-only for those keys, enforced server-side). */
 
-/** Upload a .txt/.csv scan list; validates server-side, creates nothing. */
-export async function uploadScanList(file: File): Promise<ScanListUploadResult> {
+/** Upload a .txt/.csv scan list; validates server-side, creates nothing.
+ *  With `engine` the lines are validated with that engine's own rules
+ *  (1.17.4; `mode` for Gobuster dns/dir) — a line accepted here is
+ *  accepted by that engine's run form. */
+export async function uploadScanList(
+  file: File,
+  engine?: string,
+  mode?: string,
+): Promise<ScanListUploadResult> {
   const form = new FormData()
   form.append('file', file)
-  const res = await fetch(`${baseURL}/scans/targets/upload`, {
-    method: 'POST',
-    headers: headers(),
-    body: form,
-  })
+  const qs = new URLSearchParams()
+  if (engine) qs.set('engine', engine)
+  if (mode) qs.set('mode', mode)
+  const res = await fetch(
+    `${baseURL}/scans/targets/upload${qs.toString() ? `?${qs}` : ''}`,
+    {
+      method: 'POST',
+      headers: headers(),
+      body: form,
+    },
+  )
   return handle<ScanListUploadResult>(res)
+}
+
+/** POST /{slug}-runs/validate — dry-run target validation for a table
+ *  engine (1.17.4). Same contract as the scan-engine validate: any
+ *  authenticated role, no run created. Returns accepted + rejected
+ *  lines with per-line reasons — the shape the engine page's
+ *  watchlist "Add selected" consumes. `options` carries the form's
+ *  current options (Gobuster mode). */
+export function validateEngineTargets(
+  slug: string,
+  targets: string[],
+  options?: Record<string, unknown>,
+): Promise<EngineValidateResult> {
+  return api.post<EngineValidateResult>(`${tableRunsBase(slug)}/validate`, {
+    targets,
+    options: options ?? {},
+  })
+}
+
+/** PUT /dashboard/custom-widgets/order — reorder the caller's own
+ *  custom widgets (1.17.4 drag-and-drop). ids must list each custom
+ *  widget exactly once; a partial or foreign list is a 400. */
+export function reorderCustomWidgets(ids: string[]): Promise<{ ids: string[] }> {
+  return api.put<{ ids: string[] }>('/dashboard/custom-widgets/order', { ids })
 }
 
 /** GET /vuln-updates/status — nightly vulnerability-data updater state. */
@@ -611,4 +717,503 @@ export async function getBrandingLogoUrl(): Promise<string | null> {
   } catch {
     return null
   }
+}
+
+// ---------------------------------------------------------------------
+// 1.10.0 engines (backend/app/api/v1/_engine_factory.py +
+// _scan_engine_factory.py).
+//
+// Route shapes differ between the two factories — do not unify them:
+//   table-engines (harvester/amass/whatweb/nikto/gobuster/ffuf/snmp):
+//     base /{slug}; runs under /{slug}/runs, import at /{slug}/import,
+//     wordlists at /{slug}/wordlists (gobuster/ffuf only).
+//   scan-engines (masscan/zmap, rows are Scan):
+//     base /{slug}-runs; create takes {targets, ports, rate, banners,
+//     exclude}; topology at /{slug}-runs/{id}/topology; handoff takes
+//     a JSON body {host?}.
+// ---------------------------------------------------------------------
+
+/** Engine slugs, in nav order. */
+export const ENGINE_SLUGS = [
+  'harvester',
+  'masscan',
+  'amass',
+  'whatweb',
+  'nikto',
+  'gobuster',
+  'ffuf',
+  'snmp',
+  'zmap',
+  'prowler',
+  'massdns',
+  'subfinder',
+] as const
+
+export type EngineSlug = (typeof ENGINE_SLUGS)[number]
+
+/** True for the two scan-table engines (rows are Scan, not EngineRun). */
+export function isScanEngine(slug: string): boolean {
+  return slug === 'masscan' || slug === 'zmap'
+}
+
+/** Wordlist entry (GET /{gobuster|ffuf}/wordlists). */
+export interface WordlistInfo {
+  name: string
+  lines: number
+  size: number
+  builtin: boolean
+}
+
+/** Run-endpoint base for a table engine: /{slug}/runs. */
+function tableRunsBase(slug: string): string {
+  return `/${slug}/runs`
+}
+
+/** Run-endpoint base for a scan engine: /{slug}-runs. */
+function scanRunsBase(slug: string): string {
+  return `/${slug}-runs`
+}
+
+export function listEngineRuns(slug: string, params?: { archived?: boolean; limit?: number; skip?: number }): Promise<EngineRun[]> {
+  // buildQuery already starts with '?' — do not add another one
+  // (the old `?${q}` sent "??limit=…" and the backend silently
+  // dropped every param, so limit/skip/archived never applied).
+  const q = buildQuery({ archived: params?.archived, limit: params?.limit, skip: params?.skip })
+  return api.get<EngineRun[]>(`${tableRunsBase(slug)}${q}`)
+}
+
+export function getEngineRun(slug: string, id: string | number): Promise<EngineRun> {
+  return api.get<EngineRun>(`${tableRunsBase(slug)}/${id}`)
+}
+
+export function createEngineRun(
+  slug: string,
+  body: { target: string; options?: Record<string, unknown>; communities?: string[] },
+): Promise<EngineRun> {
+  // SNMP communities travel as `communities` in the create payload —
+  // the backend forwards them only as the transient Celery task arg
+  // (never stored in the run row).
+  return api.post<EngineRun>(tableRunsBase(slug), body)
+}
+
+export function cancelEngineRun(slug: string, id: string | number): Promise<{ status: string; id: string }> {
+  return api.post<{ status: string; id: string }>(`${tableRunsBase(slug)}/${id}/cancel`)
+}
+
+export function archiveEngineRun(slug: string, id: string | number): Promise<EngineRun> {
+  return api.post<EngineRun>(`${tableRunsBase(slug)}/${id}/archive`)
+}
+
+export function restoreEngineRun(slug: string, id: string | number): Promise<EngineRun> {
+  return api.post<EngineRun>(`${tableRunsBase(slug)}/${id}/restore`)
+}
+
+export function deleteEngineRun(slug: string, id: string | number): Promise<{ status: string }> {
+  return api.del<{ status: string }>(`${tableRunsBase(slug)}/${id}`)
+}
+
+/** Bulk delete table-engine runs (1.10.1): POST /{slug}/runs/bulk-delete
+ *  {ids, confirmation: "DELETE"} -> {deleted, ids, skipped, scope}.
+ *  Superadmin-only on top of {slug}.delete; pending/running runs in
+ *  the selection are skipped, never deleted mid-flight. */
+export function bulkDeleteEngineRuns(slug: string, ids: (string | number)[]): Promise<BulkLifecycleResult> {
+  return api.post<BulkLifecycleResult>(`${tableRunsBase(slug)}/bulk-delete`, {
+    ids,
+    confirmation: 'DELETE',
+  })
+}
+
+/** Server-side paginated results for a table-engine run: the rows
+ *  for this page plus the X-Total-Count total (null when the backend
+ *  omits the header — callers fall back the way Inventory does).
+ *  Same {items, total} shape api.getPage already returns everywhere
+ *  else; renamed to rows here so the call site reads plainly. */
+export async function listEngineResults(
+  slug: string,
+  id: string | number,
+  params?: { kind?: string; source?: string; search?: string; limit?: number; skip?: number },
+): Promise<{ rows: EngineResult[]; total: number | null }> {
+  // buildQuery already starts with '?' — see listEngineRuns.
+  const q = buildQuery({ kind: params?.kind, source: params?.source, search: params?.search, limit: params?.limit, skip: params?.skip })
+  const { items, total } = await api.getPage<EngineResult>(`${tableRunsBase(slug)}/${id}/results${q}`)
+  return { rows: items, total }
+}
+
+export function getEngineGraph(slug: string, id: string | number, limit?: number): Promise<EngineGraph> {
+  const q = limit ? `?limit=${limit}` : ''
+  return api.get<EngineGraph>(`${tableRunsBase(slug)}/${id}/graph${q}`)
+}
+
+export function exportEngineRun(slug: string, id: string | number, format: 'csv' | 'json'): Promise<{ blob: Blob; filename: string }> {
+  return api.download(`${tableRunsBase(slug)}/${id}/export?format=${format}`)
+}
+
+export async function importEngineFile(slug: string, file: File, params?: Record<string, string>): Promise<EngineRun> {
+  const form = new FormData()
+  form.append('file', file)
+  const q = params ? `?${new URLSearchParams(params).toString()}` : ''
+  const res = await fetch(`${baseURL}/${slug}/import${q}`, {
+    method: 'POST',
+    headers: headers(),
+    body: form,
+  })
+  return handle<EngineRun>(res)
+}
+
+/** Harvester / Amass handoff: one-click Nmap scan of a discovered
+ *  host's resolved IPs. Returns the created scan id + targets. */
+export function scanEngineHost(slug: string, runId: string | number, host: string): Promise<{ scan_id: string; targets: string[] }> {
+  return api.post<{ scan_id: string; targets: string[] }>(`${tableRunsBase(slug)}/${runId}/hosts/${encodeURIComponent(host)}/scan`)
+}
+
+/** Harvester / Amass handoff: add resolved hosts to the inventory
+ *  (untrusted; rogue notification suppressed — see the backend). */
+export function addEngineToInventory(slug: string, runId: string | number): Promise<{ added: number; note?: string }> {
+  return api.post<{ added: number; note?: string }>(`${tableRunsBase(slug)}/${runId}/add-to-inventory`)
+}
+
+/** Subfinder handoff: resolve this run's subdomains with massdns
+ *  (bulk). Returns the created massdns run id + host count. */
+export function resolveSubfinderWithMassdns(runId: string | number): Promise<{ massdns_run_id: string; hosts: number }> {
+  return api.post<{ massdns_run_id: string; hosts: number }>(`/subfinder/runs/${runId}/resolve-with-massdns`)
+}
+
+// --- Engine registry + credentials vault (1.14.0) ---
+
+/** One row of GET /engines: the toggle state the nav hides on. */
+export interface EngineInfo {
+  slug: string
+  label: string
+  version: string
+  kind: string
+  group: string
+  enabled: boolean
+}
+
+/** GET /engines — every registered engine + its Settings toggle. */
+export function listEngines(): Promise<EngineInfo[]> {
+  return api.get<EngineInfo[]>('/engines')
+}
+
+/** One engine credential (GET /engine-credentials): the secret is
+ *  always the masked placeholder — it is never returned. */
+export interface EngineCredential {
+  id: string
+  name: string
+  kind: 'prowler_aws' | 'prowler_azure' | 'prowler_gcp' | 'subfinder'
+  provider: string
+  identifiers: Record<string, string>
+  secret: string | null
+  fingerprint: string | null
+  last_used_at: string | null
+  last_used_ok: boolean | null
+  created_by: string | null
+  created_at: string | null
+}
+
+export function listEngineCredentials(): Promise<EngineCredential[]> {
+  return api.get<EngineCredential[]>('/engine-credentials')
+}
+
+export function createEngineCredential(payload: {
+  name: string
+  kind: string
+  provider?: string
+  identifiers?: Record<string, string>
+  secret: string
+  session_token?: string
+}): Promise<EngineCredential> {
+  return api.post<EngineCredential>('/engine-credentials', payload)
+}
+
+export function updateEngineCredential(id: string, payload: {
+  name?: string
+  identifiers?: Record<string, string>
+  secret?: string
+  session_token?: string
+}): Promise<EngineCredential> {
+  return api.put<EngineCredential>(`/engine-credentials/${id}`, payload)
+}
+
+export function deleteEngineCredential(id: string): Promise<{ status: string; id: string }> {
+  return api.del<{ status: string; id: string }>(`/engine-credentials/${id}`)
+}
+
+/** Start the scanner-queue probe for a credential; poll the row's
+ *  last_used_at/last_used_ok for the pass/fail result. */
+export function testEngineCredential(id: string): Promise<{ status: string; credential_id: string; task_id: string | null }> {
+  return api.post<{ status: string; credential_id: string; task_id: string | null }>(`/engine-credentials/${id}/test`)
+}
+
+// --- Scan-table engines (masscan / zmap): rows are Scan. ---
+
+export function listScanEngineRuns(slug: string, params?: { archived?: boolean; limit?: number; skip?: number }): Promise<Scan[]> {
+  // buildQuery already starts with '?' — see listEngineRuns.
+  const q = buildQuery({ archived: params?.archived, limit: params?.limit, skip: params?.skip })
+  return api.get<Scan[]>(`${scanRunsBase(slug)}${q}`)
+}
+
+export function getScanEngineRun(slug: string, id: string | number): Promise<Scan> {
+  return api.get<Scan>(`${scanRunsBase(slug)}/${id}`)
+}
+
+export function createScanEngineRun(
+  slug: string,
+  body: { targets: string[]; ports?: string; rate?: number | string; banners?: boolean; exclude?: string[] },
+): Promise<Scan> {
+  // rate is a positive number with NO upper bound (user instruction);
+  // the backend validates it is positive and refuses oversized public
+  // ranges (1024-host cap on target expansion).
+  return api.post<Scan>(scanRunsBase(slug), body)
+}
+
+/** POST /{slug}-runs/validate — dry-run target resolution for a
+ *  scan engine (masscan/zmap, 1.10.1). Same response shape as
+ *  POST /scans/validate (ValidateTargetsResponse): per-entry
+ *  resolved IPs + host count, total_hosts, allowed, errors.
+ *  Sends no packets; any authenticated role may call it. The run
+ *  form's Resolve button builds its preview from this. */
+export function validateScanEngineTargets(
+  slug: string,
+  targets: string[],
+  exclude?: string[],
+): Promise<ValidateTargetsResponse> {
+  return api.post<ValidateTargetsResponse>(`${scanRunsBase(slug)}/validate`, {
+    targets,
+    exclude: exclude?.length ? exclude : undefined,
+  })
+}
+
+export function cancelScanEngineRun(slug: string, id: string | number): Promise<{ status: string; id: string }> {
+  return api.post<{ status: string; id: string }>(`${scanRunsBase(slug)}/${id}/cancel`)
+}
+
+export function restartScanEngineRun(slug: string, id: string | number): Promise<Scan> {
+  return api.post<Scan>(`${scanRunsBase(slug)}/${id}/restart`)
+}
+
+export function archiveScanEngineRun(slug: string, id: string | number): Promise<Scan> {
+  return api.post<Scan>(`${scanRunsBase(slug)}/${id}/archive`)
+}
+
+export function restoreScanEngineRun(slug: string, id: string | number): Promise<Scan> {
+  return api.post<Scan>(`${scanRunsBase(slug)}/${id}/restore`)
+}
+
+export function deleteScanEngineRun(slug: string, id: string | number): Promise<{ status: string }> {
+  return api.del<{ status: string }>(`${scanRunsBase(slug)}/${id}`)
+}
+
+/** Bulk delete scan-engine runs (1.10.1): POST /{slug}-runs/bulk-delete
+ *  {ids, confirmation: "DELETE"} -> {deleted, ids, skipped, scope}.
+ *  Superadmin-only on top of {slug}.delete; pending/running runs are
+ *  skipped. Only the scan row itself is removed — devices, ports and
+ *  other scans are untouched. */
+export function bulkDeleteScanEngineRuns(slug: string, ids: (string | number)[]): Promise<BulkLifecycleResult> {
+  return api.post<BulkLifecycleResult>(`${scanRunsBase(slug)}/bulk-delete`, {
+    ids,
+    confirmation: 'DELETE',
+  })
+}
+
+export function exportScanEngineRun(slug: string, id: string | number, format: 'csv' | 'json'): Promise<{ blob: Blob; filename: string }> {
+  return api.download(`${scanRunsBase(slug)}/${id}/export?format=${format}`)
+}
+
+export async function importScanEngineFile(slug: string, file: File): Promise<Scan> {
+  const form = new FormData()
+  form.append('file', file)
+  const res = await fetch(`${baseURL}/${slug}-runs/import`, {
+    method: 'POST',
+    headers: headers(),
+    body: form,
+  })
+  return handle<Scan>(res)
+}
+
+/** Masscan / ZMap handoff: one-click Nmap service-detection scan of
+ *  the run's found host:port pairs (or one host's pairs). Body
+ *  {host?} — omitted scans the whole run (union of ports, with an
+ *  honest note). */
+export function handoffScanEngine(slug: string, runId: string | number, host?: string): Promise<{ scan_id: string; targets: string[]; ports?: number[]; note?: string }> {
+  return api.post<{ scan_id: string; targets: string[]; ports?: number[]; note?: string }>(`${scanRunsBase(slug)}/${runId}/handoff-nmap`, { host: host || null })
+}
+
+/** Masscan / ZMap topology (host + port nodes, open-port edges). */
+export function getScanEngineTopology(slug: string, id: string | number): Promise<EngineGraph> {
+  return api.get<EngineGraph>(`${scanRunsBase(slug)}/${id}/topology`)
+}
+
+// Wordlists (Gobuster / ffuf): list, upload, download.
+export function listWordlists(slug: string): Promise<WordlistInfo[]> {
+  return api.get<WordlistInfo[]>(`/${slug}/wordlists`)
+}
+
+export async function uploadWordlist(slug: string, file: File): Promise<{ name: string; lines: number; size: number }> {
+  const form = new FormData()
+  form.append('file', file)
+  const res = await fetch(`${baseURL}/${slug}/wordlists`, {
+    method: 'POST',
+    headers: headers(),
+    body: form,
+  })
+  return handle<{ name: string; lines: number; size: number }>(res)
+}
+
+export function downloadWordlist(slug: string, name: string): Promise<{ blob: Blob; filename: string }> {
+  return api.download(`/${slug}/wordlists/${encodeURIComponent(name)}`)
+}
+
+/* ---------- ARP sync (1.10.7, mac-arp-sync-brief.md) ----------
+ * Router prefix /api/v1/arp-sources. Secrets are masked as "********"
+ * on read; sending that value back on update keeps the stored secret.
+ * Runs are newest first, paginated with the usual limit/skip params.
+ * POST /{id}/sync-now returns 409 when a sync is already running
+ * for that source. */
+
+export function listArpSources(): Promise<ArpSource[]> {
+  return api.get<ArpSource[]>('/arp-sources')
+}
+
+export function getArpSource(id: string | number): Promise<ArpSource> {
+  return api.get<ArpSource>(`/arp-sources/${id}`)
+}
+
+export function createArpSource(body: ArpSourceInput): Promise<ArpSource> {
+  return api.post<ArpSource>('/arp-sources', body)
+}
+
+export function updateArpSource(id: string | number, body: Partial<ArpSourceInput>): Promise<ArpSource> {
+  return api.put<ArpSource>(`/arp-sources/${id}`, body)
+}
+
+export function deleteArpSource(id: string | number): Promise<{ status: string }> {
+  return api.del<{ status: string }>(`/arp-sources/${id}`)
+}
+
+/** Test a source: tries the configured method, reports what it would
+ *  return (rows + endpoint form for OPNsense). Writes nothing. */
+export function testArpSource(id: string | number): Promise<ArpTestResult> {
+  return api.post<ArpTestResult>(`/arp-sources/${id}/test`)
+}
+
+/** Run a sync now for one source; returns the run row. 409 when a
+ *  sync is already running for this source. */
+export function syncArpSourceNow(id: string | number): Promise<ArpSyncRun> {
+  return api.post<ArpSyncRun>(`/arp-sources/${id}/sync-now`)
+}
+
+/** Run a sync now for every enabled source; returns the run rows. */
+export function syncAllArpSources(): Promise<ArpSyncRun[]> {
+  return api.post<ArpSyncRun[]>('/arp-sources/sync-all')
+}
+
+/** Recent sync runs, newest first. Without source_id, runs for all
+ *  sources. Paginated with limit/skip (same convention as the engine
+ *  run lists). */
+export function listArpRuns(params?: { source_id?: string | number; limit?: number; skip?: number }): Promise<ArpSyncRun[]> {
+  const q = new URLSearchParams()
+  if (params?.source_id !== undefined && params.source_id !== '') q.set('source_id', String(params.source_id))
+  if (params?.limit !== undefined) q.set('limit', String(params.limit))
+  if (params?.skip !== undefined) q.set('skip', String(params.skip))
+  const suffix = q.toString() ? `?${q.toString()}` : ''
+  return api.get<ArpSyncRun[]>(`/arp-sources/runs${suffix}`)
+}
+
+/** Recent sync runs with a page total (1.17.11, brief §5.2): the
+ *  runs list gained server-side ?status and ?started_from/?started_to
+ *  filters, and the page needs X-Total-Count for pagination. */
+export function listArpRunsPage(params?: {
+  source_id?: string | number
+  status?: string
+  started_from?: string
+  started_to?: string
+  limit?: number
+  skip?: number
+}): Promise<{ items: ArpSyncRun[]; total: number | null }> {
+  const q = new URLSearchParams()
+  if (params?.source_id) q.set('source_id', String(params.source_id))
+  if (params?.status) q.set('status', params.status)
+  if (params?.started_from) q.set('started_from', params.started_from)
+  if (params?.started_to) q.set('started_to', params.started_to)
+  if (params?.limit !== undefined) q.set('limit', String(params.limit))
+  if (params?.skip !== undefined) q.set('skip', String(params.skip))
+  const suffix = q.toString() ? `?${q.toString()}` : ''
+  return api.getPage<ArpSyncRun>(`/arp-sources/runs${suffix}`)
+}
+
+/** The entries list (1.17.11, brief §5.1): server-side filters,
+ *  newest last_seen_at first, paginated with a page total. */
+export function listArpEntries(params?: {
+  source_id?: string | number
+  q?: string
+  mac?: string
+  ip?: string
+  device_id?: string | number
+  interface?: string
+  conflict_status?: string
+  date_from?: string
+  date_to?: string
+  limit?: number
+  skip?: number
+}): Promise<{ items: ArpEntry[]; total: number | null }> {
+  const q = new URLSearchParams()
+  if (params?.source_id) q.set('source_id', String(params.source_id))
+  if (params?.q) q.set('q', params.q)
+  if (params?.mac) q.set('mac', params.mac)
+  if (params?.ip) q.set('ip', params.ip)
+  if (params?.device_id) q.set('device_id', String(params.device_id))
+  if (params?.interface) q.set('interface', params.interface)
+  if (params?.conflict_status) q.set('conflict_status', params.conflict_status)
+  if (params?.date_from) q.set('date_from', params.date_from)
+  if (params?.date_to) q.set('date_to', params.date_to)
+  if (params?.limit !== undefined) q.set('limit', String(params.limit))
+  if (params?.skip !== undefined) q.set('skip', String(params.skip))
+  const suffix = q.toString() ? `?${q.toString()}` : ''
+  return api.getPage<ArpEntry>(`/arp-sources/entries${suffix}`)
+}
+
+/** Distinct interface labels for the entries filter dropdown
+ *  (GET /arp-sources/interfaces, 1.16.0). */
+export function listArpInterfaces(sourceId?: string | number): Promise<string[]> {
+  const suffix = sourceId ? `?source_id=${encodeURIComponent(String(sourceId))}` : ''
+  return api.get<string[]>(`/arp-sources/interfaces${suffix}`)
+}
+
+/** The live retention value (1.17.11, brief §3.5): sync runs kept
+ *  per source. Read here, not from /settings — junior holds
+ *  arpsync.view but not settings.view. */
+export function getArpRetention(): Promise<{ arp_runs_keep_last: number }> {
+  return api.get<{ arp_runs_keep_last: number }>('/arp-sources/retention')
+}
+
+/** Scoped purge of ARP entries (1.17.11, brief §4): gated by
+ *  purge.run; an unscoped payload is a 400. */
+export function purgeArpEntries(body: ArpPurgeIn): Promise<ArpPurgeOut> {
+  return api.post<ArpPurgeOut>('/arp-sources/entries/purge', body)
+}
+
+/** Scoped purge of sync runs (1.17.11, brief §4): gated by
+ *  purge.run; an unscoped payload is a 400. */
+export function purgeArpRuns(body: ArpPurgeIn): Promise<ArpPurgeOut> {
+  return api.post<ArpPurgeOut>('/arp-sources/runs/purge', body)
+}
+
+/** MAC conflicts awaiting a human decision (stored MAC vs the MAC a
+ *  source reported for the same IP). Optional source filter (1.17.11). */
+export function listArpConflicts(sourceId?: string | number): Promise<ArpConflict[]> {
+  const suffix = sourceId ? `?source_id=${encodeURIComponent(String(sourceId))}` : ''
+  return api.get<ArpConflict[]>(`/arp-sources/conflicts${suffix}`)
+}
+
+/** Resolve one conflict: 'accept' replaces the stored MAC with the
+ *  new one; 'keep' keeps the stored MAC and clears the conflict. */
+export function resolveArpConflict(
+  entryId: string | number,
+  action: 'accept' | 'keep',
+): Promise<{ status?: string; message?: string | null }> {
+  return api.post<{ status?: string; message?: string | null }>(
+    `/arp-sources/conflicts/${encodeURIComponent(String(entryId))}/resolve`,
+    { action },
+  )
 }

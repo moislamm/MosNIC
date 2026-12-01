@@ -90,7 +90,22 @@ def _rows(monkeypatch, last_run=_LAST_RUN, msf_check=_MSF_LAST_CHECK):
 def test_sources_covers_every_source_with_recorded_facts(monkeypatch):
     rows = _rows(monkeypatch)
     assert set(rows) == {"metasploit", "nuclei", "nmap_nse", "cve_cache",
-                         "kev", "oui", "zap", "app"}
+                         "kev", "oui", "zap",
+                         # 1.10.0 engines: one row per engine, rendered
+                         # from the last-run blob's "engines" dict.
+                         "harvester", "masscan", "amass", "whatweb",
+                         "nikto", "gobuster", "ffuf", "snmp", "zmap",
+                         # 1.14.0 engines: same pattern.
+                         "prowler", "massdns", "subfinder",
+                         "app"}
+
+    # 1.14.0 engines with no run yet: never_run, detail is the
+    # pinned version (the blob has no "engines" dict here).
+    for key, version in (("prowler", "5.53.0"), ("massdns", "1.1.0"),
+                         ("subfinder", "2.17.0")):
+        assert rows[key]["status"] == "never_run"
+        assert rows[key]["detail"] == version
+        assert "No " in rows[key]["note"] and "run yet" in rows[key]["note"]
 
     msf = rows["metasploit"]
     assert msf["status"] == "current"
@@ -235,7 +250,9 @@ def test_read_status_includes_sources(db, monkeypatch):
     assert body["last_run"]["status"] == "success"
     assert [r["key"] for r in body["sources"]] == [
         "metasploit", "nuclei", "nmap_nse", "cve_cache", "kev", "oui",
-        "zap", "app"]
+        "zap", "harvester", "amass", "whatweb", "nikto",
+        "gobuster", "ffuf", "snmp", "masscan", "zmap",
+        "prowler", "massdns", "subfinder", "app"]
     assert body["sources"][0]["status"] == "current"
 
 
@@ -246,7 +263,9 @@ def test_status_api_exposes_sources(client, auth_headers, monkeypatch):
     assert r.status_code == 200, r.text
     keys = [row["key"] for row in r.json()["sources"]]
     assert keys == ["metasploit", "nuclei", "nmap_nse", "cve_cache",
-                    "kev", "oui", "zap", "app"]
+                    "kev", "oui", "zap", "harvester", "amass", "whatweb",
+                    "nikto", "gobuster", "ffuf", "snmp", "masscan", "zmap",
+                    "prowler", "massdns", "subfinder", "app"]
 
 
 # --- run_refresh stamps per-step completion times -----------------------

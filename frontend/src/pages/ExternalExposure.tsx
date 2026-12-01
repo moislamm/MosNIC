@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { api, getErrorMessage } from '../api/client'
 import type { ExposureCheck } from '../api/types'
 import { Badge, Button, Card, CardHeader, EmptyState, ErrorBox, Field, Skeleton, inputCls, useToast } from '../components/ui'
+import { IntelButton } from '../components/IntelLookup'
 import { PageHeader } from '../components/Layout'
 
 /** External Exposure (WS-D): is anything on this network reachable
@@ -80,7 +81,10 @@ export default function ExternalExposure() {
               title="Your public IP"
               sub="The check only ever targets this address — your own public IP, looked up live. No other address can be checked."
             />
-            <p className="font-mono text-lg">{data?.public_ip ?? 'Unknown — the public-IP lookup did not answer'}</p>
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="font-mono text-lg">{data?.public_ip ?? 'Unknown — the public-IP lookup did not answer'}</p>
+              {data?.public_ip && <IntelButton target={data.public_ip} kind="ip" />}
+            </div>
             <p className="mt-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200" role="note">
               {data?.caveat ||
                 'Tested from inside your network via your internet connection — a port showing closed here can still be open to the outside; confirm with an external check if unsure.'}

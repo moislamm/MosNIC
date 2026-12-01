@@ -2,6 +2,14 @@ import { Link } from 'react-router-dom'
 import type { Finding, FindingSeverity, FindingSource, FindingsSummary } from '../api/types'
 import { FINDING_SOURCES, SEVERITY_ORDER } from '../api/types'
 import { Badge, EmptyState, formatDateTime } from './ui'
+import { IntelButton, type IntelKind } from './IntelLookup'
+
+/** WHOIS / DNS hook (1.17.9): a finding host is an IP or a hostname —
+ *  the button kind follows its shape (the button itself hides for
+ *  private IPs and the panel enforces the rest after resolution). */
+function intelKindForHost(host: string): IntelKind {
+  return /^\d+\.\d+\.\d+\.\d+$/.test(host) || host.includes(':') ? 'ip' : 'domain'
+}
 
 /** The source of a finding, normalised. Rows without a source are
  *  Nuclei findings — that is the only source the backend produces
@@ -334,17 +342,19 @@ export function FindingsByHostCards({
         {hosts.map((h) => {
           const active = activeHost === h.host
           return (
-            <button
-              key={h.host}
-              type="button"
-              aria-pressed={active}
-              title={active ? `Click to clear the host filter (${h.host})` : `Click to show only findings on ${h.host}`}
-              onClick={() => onSelect?.(h.host)}
-              className={`rounded-lg border p-3 text-center ${active ? 'border-teal-500 bg-teal-50 ring-1 ring-teal-500 dark:bg-teal-950' : 'border-slate-200 hover:border-teal-500 dark:border-slate-700'}`}
-            >
-              <p className="text-2xl font-bold tabular-nums">{h.count}</p>
-              <p className="mt-1 break-all font-mono text-xs text-slate-500 dark:text-slate-400">{h.host}</p>
-            </button>
+            <div key={h.host} className="flex flex-col items-center gap-1">
+              <button
+                type="button"
+                aria-pressed={active}
+                title={active ? `Click to clear the host filter (${h.host})` : `Click to show only findings on ${h.host}`}
+                onClick={() => onSelect?.(h.host)}
+                className={`w-full rounded-lg border p-3 text-center ${active ? 'border-teal-500 bg-teal-50 ring-1 ring-teal-500 dark:bg-teal-950' : 'border-slate-200 hover:border-teal-500 dark:border-slate-700'}`}
+              >
+                <p className="text-2xl font-bold tabular-nums">{h.count}</p>
+                <p className="mt-1 break-all font-mono text-xs text-slate-500 dark:text-slate-400">{h.host}</p>
+              </button>
+              <IntelButton target={h.host} kind={intelKindForHost(h.host)} />
+            </div>
           )
         })}
       </div>
@@ -423,13 +433,16 @@ export function FindingsTable({ findings }: { findings: Finding[] }) {
               </td>
               <td className="px-4 py-3 font-mono text-xs">{f.template_id}</td>
               <td className="px-4 py-3 font-mono text-xs">
-                {f.device_id ? (
-                  <Link to={`/devices/${f.device_id}`} className="hover:text-teal-600">
-                    {f.host || '—'}
-                  </Link>
-                ) : (
-                  f.host || '—'
-                )}
+                <span className="inline-flex flex-wrap items-center gap-1">
+                  {f.device_id ? (
+                    <Link to={`/devices/${f.device_id}`} className="hover:text-teal-600">
+                      {f.host || '—'}
+                    </Link>
+                  ) : (
+                    f.host || '—'
+                  )}
+                  {f.host && <IntelButton target={f.host} kind={intelKindForHost(f.host)} />}
+                </span>
               </td>
               <td className="px-4 py-3 font-mono text-xs">{f.port ? `${f.port}${f.protocol ? `/${f.protocol}` : ''}` : '—'}</td>
               <td className="px-4 py-3 text-xs text-slate-500">{formatDateTime(f.matched_at || f.created_at)}</td>
@@ -603,6 +616,11 @@ export function FindingDetail({ finding, onFilterCve }: { finding: Finding; onFi
               finding.host || '—'
             )}
           </dd>
+          {finding.host && (
+            <div className="mt-1">
+              <IntelButton target={finding.host} kind={intelKindForHost(finding.host)} />
+            </div>
+          )}
         </div>
         <div>
           <dt className="text-slate-500">Port</dt>

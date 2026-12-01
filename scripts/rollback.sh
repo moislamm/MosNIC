@@ -28,13 +28,13 @@ cd "${PROJECT_DIR}"
 
 # Ownership (found live 2026-11-28): this script runs as root (via the
 # upgrader sidecar), but every file it writes into the project tree must
-# stay owned by the project directory's owner (the project owner).
-# Root-owned .env (640) makes `docker compose` as the project owner fail with
+# stay owned by the project directory's owner (mosnic on the server).
+# Root-owned .env (640) makes `docker compose` as mosnic fail with
 # "permission denied" — exactly what the 05:02 auto-rollback did when
 # restore_tree copied root-owned files back into the tree.
 # fix_owner chowns to the project owner when it can be determined;
-# failures are swallowed (when run as the project owner the files are already
-# owned by the project owner, so the chown is a no-op).
+# failures are swallowed (when run as mosnic the files are already
+# mosnic-owned, so the chown is a no-op).
 PROJECT_OWNER="$(stat -c '%u:%g' "${PROJECT_DIR}" 2>/dev/null || echo "")"
 fix_owner() { [[ -n "${PROJECT_OWNER}" ]] && chown "${PROJECT_OWNER}" "$@" 2>/dev/null || true; }
 
@@ -133,7 +133,7 @@ else
 fi
 # Ownership (found live 2026-11-28): the files restored above were
 # root-owned (the snapshot archive recorded root ownership), which made
-# `docker compose` as the project owner fail with "permission denied". Restore the
+# `docker compose` as mosnic fail with "permission denied". Restore the
 # project owner's ownership on everything this step writes — this also
 # repairs pre-fix snapshots whose archives record root ownership.
 fix_owner .env docker-compose.yml VERSION
@@ -143,7 +143,7 @@ log "    restored .env, docker-compose.yml, nginx/, VERSION from ${SNAPSHOT_ID}"
 # 2. Restore the DB (SAFE method — same as restore.sh) ------------------------------
 step "restore_db"
 # Stop app services, KEEP postgres up. Never `docker compose down -v`
-# on real data (that deletes the pgdata volume).
+# on real data (that deletes the pgdata volume — the otherapp lesson).
 docker compose stop backend nmap-scanner worker scheduler frontend nginx 2>/dev/null || true
 docker compose up -d postgres || fail "could not start postgres for the restore"
 for _ in $(seq 1 30); do
@@ -236,10 +236,27 @@ for _ in $(seq 1 24); do
     sleep 5
 done
 backend_healthy || fail "backend /health did not return 200 after rollback"
+# Through-nginx check: backend_healthy hits the backend DIRECTLY, so
+# it cannot see a stale-upstream nginx, and the compose-ps check below
+# cannot see it either ("(unhealthy)" contains the substring
+# "healthy"). Ask nginx itself for /api/v1/health through its proxy —
+# the check that caught the 2026-11-30 ~23:59 outage. A rollback must
+# never report success while nginx is dialling stale addresses.
+NGINX_OK=0
+for _ in $(seq 1 12); do
+    if docker compose exec -T nginx wget -q -O- http://127.0.0.1:80/api/v1/health 2>/dev/null | grep -q '"status":"ok"'; then NGINX_OK=1; break; fi
+    sleep 5
+done
+[[ "${NGINX_OK}" == "1" ]] || fail "health through nginx did not return {\"status\":\"ok\"} after rollback — nginx may be dialling stale upstream addresses (restart/recreate it)"
+log "    health through nginx: ok"
 if [[ "${ALEMBIC_REVISION}" != "unknown" && -n "${ALEMBIC_REVISION}" ]]; then
     CURRENT="$(docker compose exec -T backend sh -c "cd /app/backend && alembic current" 2>/dev/null | grep -oE '^[0-9a-zA-Z_]+' | head -n1 || true)"
     [[ "${CURRENT}" == "${ALEMBIC_REVISION}" ]] || fail "alembic current (${CURRENT}) != snapshot revision (${ALEMBIC_REVISION})"
     log "    alembic current: ${CURRENT}"
+fi
+if docker compose ps --format '{{.Name}} {{.Status}}' | grep -qi "unhealthy"; then
+    docker compose ps || true
+    fail "a service is unhealthy after rollback (see docker compose ps above)"
 fi
 if ! docker compose ps --format '{{.Name}} {{.Status}}' | grep -viE "healthy|Up" | grep -q .; then
     log "    all services up"

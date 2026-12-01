@@ -158,7 +158,7 @@ class OperationStore:
         Found live 2026-11-28: the upgrader runs as root, so everything
         it writes (operation logs, snapshot archives, restored files)
         landed root-owned, and root-owned .env (640) made `docker
-        compose` as the project owner fail with "permission denied". The scripts
+        compose` as mosnic fail with "permission denied". The scripts
         fix the ownership of the files they write themselves; this
         covers the log file the upgrader creates/touches.
         """

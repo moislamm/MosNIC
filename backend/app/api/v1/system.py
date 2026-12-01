@@ -124,7 +124,7 @@ def system_docker(user: User = Depends(require_permission("system.view"))):
     read-only; the protection is that this code issues GET requests
     ONLY and never creates/starts/stops/removes/execs). The list is
     filtered to mosnic-* + nnic-zap before anything is returned, so
-    unrelated containers (other projects' containers) never appear here.
+    unrelated containers (otherapp / netbox) never appear here.
     No DB access, so no db dependency. Returns 200 with
     available=False + an error string when the socket is absent or
     the daemon is unreachable — never a 500, never fake stats.

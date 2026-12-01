@@ -44,7 +44,10 @@ export interface GraphNode {
   id: string
   label: string
   sublabel?: string | null
-  deviceType: DeviceType
+  /** DeviceType for topology nodes; 1.10.0 engine graphs pass their
+   *  own kinds here (domain/host/ip/email/url/port/technology/
+   *  finding/path/community/...) — see NodeIcon below. */
+  deviceType: DeviceType | string
   /** Fill colour (posture band). */
   color: string
   radius: number
@@ -148,6 +151,124 @@ export function NodeIcon({ type }: { type: DeviceType | string }) {
           <circle cx="12" cy="2.5" r="1.2" />
           <circle cx="4.5" cy="6" r="1.2" />
           <circle cx="19.5" cy="6" r="1.2" />
+        </g>
+      )
+    // --- 1.10.0 engine-graph node kinds (backend/app/services/
+    // engine_graph.py KIND_COLORS). Distinct glyphs, same 24x24 box.
+    case 'domain':
+      return (
+        <g fill="none" stroke={f} strokeWidth="1.8">
+          <circle cx="12" cy="12" r="8" />
+          <ellipse cx="12" cy="12" rx="3.5" ry="8" />
+          <path d="M4 12 h16" />
+        </g>
+      )
+    case 'host':
+      return (
+        <g fill={f}>
+          <rect x="3" y="4" width="18" height="12" rx="1.5" />
+          <rect x="10" y="17" width="4" height="3" />
+          <rect x="7" y="20" width="10" height="1.6" rx="0.8" />
+        </g>
+      )
+    case 'ip':
+      return (
+        <text x="12" y="16.5" textAnchor="middle" fontSize="9" fontWeight="800" fill={f}>
+          IP
+        </text>
+      )
+    case 'email':
+      return (
+        <text x="12" y="17" textAnchor="middle" fontSize="14" fontWeight="700" fill={f}>
+          @
+        </text>
+      )
+    case 'url':
+      return (
+        <g fill="none" stroke={f} strokeWidth="1.8">
+          <circle cx="9" cy="15" r="3.5" />
+          <circle cx="15" cy="9" r="3.5" />
+          <path d="M11.5 12.5 l1 -1" />
+        </g>
+      )
+    case 'port':
+      return (
+        <g fill={f}>
+          <rect x="8" y="9" width="8" height="10" rx="1.5" />
+          <rect x="9.5" y="4" width="1.8" height="5" />
+          <rect x="12.7" y="4" width="1.8" height="5" />
+        </g>
+      )
+    case 'technology':
+      return (
+        <g fill={f}>
+          <circle cx="12" cy="12" r="5" />
+          <rect x="11" y="2" width="2" height="4" rx="1" />
+          <rect x="11" y="18" width="2" height="4" rx="1" />
+          <rect x="2" y="11" width="4" height="2" rx="1" />
+          <rect x="18" y="11" width="4" height="2" rx="1" />
+        </g>
+      )
+    case 'finding':
+      return (
+        <g fill={f}>
+          <path d="M12 3 L21 20 L3 20 Z" />
+          <rect x="11.2" y="9" width="1.6" height="6" fill="#dc2626" />
+          <circle cx="12" cy="17.5" r="1" fill="#dc2626" />
+        </g>
+      )
+    case 'path':
+      return (
+        <g fill={f}>
+          <path d="M3 6 h6 l2 2 h10 v11 a1.5 1.5 0 0 1 -1.5 1.5 h-15 a1.5 1.5 0 0 1 -1.5 -1.5 z" />
+        </g>
+      )
+    case 'community':
+      return (
+        <g fill={f}>
+          <circle cx="8" cy="12" r="4.5" />
+          <circle cx="8" cy="12" r="1.6" fill="#dc2626" />
+          <rect x="11" y="10.8" width="9" height="2.4" rx="1" />
+          <rect x="17" y="13" width="1.8" height="3" />
+          <rect x="20" y="13" width="1.8" height="3" />
+        </g>
+      )
+    case 'param':
+      return (
+        <text x="12" y="17" textAnchor="middle" fontSize="15" fontWeight="700" fill={f}>
+          ?
+        </text>
+      )
+    case 'oid':
+      return (
+        <g fill={f}>
+          <rect x="5" y="5" width="14" height="2" rx="1" />
+          <rect x="5" y="11" width="14" height="2" rx="1" />
+          <rect x="5" y="17" width="9" height="2" rx="1" />
+        </g>
+      )
+    case 'vhost':
+      return (
+        <g fill="none" stroke={f} strokeWidth="1.8">
+          <rect x="4" y="5" width="16" height="6" rx="1" />
+          <rect x="4" y="13" width="16" height="6" rx="1" />
+        </g>
+      )
+    case 'asn':
+      return (
+        <g fill={f}>
+          <rect x="5" y="4" width="14" height="17" rx="1" />
+          <rect x="8" y="8" width="2.5" height="2.5" fill="#64748b" />
+          <rect x="13.5" y="8" width="2.5" height="2.5" fill="#64748b" />
+          <rect x="8" y="13" width="2.5" height="2.5" fill="#64748b" />
+          <rect x="13.5" y="13" width="2.5" height="2.5" fill="#64748b" />
+        </g>
+      )
+    case 'name':
+      return (
+        <g fill={f}>
+          <circle cx="12" cy="8" r="4" />
+          <path d="M4 21 c0 -4.5 3.5 -7 8 -7 s8 2.5 8 7 z" />
         </g>
       )
     default:
@@ -453,7 +574,13 @@ const ForceGraph = forwardRef<ForceGraphHandle, ForceGraphProps>(function ForceG
                 >
                   <title>{e.label}</title>
                 </line>
-                {e.kind === 'service' && showLabels && (
+                {/* Edge labels: 'service' edges (topology) AND engine
+                 *  edge kinds (subdomain / resolves / email /
+                 *  technology / ...) render their label when labels
+                 *  are on. 'subnet' edges never render a label (as
+                 *  before — the Topology page passes subnet labels
+                 *  that must stay hidden). */}
+                {showLabels && e.kind !== 'subnet' && e.label && (
                   <text
                     ref={(el) => {
                       if (el) edgeLabelElsRef.current.set(e.id, el)
@@ -463,7 +590,7 @@ const ForceGraph = forwardRef<ForceGraphHandle, ForceGraphProps>(function ForceG
                     y={((snA?.y ?? 0) + (snB?.y ?? 0)) / 2 - 4}
                     textAnchor="middle"
                     fontSize={10}
-                    fill="#0d9488"
+                    fill={e.kind === 'service' ? '#0d9488' : '#475569'}
                   >
                     {e.label}
                   </text>

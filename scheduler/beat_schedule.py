@@ -37,4 +37,12 @@ BEAT_SCHEDULE = {
         "schedule": crontab(hour=_VULN_UPDATE_HOUR,
                             minute=_VULN_UPDATE_MINUTE),
     },
+    # ARP sync (1.10.7): every 15 minutes (the default interval;
+    # per-source interval_minutes overrides it, min 5 — the task
+    # itself filters by due_sources). Mirrored in
+    # worker/celery_app.py — keep both in sync.
+    "sync-arp-tables-every-15-minutes": {
+        "task": "worker.celery_app.sync_arp_tables",
+        "schedule": 900.0,
+    },
 }

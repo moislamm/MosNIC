@@ -1,19 +1,24 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 import os
 import uuid
 from datetime import datetime, timedelta
 
 from ...database import get_db
-from ...permissions import require_permission
+from ...permissions import refresh_role_permissions, require_permission
 from ...models import Report, User
 from ...schemas import (BulkActionIn, REPORT_TYPES, ReportIn, ReportOut,
                         ReportPurgeIn)
 from ...services.audit import write_audit
 from ...services.bulk import (BULK_MAX, describe_filter, describe_ids,
                               require_superadmin, resolve_bulk_action)
-from ...services.reports import generate_report_file, normalise_report_type, write_report_options
+from ...services.reports import (
+    CHART_KEYS, CHART_TITLES, _is_arp_type, build_report_context,
+    generate_report_file, load_report_options, normalise_report_type,
+    resolve_engine_run, write_report_options,
+)
 
 router = APIRouter()
 # PDF and CSV ONLY (2026-11-28 rework): xlsx/json/xml exports were
@@ -26,14 +31,30 @@ MIME = {"pdf": "application/pdf", "csv": "text/csv"}
 @router.get("/reports", response_model=list[ReportOut])
 def list_reports(response: Response, skip: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=500),
                  archived: bool = Query(False, description="True lists only archived reports; default lists only non-archived"),
+                 search: str | None = Query(None, description="Case-insensitive match against title or report type (1.17.0: the global search 'Show all' link lands here)"),
                  db: Session = Depends(get_db), user: User = Depends(require_permission("reports.view"))):
     q = db.query(Report).filter(Report.archived == archived)
+    if search:
+        like = f"%{search}%"
+        q = q.filter(or_(Report.title.ilike(like), Report.report_type.ilike(like)))
     response.headers["X-Total-Count"] = str(q.count())
     return q.order_by(Report.created_at.desc()).offset(skip).limit(limit).all()
 
 
 def _ip(request: Request) -> str | None:
     return request.client.host if request.client else None
+
+
+def _require_arp_report_access(db: Session, user: User) -> None:
+    """Dual gate (arp-reports-brief.md §6.4, D2): an ARP report is a
+    second way to see ARP data, so it must not bypass the ARP
+    visibility rule. A custom role with reports.generate but without
+    arpsync.view gets a 403 naming the missing permission — it does
+    not get an empty report, and it does not get a report with the
+    ARP rows silently removed."""
+    if "arpsync.view" not in refresh_role_permissions(db, user):
+        raise HTTPException(status_code=403,
+                            detail="Requires permission 'arpsync.view'")
 
 
 def _delete_report_file(report: Report) -> None:
@@ -233,8 +254,29 @@ def create_report(payload: ReportIn, db: Session = Depends(get_db),
         raise HTTPException(
             status_code=400,
             detail=f"report_type must be one of {sorted(REPORT_TYPES)}")
+    # ARP reports (1.16.0): dual gate (reports.generate AND
+    # arpsync.view), and no engine scope — an engine value on an ARP
+    # report is a 400, same as on an inventory report.
+    if _is_arp_type(report_type):
+        _require_arp_report_access(db, user)
+        if payload.engine:
+            raise HTTPException(
+                status_code=400,
+                detail="ARP reports do not take an engine scope")
+    # Engine scope (1.10.1): the run must exist and belong to that
+    # engine — a masscan id passed as a zmap run, or a deleted run,
+    # is a 404, never a report for another run's data.
+    scan_id = payload.scan_id
+    if payload.engine:
+        try:
+            engine_info = resolve_engine_run(db, payload.engine, payload.engine_run_id)
+        except LookupError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        if engine_info["scan"] is not None:
+            scan_id = engine_info["scan"].id
     report = Report(title=payload.title or f"{report_type} report",
-                    report_type=report_type, scan_id=payload.scan_id,
+                    report_type=report_type, scan_id=scan_id,
+                    engine=payload.engine, engine_run_id=payload.engine_run_id,
                     format=fmt, status="generating", created_by=user.id)
     db.add(report)
     db.commit()
@@ -244,10 +286,18 @@ def create_report(payload: ReportIn, db: Session = Depends(get_db),
     # report id) reads the same options the caller asked for.
     write_report_options(report, {
         "tier": payload.tier, "scope": payload.scope,
-        "device_id": payload.device_id, "scan_id": payload.scan_id,
+        "device_id": payload.device_id, "scan_id": scan_id,
+        "engine": payload.engine, "engine_run_id": payload.engine_run_id,
         "asset_class": payload.asset_class, "tag": payload.tag,
         "date_from": payload.date_from, "date_to": payload.date_to,
         "sections": payload.sections, "min_severity": payload.min_severity,
+        "arp_source_ids": payload.arp_source_ids,
+        "arp_interface": payload.arp_interface,
+        "arp_stale_days": payload.arp_stale_days,
+        "arp_no_mac_only": payload.arp_no_mac_only,
+        "arp_unknown_vendor_only": payload.arp_unknown_vendor_only,
+        "arp_group_by": payload.arp_group_by,
+        "arp_sort_by": payload.arp_sort_by,
     })
     # Try Celery first; fall back to synchronous generation so the API
     # never returns a report that can never be produced.
@@ -268,12 +318,47 @@ def create_report(payload: ReportIn, db: Session = Depends(get_db),
     return report
 
 
+@router.get("/reports/{report_id}/charts")
+def report_charts(report_id: uuid.UUID, db: Session = Depends(get_db),
+                  user: User = Depends(require_permission("reports.view"))):
+    """Chart datasets for one report (1.17.16, report-charts-brief.md
+    §4.6): recomputes build_report_context from the report's stored
+    options — the same computation generation uses, never a second one
+    that could disagree — and returns one entry per chart section the
+    report's resolved sections include, in render order. Gated by
+    reports.view (+ the ARP dual gate for ARP types), so a chart is
+    never a second way to see data the user may not see."""
+    report = db.query(Report).filter(Report.id == report_id).first()
+    if not report:
+        raise HTTPException(status_code=404, detail="Report not found")
+    if _is_arp_type(report.report_type):
+        _require_arp_report_access(db, user)
+    ctx = build_report_context(db, report, load_report_options(report))
+    charts = []
+    for key in ctx.get("sections") or []:
+        if key not in CHART_KEYS:
+            continue
+        ds = (ctx.get("charts") or {}).get(key)
+        if ds is None:
+            continue
+        charts.append({"key": key, "title": CHART_TITLES.get(key, key),
+                       "kind": ds["kind"], "labels": ds["labels"],
+                       "values": ds["values"], "series": ds["series"],
+                       "colours": ds["colours"],
+                       "caption": ds["caption"], "empty": ds["empty"]})
+    return {"report_id": str(report.id), "charts": charts}
+
+
 @router.get("/reports/{report_id}/download")
 def download_report(report_id: uuid.UUID, format: str | None = None,
                     db: Session = Depends(get_db), user: User = Depends(require_permission("reports.view"))):
     report = db.query(Report).filter(Report.id == report_id).first()
     if not report:
         raise HTTPException(status_code=404, detail="Report not found")
+    # ARP reports: viewing / downloading needs reports.view AND
+    # arpsync.view (the same dual gate as generation, brief §6.4).
+    if _is_arp_type(report.report_type):
+        _require_arp_report_access(db, user)
     if format:
         fmt = format.lower()
         if fmt not in FORMATS:

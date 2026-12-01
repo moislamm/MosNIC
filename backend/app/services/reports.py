@@ -17,12 +17,26 @@ NumberedCanvas "Page X of Y" footer + "continued" marker. Every table
 paginates. CSVs carry complete rows, one row per item, full strings,
 no slicing.
 
-Options sidecar: Report has no options columns (no migration).
-POST /reports writes the options JSON to
+Options sidecar: Report has no options columns (no migration). POST /reports writes the options JSON to
 {REPORTS_DIR}/{report.id}.options.json BEFORE enqueueing; this module
 reads it back in generate_report_file(), so the Celery worker and the
 download endpoint's on-demand regeneration both honour the same
 options. Legacy rows without a sidecar use the defaults.
+
+Engine scope (1.10.1, Alembic 0028): a report may cover ONE engine
+run (scope "engine", engine slug + engine_run_id). The Report row
+carries engine/engine_run_id columns (the sidecar mirrors them);
+resolve_engine_run() is the single place that maps (engine, run id)
+to a run row, raising LookupError when the run does not exist or
+does not belong to that engine. Masscan/ZMap runs ARE scans rows
+(scan_id is set to the run id so the existing scan linkage works);
+the seven table engines link by the IPs the run touched
+(_engine_device_ips) and by (source == engine, host) for findings —
+the runners store no per-run id on findings, so the scope note says
+so honestly. Engine results render in the shared "engine_results"
+section (PDF + CSV, same context), and discovered hostnames with no
+device row are listed as discovered-not-in-inventory, never dropped
+and never invented as devices.
 
 Graceful degradation: when vulnerability_findings has no rows — or the
 table is absent in some environment (live DB was stamped at 0002
@@ -37,12 +51,18 @@ import json
 import os
 import re
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
-from ..models import Device, DeviceHistory, Port, Report, Scan, ScanStatus, VulnerabilityFinding
+from ..engines import ALL_ENGINES, ENGINE_SPECS, SCAN_ENGINES
+from ..models import (
+    ArpEntry, ArpSource, ArpSyncRun, AssetClass, AuditLog, Device,
+    DeviceHistory, Port, PostureHistory, Report, Scan, ScanStatus,
+    VulnerabilityFinding,
+    engine_result_model, engine_run_model,
+)
 from .branding import load_branding, pdf_logo_path
 from .cvss import enrich_finding
 
@@ -65,19 +85,158 @@ SEV_COLOUR_WORDS = {
     "info": "informational (grey)",
 }
 REPORT_TYPES = {"inventory", "scan", "scan_summary", "vulnerability", "executive",
-                "ports", "port-changes", "port_changes"}
+                "ports", "port-changes", "port_changes",
+                "arp-inventory", "arp-changes", "arp-conflicts", "arp-sources"}
+# ARP report types (1.16.0, arp-reports-brief.md): one slug per genuinely
+# different report. They share the reports machinery (creation,
+# scheduling, PDF/CSV, tiers) and add a dual RBAC gate (reports key AND
+# arpsync.view) enforced in the API, not here.
+ARP_TYPES = {"arp-inventory", "arp-changes", "arp-conflicts", "arp-sources"}
+# ARP group-by / sort-by options (brief §4.4). Anything outside these
+# falls back to the per-type default in load_report_options.
+ARP_GROUP_BY = {
+    "arp-inventory": ("source", "interface", "vendor"),
+    "arp-changes": ("day", "source"),
+    "arp-conflicts": ("source",),
+    "arp-sources": (),
+}
+ARP_SORT_BY = {
+    "arp-inventory": ("ip", "first_seen", "vendor"),
+    "arp-changes": ("seen_at", "ip"),
+    "arp-conflicts": ("first_seen",),
+    "arp-sources": ("last_sync", "name"),
+}
+ARP_GROUP_BY_DEFAULT = {"arp-inventory": "source", "arp-changes": "day",
+                        "arp-conflicts": "source", "arp-sources": ""}
+ARP_SORT_BY_DEFAULT = {"arp-inventory": "ip", "arp-changes": "seen_at",
+                       "arp-conflicts": "first_seen", "arp-sources": "last_sync"}
 ALL_SECTIONS = ("summary", "devices", "ports", "services", "vulnerabilities",
-                "port_changes", "recommendations", "risks", "changes", "trends")
+                "port_changes", "recommendations", "risks", "changes", "trends",
+                "engine_results",
+                "arp_entries", "arp_changes", "arp_conflicts", "arp_sources",
+                "arp_vendors",
+                # Report charts (1.17.16, report-charts-brief.md): predefined
+                # charts, toggleable as sections. chart_stages is specified
+                # for Master Scan and NOT added here — the master report
+                # type does not exist yet.
+                "chart_severity", "chart_posture", "chart_services",
+                "chart_outcome", "chart_os", "chart_class", "chart_cvss",
+                "chart_source", "chart_hosts", "chart_ports", "chart_changes",
+                "chart_trend", "chart_vendors", "chart_interfaces",
+                "chart_arp_changes", "chart_arp_sources",
+                "chart_arp_change_sources", "chart_conflicts", "chart_age",
+                "chart_runs")
+CHART_KEYS = tuple(k for k in ALL_SECTIONS if k.startswith("chart_"))
+# Plain-words caption title per chart (brief §2 "What it shows").
+CHART_TITLES = {
+    "chart_severity": "Findings by severity",
+    "chart_posture": "Posture score over time",
+    "chart_services": "Top services",
+    "chart_outcome": "Scan outcome",
+    "chart_os": "Devices by operating system",
+    "chart_class": "Devices by asset class",
+    "chart_cvss": "Findings by CVSS band",
+    "chart_source": "Findings by source",
+    "chart_hosts": "Top hosts by findings",
+    "chart_ports": "Top open ports",
+    "chart_changes": "Ports opened vs closed",
+    "chart_trend": "Port changes per day",
+    "chart_vendors": "Top vendors",
+    "chart_interfaces": "ARP entries per interface",
+    "chart_arp_changes": "ARP changes per day",
+    "chart_arp_sources": "ARP entries per source",
+    "chart_arp_change_sources": "ARP changes per source",
+    "chart_conflicts": "Conflicts per source",
+    "chart_age": "Conflicts by age",
+    "chart_runs": "Sync runs per source",
+}
+# Empty-state sentences (brief §7, verbatim). A chart with no data
+# renders its sentence in the PDF, on screen, and as the CSV block's
+# single row — never an empty axis, never invented data.
+CHART_EMPTY = {
+    "chart_severity": "No findings in this report.",
+    "chart_cvss": "No findings in this report.",
+    "chart_source": "No findings in this report.",
+    "chart_hosts": "No findings in this report.",
+    "chart_posture": ("No posture scores recorded in this period — scores "
+                      "are recorded when a scan completes."),
+    "chart_outcome": "No scans in this report.",
+    "chart_os": "No devices in this report.",
+    "chart_class": "No devices in this report.",
+    "chart_services": "No open ports in this report.",
+    "chart_ports": "No open ports in this report.",
+    "chart_changes": "No port changes in this scope.",
+    "chart_trend": "No port changes in this scope.",
+    "chart_vendors": "No ARP entries in this report.",
+    "chart_arp_sources": "No ARP entries in this report.",
+    "chart_interfaces": "No ARP entries in this report.",
+    "chart_arp_changes": "No ARP changes in this period.",
+    "chart_arp_change_sources": "No ARP changes in this period.",
+    "chart_conflicts": "No conflicts — nothing needs a decision.",
+    "chart_age": "No conflicts — nothing needs a decision.",
+    "chart_runs": "No ARP sources in this report.",
+}
+CHART_POSTURE_ONE_POINT = ("Only one posture score in this period — "
+                           "a trend needs at least two.")
+# Colours (brief §4.3, D11): severity charts use SEVERITY_HEX (the same
+# hex values as frontend/src/components/Findings.tsx); single-series bars
+# use the branding accent; multi-category bars use this fixed 10-colour
+# palette, assigned in data order.
+SEVERITY_HEX = {"critical": "#dc2626", "high": "#ea580c", "medium": "#d97706",
+                "low": "#0284c7", "info": "#64748b"}
+CHART_CATEGORICAL = ["#1f2937", "#2563eb", "#0891b2", "#059669", "#d97706",
+                     "#dc2626", "#7c3aed", "#db2777", "#65a30d", "#0284c7"]
+# Executive-allowed chart keys per type, in render order (brief §4.2).
+# A chart is executive-legal only if every value on it is tier-legal —
+# counts, band labels, vendor names, OS names, service names. Port
+# numbers, hostnames and CVE ids are never executive-legal, so
+# chart_ports / chart_hosts / chart_cvss are senior/junior only. Every
+# type has at most 2 (the executive cap, enforced again in
+# _resolve_sections with [:2]).
+_EXEC_CHARTS = {
+    "inventory": ["chart_os"],
+    "scan": ["chart_severity", "chart_posture"],
+    "vulnerability": ["chart_severity"],
+    "executive": ["chart_severity", "chart_posture"],
+    "ports": ["chart_services"],
+    "port-changes": ["chart_changes"],
+    "arp-inventory": ["chart_vendors"],
+    "arp-changes": ["chart_arp_changes"],
+    "arp-conflicts": [],
+    "arp-sources": [],
+}
 # Default sections per type (tier senior/junior). Executive tier always
 # uses the executive set, whatever the type — it is a summary tier.
+# "engine_results" is in the inventory/scan/vulnerability defaults so
+# an engine-scoped report shows its run's results without the caller
+# having to tick it; the PDF/CSV renderers only emit the section when
+# the report actually has an engine scope, so non-engine reports are
+# byte-identical to before.
 _TYPE_SECTIONS = {
-    "inventory": ["summary", "devices", "ports", "services"],
+    "inventory": ["summary", "devices", "engine_results", "ports", "services",
+                  "chart_os", "chart_class", "chart_services"],
     "scan": ["summary", "devices", "ports", "services", "vulnerabilities",
-             "port_changes", "recommendations"],
-    "vulnerability": ["summary", "vulnerabilities", "recommendations"],
-    "executive": ["summary", "risks", "changes", "recommendations"],
-    "ports": ["summary", "ports", "services"],
-    "port-changes": ["summary", "port_changes", "recommendations"],
+             "engine_results", "port_changes", "recommendations",
+             "chart_severity", "chart_posture", "chart_services",
+             "chart_outcome"],
+    "vulnerability": ["summary", "vulnerabilities", "engine_results",
+                      "recommendations", "chart_severity", "chart_cvss",
+                      "chart_source", "chart_hosts"],
+    "executive": ["summary", "risks", "changes", "recommendations",
+                  "chart_severity", "chart_posture", "chart_changes"],
+    "ports": ["summary", "ports", "services",
+              "chart_services", "chart_ports", "chart_os"],
+    "port-changes": ["summary", "port_changes", "recommendations",
+                     "chart_changes", "chart_trend"],
+    "arp-inventory": ["summary", "arp_entries", "arp_vendors",
+                      "recommendations", "chart_vendors", "chart_arp_sources",
+                      "chart_interfaces"],
+    "arp-changes": ["summary", "arp_changes", "recommendations",
+                    "chart_arp_changes", "chart_arp_change_sources"],
+    "arp-conflicts": ["summary", "arp_conflicts", "recommendations",
+                      "chart_conflicts", "chart_age"],
+    "arp-sources": ["summary", "arp_sources", "recommendations",
+                    "chart_arp_sources", "chart_runs"],
 }
 _EXEC_SECTIONS = ["summary", "risks", "changes", "recommendations"]
 _CVE_RE = re.compile(r"CVE-\d{4}-\d{4,7}", re.IGNORECASE)
@@ -96,6 +255,26 @@ DEFAULT_OPTIONS = {
     "date_to": None,
     "sections": None,
     "min_severity": None,
+    # Engine scope (1.10.1): engine slug + run id (both None for a
+    # non-engine report). Kept in the sidecar alongside the Report
+    # row's own engine columns so the Celery worker — which only ever
+    # sees the report id — reads the same scope the caller asked for.
+    "engine": None,
+    "engine_run_id": None,
+    # ARP scope (1.16.0, arp-reports-brief.md §5.3): all optional;
+    # every one changes the generated output. arp_source_ids None =
+    # all enabled sources; arp_stale_days is the stale threshold in
+    # days (default 7). These MUST be here — the sidecar writer and
+    # loader only keep keys listed in this dict, so without them a
+    # filtered ARP report silently generated unfiltered (the same
+    # failure mode the asset_class/tag comment above warns about).
+    "arp_source_ids": None,
+    "arp_interface": None,
+    "arp_stale_days": 7,
+    "arp_no_mac_only": False,
+    "arp_unknown_vendor_only": False,
+    "arp_group_by": None,
+    "arp_sort_by": None,
 }
 
 
@@ -152,12 +331,58 @@ def load_report_options(report: Report) -> dict:
         opts["tier"] = "senior"
     if opts.get("min_severity") is not None and opts["min_severity"] not in SEVERITIES:
         opts["min_severity"] = None
-    if opts.get("scope") not in ("all", "scan", "device"):
+    if opts.get("scope") not in ("all", "scan", "device", "engine"):
         opts["scope"] = "all"
+    # Engine scope: the sidecar wins when it has one; the Report row's
+    # own columns are the fallback (same pattern as scan_id below) —
+    # a report created before the sidecar existed, or whose sidecar
+    # was lost, still resolves its engine run from the row.
+    if not opts.get("engine") and getattr(report, "engine", None):
+        opts["engine"] = getattr(report, "engine")
+    if not opts.get("engine_run_id") and getattr(report, "engine_run_id", None):
+        opts["engine_run_id"] = str(getattr(report, "engine_run_id"))
+    if opts.get("engine") and opts.get("engine") not in ALL_ENGINES:
+        opts["engine"] = None
+        opts["engine_run_id"] = None
+    if opts.get("engine") and not opts.get("engine_run_id"):
+        opts["engine"] = None
+    if opts.get("engine"):
+        opts["scope"] = "engine"
     # The Report row itself is the authority for scan_id when no
     # sidecar (or an old sidecar) says otherwise.
     if not opts.get("scan_id") and getattr(report, "scan_id", None):
         opts["scan_id"] = str(report.scan_id)
+    # ARP options (1.16.0, brief §5.3): unknown values fall back to
+    # the defaults, never fail the report. A sidecar written before
+    # this feature (or a corrupt one) generates with the defaults.
+    src_ids = opts.get("arp_source_ids")
+    if src_ids is None:
+        pass
+    elif isinstance(src_ids, list):
+        clean_ids = []
+        for v in src_ids:
+            try:
+                clean_ids.append(str(uuid.UUID(str(v))))
+            except (ValueError, AttributeError, TypeError):
+                continue
+        opts["arp_source_ids"] = clean_ids or None
+    else:
+        opts["arp_source_ids"] = None
+    iface = opts.get("arp_interface")
+    opts["arp_interface"] = str(iface).strip() or None if iface is not None else None
+    try:
+        stale = int(opts.get("arp_stale_days"))
+    except (TypeError, ValueError):
+        stale = 7
+    opts["arp_stale_days"] = max(1, min(365, stale))
+    opts["arp_no_mac_only"] = bool(opts.get("arp_no_mac_only"))
+    opts["arp_unknown_vendor_only"] = bool(opts.get("arp_unknown_vendor_only"))
+    rt = normalise_report_type(getattr(report, "report_type", None))
+    for key, defaults in (("arp_group_by", ARP_GROUP_BY_DEFAULT),
+                          ("arp_sort_by", ARP_SORT_BY_DEFAULT)):
+        allowed = (ARP_GROUP_BY if key == "arp_group_by" else ARP_SORT_BY).get(rt, ())
+        val = opts.get(key)
+        opts[key] = val if isinstance(val, str) and val in allowed else defaults.get(rt, "")
     return opts
 
 
@@ -167,7 +392,14 @@ def normalise_report_type(report_type: str | None) -> str:
         return "scan"
     if rt == "port-changes":
         return "port-changes"
+    if rt in ARP_TYPES:
+        return rt
     return (report_type or "scan_summary").lower()
+
+
+def _is_arp_type(report_type: str | None) -> bool:
+    """True for the four ARP report slugs (after normalisation)."""
+    return normalise_report_type(report_type) in ARP_TYPES
 
 
 def _resolve_sections(report_type: str, tier: str, requested) -> list[str]:
@@ -177,8 +409,14 @@ def _resolve_sections(report_type: str, tier: str, requested) -> list[str]:
     — those are dropped, which is what makes executive reports fit
     their 1–2 page budget and contain no raw ports/CVEs."""
     if tier == "executive":
-        allowed = set(_EXEC_SECTIONS)
-        base = list(_EXEC_SECTIONS)
+        # Report charts (1.17.16, brief §4.2): the executive base is the
+        # four executive sections PLUS this type's executive-allowed
+        # chart keys (at most 2). A chart key the tier forbids is dropped
+        # by the requested-list filter below, exactly as devices/ports/
+        # vulnerabilities are.
+        exec_charts = _EXEC_CHARTS.get(report_type, [])[:2]
+        allowed = set(_EXEC_SECTIONS) | set(exec_charts)
+        base = list(_EXEC_SECTIONS) + list(exec_charts)
     else:
         allowed = set(ALL_SECTIONS)
         base = list(_TYPE_SECTIONS.get(report_type, _TYPE_SECTIONS["scan"]))
@@ -189,6 +427,222 @@ def _resolve_sections(report_type: str, tier: str, requested) -> list[str]:
     if requested is None:
         return base
     return [s for s in requested if s in allowed]
+
+
+def _is_ip(value: str) -> bool:
+    import ipaddress
+
+    try:
+        ipaddress.ip_address(str(value).strip())
+        return True
+    except ValueError:
+        return False
+
+
+def _host_from_target(target: str) -> str:
+    """The hostname/IP a run targeted, from its stored target string
+    (a URL for the web engines, a bare host/IP for SNMP, a domain for
+    the OSINT engines)."""
+    from urllib.parse import urlparse
+
+    t = (target or "").strip()
+    if "://" in t:
+        return urlparse(t).hostname or t
+    return t.split("/")[0].split(":")[0] or t
+
+
+def resolve_engine_run(db: Session, engine: str, run_id) -> dict:
+    """Resolve one engine run, or raise LookupError (the API maps it
+    to 404; generation maps it to a failed report, never to another
+    run's data). For masscan/zmap the run IS the scans-table row and
+    its scan_type must match the engine slug — a masscan id passed
+    as a zmap run is a 404, not a masscan report. For the seven table
+    engines the run row lives in that engine's own run table.
+
+    Returns {engine, label, run, target, status, results_count,
+    progress_note, started_at, ended_at, created_at, scan} where
+    `scan` is the Scan row for the scan-engines and None otherwise.
+    """
+    if engine not in ALL_ENGINES:
+        raise LookupError(f"unknown engine: {engine!r}")
+    try:
+        rid = uuid.UUID(str(run_id))
+    except (ValueError, AttributeError, TypeError):
+        raise LookupError(f"invalid engine run id: {run_id!r}")
+    spec = ENGINE_SPECS[engine]
+    if engine in SCAN_ENGINES:
+        scan = db.query(Scan).filter(Scan.id == rid).first()
+        if scan is None or scan.scan_type != engine:
+            raise LookupError(
+                f"no {engine} run with id {rid} (no scan of that type)")
+        return {"engine": engine, "label": spec["label"], "run": scan,
+                "target": ", ".join(scan.targets or []) or str(scan.id),
+                "status": str(scan.status.value if hasattr(scan.status, "value") else scan.status),
+                "results_count": int(getattr(scan, "ports_found", 0) or 0),
+                "progress_note": getattr(scan, "progress_note", None),
+                "started_at": getattr(scan, "start_time", None),
+                "ended_at": getattr(scan, "end_time", None),
+                "created_at": getattr(scan, "created_at", None),
+                "scan": scan}
+    model = engine_run_model(engine)
+    run = db.query(model).filter(model.id == rid).first()
+    if run is None:
+        raise LookupError(f"no {engine} run with id {rid}")
+    return {"engine": engine, "label": spec["label"], "run": run,
+            "target": run.target,
+            "status": str(run.status),
+            "results_count": int(getattr(run, "results_count", 0) or 0),
+            "progress_note": getattr(run, "progress_note", None),
+            "started_at": getattr(run, "started_at", None),
+            "ended_at": getattr(run, "ended_at", None),
+            "created_at": getattr(run, "created_at", None),
+            "scan": None}
+
+
+def engine_results(db: Session, engine: str, run_id) -> list[dict]:
+    """The stored result rows for one table-engine run, in a stable
+    order. Scan-engines have no result table — their results are the
+    devices/ports on the scan row, so this returns [] for them."""
+    if engine in SCAN_ENGINES:
+        return []
+    try:
+        rid = uuid.UUID(str(run_id))
+    except (ValueError, AttributeError, TypeError):
+        return []
+    model = engine_result_model(engine)
+    rows = (db.query(model).filter(model.run_id == rid)
+            .order_by(model.kind, model.value).all())
+    return [{"kind": r.kind, "value": r.value, "source": r.source or "",
+             "extra": dict(r.extra or {}),
+             "created_at": r.created_at.isoformat() if r.created_at else ""}
+            for r in rows]
+
+
+def _engine_device_ips(engine: str, run_target: str, results: list[dict]) -> list[str]:
+    """IPs this engine run is known to have touched — the device
+    linkage for an engine-scoped report. Harvester/Amass: kind=ip
+    rows + Amass extra.ips pairings. SNMP: community-hit hosts and
+    walked hosts (extra.host). Web/content engines: the target host
+    when it is an IP. Hostnames are NOT resolved here (no DNS at
+    report time for linkage); the discovered-names table in the
+    report lists them separately."""
+    ips: set[str] = set()
+    for r in results:
+        v = str(r["value"] or "")
+        if r["kind"] == "ip" and _is_ip(v):
+            ips.add(v)
+        for ip in (r.get("extra") or {}).get("ips") or []:
+            if _is_ip(str(ip)):
+                ips.add(str(ip))
+        # massdns: the answer IPs live in extra.answers.
+        for ip in (r.get("extra") or {}).get("answers") or []:
+            if _is_ip(str(ip)):
+                ips.add(str(ip))
+        host = (r.get("extra") or {}).get("host")
+        if host and _is_ip(str(host)):
+            ips.add(str(host))
+        if r["kind"] in ("community",) and _is_ip(v):
+            ips.add(v)
+    host = _host_from_target(run_target)
+    if _is_ip(host):
+        ips.add(host)
+    return sorted(ips)
+
+
+def engine_discovered(db: Session, engine: str, run_target: str,
+                      results: list[dict]) -> list[dict]:
+    """Discovered host/IP names for one run, each marked honestly
+    against the inventory: in_inventory True only when a Device row
+    exists for that IP, hostname, or one of the resolved IPs Amass /
+    theHarvester recorded. A name with no device row is listed as
+    discovered-but-not-in-inventory — never silently dropped, never
+    invented as a device. Emails/URLs/paths are not devices and are
+    not listed here (they appear in the engine-results table)."""
+    out = []
+    # massdns rows are names too: record-type rows (a/aaaa/cname/mx/
+    # txt/ns) carry the queried name, and nxdomain/timeout rows are
+    # names that resolved to nothing — both belong in the discovered
+    # list (the 1.10.1 harvester/Amass rule: discovered-not-in-
+    # inventory, never dropped or invented).
+    massdns_kinds = {"a", "aaaa", "cname", "mx", "txt", "ns",
+                     "nxdomain", "timeout"}
+    for r in results:
+        if engine == "massdns":
+            if r["kind"] not in massdns_kinds:
+                continue
+            value = r["value"]
+            dev = db.query(Device).filter(Device.hostname == value).first()
+            if dev is None:
+                for ip in (r.get("extra") or {}).get("answers") or []:
+                    dev = db.query(Device).filter(Device.ip == str(ip)).first()
+                    if dev is not None:
+                        break
+            out.append({"kind": "host", "value": value,
+                        "source": r["source"] or "",
+                        "in_inventory": dev is not None,
+                        "device_ip": dev.ip if dev is not None else "",
+                        "device_hostname": (dev.hostname or "") if dev is not None else ""})
+            continue
+        if r["kind"] not in ("host", "ip"):
+            continue
+        value = r["value"]
+        device_ip = None
+        dev = None
+        if _is_ip(value):
+            dev = db.query(Device).filter(Device.ip == value).first()
+        else:
+            dev = db.query(Device).filter(Device.hostname == value).first()
+            if dev is None:
+                for ip in (r.get("extra") or {}).get("ips") or []:
+                    dev = db.query(Device).filter(Device.ip == str(ip)).first()
+                    if dev is not None:
+                        break
+        if dev is not None:
+            device_ip = dev.ip
+        out.append({"kind": r["kind"], "value": value,
+                    "source": r["source"] or "",
+                    "in_inventory": dev is not None,
+                    "device_ip": device_ip or "",
+                    "device_hostname": (dev.hostname or "") if dev is not None else ""})
+    return out
+
+
+def _engine_finding_hosts(engine: str, run_target: str, results: list[dict]) -> list[str]:
+    """Hosts whose VulnerabilityFinding rows belong to this run, as
+    far as the stored data allows. Engine findings carry NO run id
+    (store_findings_for_engine writes scan_id NULL and no run column
+    — the runners were not changed), so attribution is by
+    (source == engine) AND (host in this set): the target host as
+    typed, its resolved IPs (best-effort, via MosNIC's own resolver),
+    and any IP the run's own results name. Two runs of the same
+    engine against the same host therefore share findings — the
+    report's scope note says so, rather than pretending per-run
+    attribution the data cannot support."""
+    hosts: set[str] = set()
+    host = _host_from_target(run_target)
+    if engine == "prowler":
+        # Prowler findings are stored with host = "provider:account"
+        # (the run target) — _host_from_target would strip it to the
+        # bare provider, so add the full target.
+        hosts.add(run_target)
+    if host:
+        hosts.add(host)
+        if not _is_ip(host):
+            try:
+                from .scope import default_resolver, dns_config_for_scope, load_scope
+                cfg = dns_config_for_scope(load_scope(None))
+                for ip in default_resolver(host, cfg) or []:
+                    hosts.add(str(ip))
+            except Exception:
+                pass
+    for r in results:
+        v = str(r["value"] or "")
+        if _is_ip(v):
+            hosts.add(v)
+        host_extra = (r.get("extra") or {}).get("host")
+        if host_extra and _is_ip(str(host_extra)):
+            hosts.add(str(host_extra))
+    return sorted(hosts)
 
 
 # --------------------------------------------------------------------------
@@ -241,6 +695,15 @@ def scan_device_linkage(db: Session, scan: Scan) -> tuple[list[str], str]:
     3. Devices whose IP is inside the scan's targets (no timing
        evidence — stated as such in the scope note).
 
+    Hostname targets are matched via the scan's stored
+    `expanded_targets` (the IPs the typed names resolved to at
+    create/run time) — the raw targets alone can never match a
+    device IP, so a masscan/ZMap run by hostname would otherwise
+    link to nothing and its ports report would come out empty
+    (found live 2026-11-29: masscan run ab475584 on example.com
+    found 1 host / 1 port, device 208.91.197.27 exists with open
+    ports, but the report said "no devices linked to this scan").
+
     Returns (ips, method) where method names the evidence used, so the
     report can say what its scope is instead of pretending certainty.
     """
@@ -250,7 +713,9 @@ def scan_device_linkage(db: Session, scan: Scan) -> tuple[list[str], str]:
     start = getattr(scan, "start_time", None) or getattr(scan, "created_at", None)
     end = getattr(scan, "end_time", None)
     devices = db.query(Device).all()
-    in_targets = [d for d in devices if _ip_in_targets(d.ip, scan.targets or [])]
+    match_targets = list(scan.targets or []) + list(
+        getattr(scan, "expanded_targets", None) or [])
+    in_targets = [d for d in devices if _ip_in_targets(d.ip, match_targets)]
     if start:
         windowed = [d for d in in_targets
                     if d.last_seen and d.last_seen >= start
@@ -264,7 +729,8 @@ def scan_device_linkage(db: Session, scan: Scan) -> tuple[list[str], str]:
     return [], "no devices linked to this scan"
 
 
-def _rows(db: Session, report: Report, options: dict, scan=None) -> list[dict]:
+def _rows(db: Session, report: Report, options: dict, scan=None,
+          engine_info: dict | None = None) -> list[dict]:
     """Device/port rows, scoped by report type + options.
 
     * inventory / executive / ports: all devices (or the scope below).
@@ -273,6 +739,15 @@ def _rows(db: Session, report: Report, options: dict, scan=None) -> list[dict]:
       saying so.
     * scope "device": the single device. Date range: devices whose
       last_seen falls inside it.
+    * scope "engine": masscan/zmap behave like a scan scope (the
+      scan row IS the run — see scan_device_linkage; masscan/ZMap
+      scans have no nmap XML, so linkage falls back to devices in
+      the scan's targets seen during the scan window, which
+      _upsert_results refreshes at run time). Table engines link by
+      the IPs the run is known to have touched
+      (_engine_device_ips); discovered hostnames with no device row
+      are NOT devices and are listed separately in the report's
+      engine-results section, never invented here.
     """
     q = db.query(Device)
     scope_note = "All devices in the inventory."
@@ -301,6 +776,21 @@ def _rows(db: Session, report: Report, options: dict, scan=None) -> list[dict]:
             scope_note = "One device (scoped by device_id)."
         except ValueError:
             pass
+    elif engine_info is not None:
+        if scan is not None:
+            # Scan-engine (masscan/zmap): same linkage as a scan scope.
+            ips, method = scan_device_linkage(db, scan)
+            scope_note = (f"Devices from {engine_info['label']} run "
+                          f"{engine_info['run'].id} — {method}.")
+            q = q.filter(Device.ip.in_(ips)) if ips else q.filter(Device.ip.in_([]))
+        else:
+            ips = engine_info.get("device_ips") or []
+            scope_note = (f"Devices linked to {engine_info['label']} run "
+                          f"{engine_info['run'].id} ({engine_info['target']}) — "
+                          f"{len(ips)} device(s) in the inventory by IP; "
+                          f"discovered names with no device record are listed "
+                          f"separately as discovered, not as devices.")
+            q = q.filter(Device.ip.in_(ips)) if ips else q.filter(Device.ip.in_([]))
     elif report and normalise_report_type(report.report_type) == "scan":
         if scan is not None:
             ips, method = scan_device_linkage(db, scan)
@@ -360,12 +850,21 @@ def _parse_dt(value):
 
 
 def _finding_rows(db: Session, report: Report, options: dict, scan=None,
-                   allow_fetch: bool = True) -> list[dict]:
+                   allow_fetch: bool = True, engine_info: dict | None = None) -> list[dict]:
     """Findings in scope, ordered by severity then host. Scoped to the
     report's scan when set, to one device when scope=device, and to the
     date range when given. Findings below min_severity are excluded.
     Returns [] — never raises — when the vulnerability_findings table
     has no rows or does not exist in this environment.
+
+    Engine scope: findings are attributed by (source == engine) AND
+    host in the run's hosts (see _engine_finding_hosts) — the runners
+    store no per-run id on findings, so this is the honest
+    attribution the data supports, and the scope note says so.
+    Engines with no finding rows at all (ffuf writes none; harvester
+    / Amass write none) simply return [] here and the report says
+    so instead of inventing findings. Masscan/ZMap write no findings
+    either — their scan_id filter below finds none, as it should.
 
     Every row is CVE/CVSS-enriched (services/cvss.py): cve_ids,
     cvss_score/severity (NVD, cached, lazy fetch when allow_fetch),
@@ -377,7 +876,18 @@ def _finding_rows(db: Session, report: Report, options: dict, scan=None,
     except Exception:
         return []
     try:
-        if getattr(report, "scan_id", None):
+        if engine_info is not None:
+            if engine_info.get("scan") is not None:
+                # Scan-engine: findings stamped with this scan's id
+                # (none are written by masscan/zmap themselves, but a
+                # later stage could stamp them — read what is there).
+                q = q.filter(VulnerabilityFinding.scan_id == engine_info["scan"].id)
+            else:
+                q = q.filter(VulnerabilityFinding.source == engine_info["engine"])
+                hosts = engine_info.get("finding_hosts") or []
+                if hosts:
+                    q = q.filter(VulnerabilityFinding.host.in_(hosts))
+        elif getattr(report, "scan_id", None):
             q = q.filter(VulnerabilityFinding.scan_id == report.scan_id)
         elif options.get("scope") == "scan" and scan is not None:
             q = q.filter(VulnerabilityFinding.scan_id == scan.id)
@@ -479,10 +989,715 @@ def _port_change_rows(db: Session, options: dict, scan=None) -> list[dict]:
     } for r in rows]
 
 
+# --------------------------------------------------------------------------
+# ARP reports (1.16.0, arp-reports-brief.md)
+# --------------------------------------------------------------------------
+# Every row an ARP report needs already exists (arp_sources,
+# arp_sync_runs, arp_entries, devices, audit_logs) — no migration.
+# One query function per type, each taking the same (db, options)
+# shape, returning plain dicts the PDF + CSV renderers share so the
+# two formats can never disagree. All queries are read-only.
+
+ARP_KIND_LABELS = {"opnsense": "OPNsense", "cisco-ios": "Cisco IOS",
+                   "cisco-asa": "Cisco ASA", "cisco-catalyst": "Cisco Catalyst",
+                   "cisco-nxos": "Cisco NX-OS"}
+# Exact empty-state wording (brief §7) — a report with no data still
+# generates successfully and still carries its header lines, so the
+# reader can tell *why* it is empty. No report ever invents data.
+ARP_EMPTY_NO_SOURCES = (
+    "No ARP sources configured — add one in System settings → ARP sources "
+    "(superadmin only). No ARP data exists yet, so this report has nothing to list.")
+ARP_EMPTY_NEVER_SYNCED = (
+    "Sources are configured but none has synced yet — press Sync now on the "
+    "ARP sync page. The last sync time for each source is listed below.")
+ARP_EMPTY_ALL_MAC = "Every device in the inventory has a MAC."
+ARP_EMPTY_NO_CONFLICTS = "No conflicts — nothing needs a decision."
+ARP_EMPTY_NO_RESOLVED = "No conflicts were resolved in this period"
+ARP_NO_MAC = "No MAC seen yet"
+ARP_UNKNOWN_VENDOR = "Unknown vendor"
+ARP_ORIGIN_UNKNOWN = "Origin not recorded"
+
+
+def _arp_ip_key(ip: str):
+    """Numeric sort key for an IP (v4/v6), falling back to the string
+    so an unparseable value still sorts deterministically."""
+    import ipaddress
+
+    try:
+        return (0, int(ipaddress.ip_address(str(ip).strip())))
+    except ValueError:
+        return (1, str(ip or ""))
+
+
+def _arp_range(options: dict, report_type: str) -> tuple:
+    """(date_from, date_to) datetimes for this ARP report. arp-changes
+    and arp-conflicts default to the last 7 days when the caller gave
+    no range (brief §4.2); arp-inventory / arp-sources take the given
+    range or none — the range never filters their rows."""
+    date_from = _parse_dt(options.get("date_from"))
+    date_to = _parse_dt(options.get("date_to"))
+    if report_type in ("arp-changes", "arp-conflicts") and date_from is None:
+        date_from = datetime.utcnow() - timedelta(days=7)
+    if date_to is None and date_from is not None:
+        date_to = datetime.utcnow()
+    return date_from, date_to
+
+
+def _arp_sources_in_scope(db: Session, options: dict) -> list:
+    """ArpSource rows in scope: the explicitly picked ids (a disabled
+    source is included when explicitly picked), else all enabled
+    sources, ordered by name. Unknown ids are ignored."""
+    wanted = options.get("arp_source_ids")
+    if wanted:
+        rows = []
+        for sid in wanted:
+            try:
+                src = db.query(ArpSource).filter(
+                    ArpSource.id == uuid.UUID(str(sid))).first()
+            except (ValueError, AttributeError, TypeError):
+                continue
+            if src is not None:
+                rows.append(src)
+        return sorted(rows, key=lambda s: s.name or "")
+    return (db.query(ArpSource).filter(ArpSource.enabled == True)  # noqa: E712
+            .order_by(ArpSource.name).all())
+
+
+def _arp_device_ids(db: Session, options: dict) -> list | None:
+    """Device ids for the asset-class / tag filter (names; combined =
+    AND), or None for no filter. A bad class name is a report error
+    (raised, not silently empty — the same rule as _rows)."""
+    if not (options.get("asset_class") or options.get("tag")):
+        return None
+    from backend.app.services.classification import devices_matching
+    try:
+        return devices_matching(db, asset_class=options.get("asset_class"),
+                                tag=options.get("tag"))
+    except ValueError as e:
+        raise ValueError(str(e))
+
+
+def _arp_verification_lines(sources: list) -> list[str]:
+    """Per-source live-vs-stub status (brief §2.5, D11): OPNsense is
+    the live-verified path; every Cisco kind is stub-verified only —
+    no live Cisco device exists on this network. The line goes in the
+    report header so a printed copy cannot mistake stub data for
+    live proof."""
+    lines = []
+    for s in sources:
+        label = ARP_KIND_LABELS.get(s.kind, s.kind)
+        if s.kind == "opnsense":
+            lines.append(f"{s.name} ({label}): live-verified — OPNsense API")
+        else:
+            lines.append(
+                f"{s.name} ({label}): stub-verified only — no live {label} "
+                f"device on this network")
+    return lines
+
+
+def _arp_scope_note(options: dict, sources: list, date_from, date_to) -> str:
+    """The scope line: every filter applied, so a filtered report
+    cannot be mistaken for a full one (brief §4.2)."""
+    parts = []
+    if options.get("arp_source_ids"):
+        parts.append("Sources: " + ", ".join(s.name for s in sources))
+    else:
+        parts.append("All enabled ARP sources")
+    if options.get("arp_interface"):
+        parts.append(f"Interface: {options['arp_interface']}")
+    if options.get("asset_class"):
+        parts.append(f"Asset class: {options['asset_class']}")
+    if options.get("tag"):
+        parts.append(f"Tag: {options['tag']}")
+    if options.get("scope") == "device" and options.get("device_id"):
+        parts.append("One device (scoped by device_id)")
+    if date_from or date_to:
+        parts.append("Date range: "
+                     f"{date_from.date() if date_from else '…'} → "
+                     f"{date_to.date() if date_to else '…'}")
+    parts.append(f"Stale threshold: {options.get('arp_stale_days', 7)} days")
+    if options.get("arp_no_mac_only"):
+        parts.append("Devices without a MAC only")
+    if options.get("arp_unknown_vendor_only"):
+        parts.append("Unknown vendor only")
+    return "; ".join(parts) + "."
+
+
+def _arp_entry_rows(db: Session, options: dict, sources: list,
+                    device_ids: list | None, stale_cutoff) -> list[dict]:
+    """The census: one row per (IP, source) pair — never merged across
+    sources, or the disagreement arp-conflicts exists to surface
+    would be hidden (brief §5.2). The vendor lives on the device row
+    (filled at merge time by the OUI lookup); an entry whose device
+    has no vendor renders 'Unknown vendor'."""
+    source_ids = [s.id for s in sources]
+    names = {s.id: s.name for s in sources}
+    q = db.query(ArpEntry)
+    if source_ids:
+        q = q.filter(ArpEntry.source_id.in_(source_ids))
+    else:
+        q = q.filter(ArpEntry.source_id.in_([]))
+    if options.get("arp_interface"):
+        q = q.filter(ArpEntry.interface == options["arp_interface"])
+    if options.get("scope") == "device" and options.get("device_id"):
+        try:
+            dev = db.query(Device).filter(
+                Device.id == uuid.UUID(str(options["device_id"]))).first()
+            q = q.filter(ArpEntry.ip == dev.ip) if dev is not None \
+                else q.filter(ArpEntry.ip == "")
+        except (ValueError, AttributeError, TypeError):
+            pass
+    entries = q.all()
+    devices = {d.ip: d for d in db.query(Device).all()}
+    if device_ids is not None:
+        keep_ips = {d.ip for d in db.query(Device).filter(
+            Device.id.in_(device_ids)).all()} if device_ids else set()
+        entries = [e for e in entries if e.ip in keep_ips]
+    rows = []
+    for e in entries:
+        dev = devices.get(e.ip)
+        vendor = (dev.mac_vendor or "") if dev is not None else ""
+        if options.get("arp_unknown_vendor_only") and vendor:
+            continue
+        rows.append({
+            "ip": e.ip, "mac": e.mac, "vendor": vendor or ARP_UNKNOWN_VENDOR,
+            "source_id": str(e.source_id),
+            "source_name": names.get(e.source_id, "Unknown source"),
+            "interface": e.interface or "",
+            "hostname": e.hostname or "",
+            "first_seen": e.first_seen_at,
+            "last_seen": e.last_seen_at,
+            "conflict_status": e.conflict_status or "",
+            "stale": bool(stale_cutoff and e.last_seen_at
+                          and e.last_seen_at < stale_cutoff),
+        })
+    group_by = options.get("arp_group_by") or "source"
+    sort_by = options.get("arp_sort_by") or "ip"
+
+    def group_key(r):
+        if group_by == "interface":
+            return r["interface"] or "(no interface)"
+        if group_by == "vendor":
+            return r["vendor"]
+        return r["source_name"]
+
+    def sort_key(r):
+        if sort_by == "first_seen":
+            return (r["first_seen"] or datetime.min, _arp_ip_key(r["ip"]))
+        if sort_by == "vendor":
+            return (r["vendor"], _arp_ip_key(r["ip"]))
+        return _arp_ip_key(r["ip"])
+
+    rows.sort(key=lambda r: (group_key(r), sort_key(r)))
+    return rows
+
+
+def _arp_no_mac_devices(db: Session, options: dict,
+                        device_ids: list | None) -> list[dict]:
+    """Devices in the inventory with no MAC seen yet — never 'has no
+    MAC', never a blank that could be read as 'checked and absent'."""
+    q = db.query(Device).filter(Device.mac_address.is_(None))
+    if device_ids is not None:
+        q = q.filter(Device.id.in_(device_ids)) if device_ids \
+            else q.filter(Device.id.in_([]))
+    if options.get("scope") == "device" and options.get("device_id"):
+        try:
+            q = q.filter(Device.id == uuid.UUID(str(options["device_id"])))
+        except (ValueError, AttributeError, TypeError):
+            pass
+    return [{"device_id": str(d.id), "ip": d.ip,
+             "hostname": d.hostname or ""}
+            for d in q.order_by(Device.ip).all()]
+
+
+_ACCEPT_RE = re.compile(
+    r"Accepted ARP MAC (\S+) for (\S+) \(stored MAC was (\S+)\)")
+_KEEP_RE = re.compile(
+    r"Kept stored MAC (\S+) for (\S+); ignored ARP MAC (\S+)")
+
+
+def _parse_conflict_audit(row: AuditLog) -> dict | None:
+    """One arp_conflict_resolved audit row -> a resolved-change dict.
+    The entry row itself has no resolved timestamp, so the audit log
+    IS the history (brief D5 — no resolved_at column was added).
+    Returns None when the description does not match either format
+    the resolver writes (an old or hand-written row is never guessed
+    at — the caller keeps the raw description instead)."""
+    desc = row.description or ""
+    m = _ACCEPT_RE.search(desc)
+    if m:
+        new_mac, ip, old_mac = m.groups()
+        return {"ip": ip, "old_mac": "" if old_mac == "None" else old_mac,
+                "new_mac": new_mac, "decision": "accepted",
+                "resolved_at": row.created_at, "description": desc}
+    m = _KEEP_RE.search(desc)
+    if m:
+        old_mac, ip, new_mac = m.groups()
+        return {"ip": ip, "old_mac": "" if old_mac == "None" else old_mac,
+                "new_mac": new_mac, "decision": "kept",
+                "resolved_at": row.created_at, "description": desc}
+    return None
+
+
+def _arp_resolved_history(db: Session, date_from, date_to) -> list[dict]:
+    """Conflict resolutions in the date range, from the audit log.
+    Unparseable rows are kept with their raw description and no
+    MACs, rather than dropped."""
+    q = db.query(AuditLog).filter(AuditLog.action == "arp_conflict_resolved")
+    if date_from:
+        q = q.filter(AuditLog.created_at >= date_from)
+    if date_to:
+        q = q.filter(AuditLog.created_at <= date_to)
+    out = []
+    for row in q.order_by(AuditLog.created_at.desc()).all():
+        parsed = _parse_conflict_audit(row)
+        if parsed is not None:
+            parsed["source_name"] = _arp_source_name_for_ip(db, parsed["ip"])
+            out.append(parsed)
+        else:
+            out.append({"ip": "", "old_mac": "", "new_mac": "",
+                        "decision": "resolved",
+                        "resolved_at": row.created_at,
+                        "description": row.description or "",
+                        "source_name": "not recorded"})
+    return out
+
+
+def _arp_source_name_for_ip(db: Session, ip: str) -> str:
+    """The source that holds the (accepted/kept) conflict entry for
+    this IP, or 'not recorded' when no entry says so."""
+    entry = (db.query(ArpEntry)
+             .filter(ArpEntry.ip == ip,
+                     ArpEntry.conflict_status.in_(("accepted", "kept")))
+             .order_by(ArpEntry.last_seen_at.desc()).first())
+    if entry is None:
+        return "not recorded"
+    src = db.query(ArpSource).filter(ArpSource.id == entry.source_id).first()
+    return src.name if src is not None else "not recorded"
+
+
+def _arp_changes_rows(db: Session, options: dict, sources: list,
+                      device_ids: list | None,
+                      date_from, date_to) -> tuple[list[dict], list[dict]]:
+    """The delta over the date range: hosts first seen in the range,
+    MAC changes in the range (from the audit log), entries that went
+    stale in the range (last seen before the range start, still in
+    the table). Plus per-day counts from the same three sets.
+    Returns (changes, daily_counts)."""
+    source_ids = [s.id for s in sources]
+    names = {s.id: s.name for s in sources}
+    q = db.query(ArpEntry)
+    q = q.filter(ArpEntry.source_id.in_(source_ids)) if source_ids \
+        else q.filter(ArpEntry.source_id.in_([]))
+    if options.get("arp_interface"):
+        q = q.filter(ArpEntry.interface == options["arp_interface"])
+    entries = q.all()
+    if device_ids is not None:
+        keep_ips = {d.ip for d in db.query(Device).filter(
+            Device.id.in_(device_ids)).all()} if device_ids else set()
+        entries = [e for e in entries if e.ip in keep_ips]
+    changes: list[dict] = []
+    for e in entries:
+        if (date_from and e.first_seen_at and e.first_seen_at >= date_from
+                and (date_to is None or e.first_seen_at <= date_to)):
+            changes.append({"kind": "new", "ip": e.ip, "old_mac": "",
+                            "new_mac": e.mac,
+                            "source_name": names.get(e.source_id, "Unknown source"),
+                            "seen_at": e.first_seen_at, "decision": None,
+                            "description": ""})
+        if (date_from and e.last_seen_at and e.last_seen_at < date_from):
+            changes.append({"kind": "stale", "ip": e.ip, "old_mac": "",
+                            "new_mac": e.mac,
+                            "source_name": names.get(e.source_id, "Unknown source"),
+                            "seen_at": e.last_seen_at, "decision": None,
+                            "description": ""})
+    for h in _arp_resolved_history(db, date_from, date_to):
+        changes.append({"kind": "changed", "ip": h["ip"],
+                        "old_mac": h["old_mac"], "new_mac": h["new_mac"],
+                        "source_name": h.get("source_name") or "not recorded",
+                        "seen_at": h["resolved_at"], "decision": h["decision"],
+                        "description": h["description"]})
+    group_by = options.get("arp_group_by") or "day"
+    sort_by = options.get("arp_sort_by") or "seen_at"
+
+    def group_key(c):
+        if group_by == "source":
+            return c["source_name"]
+        return (c["seen_at"].date().isoformat()
+                if c.get("seen_at") else "undated")
+
+    if sort_by == "ip":
+        # Group first, then IP order inside each group.
+        changes.sort(key=lambda c: (group_key(c), _arp_ip_key(c["ip"])))
+    else:
+        # Newest first inside each group; groups in day order (newest
+        # day first) or source-name order. Two stable sorts: seen_at
+        # desc first, then the group key.
+        changes.sort(key=lambda c: c["seen_at"] or datetime.min, reverse=True)
+        if group_by == "day":
+            changes.sort(key=lambda c: group_key(c), reverse=True)
+        else:
+            changes.sort(key=lambda c: group_key(c))
+    daily: dict[str, dict] = {}
+    for c in changes:
+        day = c["seen_at"].date().isoformat() if c.get("seen_at") else "undated"
+        bucket = daily.setdefault(day, {"date": day, "new": 0, "changed": 0, "stale": 0})
+        bucket[c["kind"]] += 1
+    daily_counts = [daily[d] for d in sorted(daily)]
+    return changes, daily_counts
+
+
+def _arp_conflict_rows(db: Session, options: dict, sources: list,
+                       device_ids: list | None) -> list[dict]:
+    """The review queue: pending conflicts only. The stored MAC comes
+    from the device row; its origin is not recorded anywhere, so the
+    report says 'Origin not recorded' rather than guessing (brief
+    §5.2). Longest-waiting decision first."""
+    source_ids = [s.id for s in sources]
+    q = db.query(ArpEntry).filter(ArpEntry.conflict_status == "pending")
+    q = q.filter(ArpEntry.source_id.in_(source_ids)) if source_ids \
+        else q.filter(ArpEntry.source_id.in_([]))
+    if options.get("arp_interface"):
+        q = q.filter(ArpEntry.interface == options["arp_interface"])
+    entries = q.all()
+    devices = {d.ip: d for d in db.query(Device).all()}
+    if device_ids is not None:
+        keep_ips = {d.ip for d in db.query(Device).filter(
+            Device.id.in_(device_ids)).all()} if device_ids else set()
+        entries = [e for e in entries if e.ip in keep_ips]
+    names = {s.id: s.name for s in sources}
+    rows = []
+    for e in entries:
+        dev = devices.get(e.ip)
+        rows.append({
+            "entry_id": str(e.id),
+            "device_id": str(dev.id) if dev is not None else "",
+            "ip": e.ip,
+            "stored_mac": (dev.mac_address or "") if dev is not None else "",
+            "stored_origin": ARP_ORIGIN_UNKNOWN,
+            "new_mac": e.mac,
+            "source_name": names.get(e.source_id, "Unknown source"),
+            "first_seen": e.first_seen_at,
+        })
+    rows.sort(key=lambda r: (r["source_name"],
+                             r["first_seen"] or datetime.min,
+                             _arp_ip_key(r["ip"])))
+    return rows
+
+
+def _arp_source_rows(db: Session, options: dict, sources: list,
+                     junior: bool) -> list[dict]:
+    """One row per source: status, last sync, rows on the last run,
+    failures in the last 10 runs, entries held, interfaces covered.
+    A source with no runs renders 'Never synced'. Junior tier also
+    carries the run history (last 50 runs, as on the ARP sync page)
+    and the exact last-error text per failed run."""
+    rows = []
+    for s in sources:
+        runs = (db.query(ArpSyncRun).filter(ArpSyncRun.source_id == s.id)
+                .order_by(ArpSyncRun.started_at.desc()).limit(50).all())
+        last_10 = runs[:10]
+        failed_10 = len([r for r in last_10 if r.status == "failed"])
+        entry_count = db.query(ArpEntry).filter(
+            ArpEntry.source_id == s.id).count()
+        interfaces = sorted({e.interface for e in
+                             db.query(ArpEntry.interface).filter(
+                                 ArpEntry.source_id == s.id).all()
+                             if e.interface})
+        last_good = None
+        for r in runs:
+            if r.status == "completed":
+                last_good = r.started_at
+                break
+        rows.append({
+            "id": str(s.id), "name": s.name,
+            "kind": s.kind, "kind_label": ARP_KIND_LABELS.get(s.kind, s.kind),
+            "method": s.method, "host": s.host, "enabled": bool(s.enabled),
+            "last_sync_status": s.last_sync_status or "never",
+            "last_sync_at": s.last_sync_at,
+            "last_sync_rows": s.last_sync_rows or 0,
+            "last_error": s.last_error or "",
+            "last_good_sync": last_good,
+            "entries_count": entry_count,
+            "interfaces": interfaces,
+            "failed_last_10": failed_10,
+            "runs": [{
+                "started_at": r.started_at, "ended_at": r.ended_at,
+                "status": r.status, "rows_seen": r.rows_seen,
+                "rows_new_mac": r.rows_new_mac, "rows_updated": r.rows_updated,
+                "rows_conflicted": r.rows_conflicted,
+                "rows_skipped": r.rows_skipped, "error": r.error or "",
+            } for r in runs] if junior else [],
+        })
+    sort_by = options.get("arp_sort_by") or "last_sync"
+    if sort_by == "name":
+        rows.sort(key=lambda r: (r["name"] or "").lower())
+    else:
+        # Most recent sync first; a source that never synced sorts last.
+        rows.sort(key=lambda r: (r["last_sync_at"] is None,
+                                 -(r["last_sync_at"].timestamp()
+                                   if r["last_sync_at"] else 0),
+                                 (r["name"] or "").lower()))
+    return rows
+
+
+def _arp_build(db: Session, report_type: str, options: dict) -> dict:
+    """The whole ARP context for one report: sources in scope, the
+    'data as of' + verification header lines, the per-type rows, and
+    the §7 empty state that applies (if any)."""
+    date_from, date_to = _arp_range(options, report_type)
+    sources = _arp_sources_in_scope(db, options)
+    device_ids = _arp_device_ids(db, options)
+    stale_cutoff = date_from or (datetime.utcnow()
+                                 - timedelta(days=options.get("arp_stale_days", 7)))
+    synced = [s for s in sources if s.last_sync_at is not None]
+    as_of = max((s.last_sync_at for s in synced), default=None)
+    scope_note = _arp_scope_note(options, sources, date_from, date_to)
+    filters_applied = bool(
+        options.get("arp_source_ids") or options.get("arp_interface")
+        or options.get("asset_class") or options.get("tag")
+        or options.get("arp_no_mac_only") or options.get("arp_unknown_vendor_only")
+        or (options.get("scope") == "device" and options.get("device_id")))
+    filters_text = "; ".join(
+        [p for p in scope_note.rstrip(".").split("; ") if p
+         and not p.startswith("Stale threshold")])
+    arp: dict = {
+        "sources": [{"id": str(s.id), "name": s.name, "kind": s.kind,
+                     "method": s.method, "host": s.host,
+                     "enabled": bool(s.enabled),
+                     "last_sync_at": s.last_sync_at,
+                     "last_sync_status": s.last_sync_status or "never",
+                     "last_sync_rows": s.last_sync_rows or 0,
+                     "last_error": s.last_error or ""}
+                    for s in sources],
+        "as_of": as_of,
+        "as_of_text": (
+            f"Data as of {as_of.isoformat()} (newest sync among the "
+            f"sources in scope)"
+            if as_of is not None else
+            "Data as of — no source has synced yet"),
+        "verification": _arp_verification_lines(sources),
+        "scope_note": scope_note,
+        "filters_applied": filters_applied,
+        "filters_text": filters_text,
+        "date_from": date_from, "date_to": date_to,
+        "stale_days": options.get("arp_stale_days", 7),
+        "stale_cutoff": stale_cutoff,
+        "group_by": options.get("arp_group_by")
+                    or ARP_GROUP_BY_DEFAULT.get(report_type, ""),
+        "sort_by": options.get("arp_sort_by")
+                   or ARP_SORT_BY_DEFAULT.get(report_type, ""),
+        "no_mac_only": bool(options.get("arp_no_mac_only")),
+        "entries": [], "vendors": [], "no_mac_devices": [],
+        "changes": [], "daily_counts": [], "conflicts": [], "resolved": [],
+        "source_rows": [], "empty_cause": None, "empty_state": None,
+    }
+    total_sources = db.query(ArpSource).count()
+    if total_sources == 0:
+        arp["empty_cause"] = "no_sources"
+        arp["empty_state"] = ARP_EMPTY_NO_SOURCES
+        return arp
+    if not synced:
+        arp["empty_cause"] = "never_synced"
+        arp["empty_state"] = ARP_EMPTY_NEVER_SYNCED
+        if report_type == "arp-sources":
+            arp["source_rows"] = _arp_source_rows(
+                db, options, sources, options.get("tier") == "junior")
+        return arp
+    if report_type == "arp-inventory":
+        if options.get("arp_no_mac_only"):
+            arp["no_mac_devices"] = _arp_no_mac_devices(db, options, device_ids)
+            if not arp["no_mac_devices"]:
+                arp["empty_cause"] = "all_mac"
+                arp["empty_state"] = ARP_EMPTY_ALL_MAC
+        else:
+            arp["entries"] = _arp_entry_rows(db, options, sources, device_ids,
+                                             stale_cutoff)
+            arp["no_mac_devices"] = _arp_no_mac_devices(db, options, device_ids)
+            vendor_counts: dict[str, int] = {}
+            for r in arp["entries"]:
+                vendor_counts[r["vendor"]] = vendor_counts.get(r["vendor"], 0) + 1
+            arp["vendors"] = [{"vendor": v, "count": c}
+                              for v, c in sorted(vendor_counts.items(),
+                                                 key=lambda kv: -kv[1])]
+            if not arp["entries"]:
+                if filters_applied:
+                    arp["empty_cause"] = "filter_empty"
+                    arp["empty_state"] = (
+                        f"No entries match the selected filters ({filters_text}). "
+                        "Try widening the sources, interface, or date range.")
+                else:
+                    newest = synced[0]
+                    for s in synced:
+                        if s.last_sync_at and newest.last_sync_at \
+                                and s.last_sync_at > newest.last_sync_at:
+                            newest = s
+                    arp["empty_cause"] = "zero_entries"
+                    arp["empty_state"] = (
+                        f"The last sync ({newest.name}, "
+                        f"{newest.last_sync_at.isoformat()}) found no ARP entries — "
+                        "the ARP table was empty at that time. This is a result, "
+                        "not an error: a table can legitimately be empty.")
+    elif report_type == "arp-changes":
+        arp["changes"], arp["daily_counts"] = _arp_changes_rows(
+            db, options, sources, device_ids, date_from, date_to)
+        if not arp["changes"]:
+            if filters_applied:
+                arp["empty_cause"] = "filter_empty"
+                arp["empty_state"] = (
+                    f"No entries match the selected filters ({filters_text}). "
+                    "Try widening the sources, interface, or date range.")
+            else:
+                known = db.query(ArpEntry).filter(
+                    ArpEntry.source_id.in_([s.id for s in sources])).count() \
+                    if sources else 0
+                rng = (f"{date_from.date()} – {date_to.date()}"
+                       if date_from and date_to else "this period")
+                arp["empty_cause"] = "no_changes"
+                arp["empty_state"] = (
+                    f"No MAC changes in this period ({rng}). {known} hosts "
+                    "were already known and unchanged.")
+    elif report_type == "arp-conflicts":
+        arp["conflicts"] = _arp_conflict_rows(db, options, sources, device_ids)
+        arp["resolved"] = _arp_resolved_history(db, date_from, date_to)
+        if not arp["conflicts"]:
+            arp["empty_cause"] = "no_conflicts"
+            arp["empty_state"] = ARP_EMPTY_NO_CONFLICTS
+    elif report_type == "arp-sources":
+        arp["source_rows"] = _arp_source_rows(
+            db, options, sources, options.get("tier") == "junior")
+    return arp
+
+
+def _arp_counts(arp: dict) -> dict:
+    """Headline counts for the summary, per type."""
+    entries = arp.get("entries") or []
+    return {
+        "hosts_known": len(entries),
+        "macs_held": len({r["mac"] for r in entries}),
+        "no_mac_devices": len(arp.get("no_mac_devices") or []),
+        "unknown_vendors": len([r for r in entries
+                                if r["vendor"] == ARP_UNKNOWN_VENDOR]),
+        "stale_entries": len([r for r in entries if r.get("stale")]),
+        "sources_reporting": len([s for s in arp.get("sources") or []
+                                  if s["last_sync_status"] == "ok"]),
+        "sources_total": len(arp.get("sources") or []),
+        "sources_failing": len([s for s in arp.get("sources") or []
+                                if s["last_sync_status"] == "failed"]),
+        "new_hosts": len([c for c in arp.get("changes") or []
+                          if c["kind"] == "new"]),
+        "macs_changed": len([c for c in arp.get("changes") or []
+                             if c["kind"] == "changed"]),
+        "went_stale": len([c for c in arp.get("changes") or []
+                           if c["kind"] == "stale"]),
+        "conflicts_pending": len(arp.get("conflicts") or []),
+        "conflicts_resolved": len(arp.get("resolved") or []),
+    }
+
+
+def _arp_age_text(dt):
+    """Plain-language age ('3 days ago', 'less than an hour ago') for
+    an executive-tier sentence. Never a raw timestamp."""
+    if dt is None:
+        return "an unknown time ago"
+    delta = datetime.utcnow() - dt
+    if delta.days >= 1:
+        return f"{delta.days} day{'s' if delta.days != 1 else ''} ago"
+    hours = delta.seconds // 3600
+    if hours >= 1:
+        return f"{hours} hour{'s' if hours != 1 else ''} ago"
+    return "less than an hour ago"
+
+
+def _arp_attention_lines(arp: dict, report_type: str) -> list[str]:
+    """Plain-language 'what needs doing' sentences for the executive
+    tier (and the risks section): counts and consequences, never raw
+    identifiers — the executive tier must contain no IP, MAC or
+    hostname (brief §3, D7)."""
+    counts = _arp_counts(arp)
+    lines = []
+    if counts["conflicts_pending"]:
+        n = counts["conflicts_pending"]
+        lines.append(
+            f"{n} MAC disagreement{'s' if n != 1 else ''} need{'s' if n == 1 else ''} "
+            "your decision on the ARP sync page — until then the stored MAC stays.")
+    if counts["sources_failing"]:
+        n = counts["sources_failing"]
+        lines.append(
+            f"{n} ARP source{'s' if n != 1 else ''} failed the last sync — "
+            "its data is from the last good sync, not from now. Check the "
+            "source and press Sync now.")
+    if counts["no_mac_devices"]:
+        n = counts["no_mac_devices"]
+        lines.append(
+            f"{n} device{'s' if n != 1 else ''} still {'has' if n == 1 else 'have'} "
+            "no MAC seen yet — see the inventory to find them.")
+    if counts["stale_entries"]:
+        n = counts["stale_entries"]
+        lines.append(
+            f"{n} ARP {'entry' if n == 1 else 'entries'} {'has' if n == 1 else 'have'} "
+            f"not been seen in the last {arp.get('stale_days', 7)} days — "
+            "a host that has not spoken recently ages out of the ARP table.")
+    if not lines:
+        lines.append("Nothing needs a decision — no conflicts are waiting, "
+                     "every source is reporting, and every device has a MAC.")
+    return lines
+
+
+
+def _arp_recommendations(ctx: dict) -> list[str]:
+    """ARP next steps, from the ARP counts only — a vulnerability
+    report's 're-run a vulnerability scan' line would be nonsense
+    here, so ARP reports never inherit the generic recommendations."""
+    arp = ctx.get("arp") or {}
+    counts = ctx.get("arp_counts") or _arp_counts(arp)
+    recs = []
+    if counts["conflicts_pending"]:
+        n = counts["conflicts_pending"]
+        recs.append(
+            f"Decide the {n} MAC disagreement{'s' if n != 1 else ''} on the "
+            "ARP sync page — accept the new MAC or keep the stored one. "
+            "Until then the stored MAC stays.")
+    if counts["sources_failing"]:
+        n = counts["sources_failing"]
+        recs.append(
+            f"Check the {n} failing ARP source{'s' if n != 1 else ''} "
+            "(credentials, network path, or the box itself) and press Sync "
+            "now — the data in this report is from the last good sync, "
+            "not from now.")
+    if counts["no_mac_devices"]:
+        n = counts["no_mac_devices"]
+        recs.append(
+            f"{n} device{'s' if n != 1 else ''} still {'has' if n == 1 else 'have'} "
+            "no MAC seen yet — confirm each one is meant to be silent "
+            "(powered off, or on a network no ARP source covers), or add "
+            "a source that sees it.")
+    if counts["stale_entries"]:
+        n = counts["stale_entries"]
+        recs.append(
+            f"{n} ARP {'entry' if n == 1 else 'entries'} "
+            f"{'has' if n == 1 else 'have'} not been seen in the last "
+            f"{arp.get('stale_days', 7)} days — a host that has not spoken "
+            "recently ages out of the ARP table, so re-check before "
+            "treating one as gone.")
+    if counts["new_hosts"]:
+        n = counts["new_hosts"]
+        recs.append(
+            f"{n} new host{'s' if n != 1 else ''} appeared in this period — "
+            "confirm each one is a device you own.")
+    if not recs:
+        recs.append(
+            "No ARP issues in this report — no conflicts are waiting, "
+            "every source is reporting, and every device has a MAC.")
+    return recs
+
+
 def _recommendations(ctx: dict) -> list[str]:
     """Prioritised, plain-language next steps derived from the actual
     counts in this report — never generic filler, never invented
     findings."""
+    if ctx.get("arp") is not None:
+        return _arp_recommendations(ctx)
     counts = ctx["sev_counts"]
     recs = []
     if counts["critical"]:
@@ -514,6 +1729,22 @@ def _recommendations(ctx: dict) -> list[str]:
         recs.append(
             "No vulnerability findings were in scope for this report. "
             "Keep the regular scan schedule so new issues are caught.")
+    # Engine scope: say what this run actually found, in plain words.
+    engine_results = ctx.get("engine_results") or []
+    discovered = ctx.get("engine_discovered") or []
+    if ctx.get("engine"):
+        label = ctx.get("engine_label") or ctx["engine"]
+        if not engine_results and ctx["engine"] not in ("masscan", "zmap"):
+            recs.append(
+                f"This {label} run found no results — that means the tool "
+                f"reported nothing for its target, not that the target is "
+                f"clear. Re-run it if you expected results.")
+        not_in_inv = [d for d in discovered if not d["in_inventory"]]
+        if not_in_inv:
+            recs.append(
+                f"{len(not_in_inv)} discovered name(s) from this run are not "
+                f"in the inventory yet — review them in the engine results "
+                f"and add the ones you own.")
     recs.append("Re-run a vulnerability scan after patching to confirm the fixes took effect.")
     return recs
 
@@ -533,10 +1764,467 @@ def _effective_sections(report_type: str, options: dict, branding: dict):
     return None
 
 
+def _chart_scope_suffix(options: dict) -> str:
+    """Scope suffix for chart captions, so a filtered chart cannot be
+    mistaken for a full one (brief §4.3)."""
+    bits = []
+    if options.get("min_severity"):
+        bits.append(f"{options['min_severity']} and above only")
+    if options.get("scope") == "device":
+        bits.append("one device")
+    if options.get("scope") == "scan":
+        bits.append("one scan")
+    if options.get("asset_class"):
+        bits.append(f"class {options['asset_class']}")
+    if options.get("tag"):
+        bits.append(f"tagged {options['tag']}")
+    return ("; " + ", ".join(bits)) if bits else ""
+
+
+def _chart_dataset(kind, title, labels, values=None, series=None,
+                   colours=None, caption="", empty=None):
+    # Grouped/stacked charts: the series names ride in the caption, in
+    # series order (the same order the bars appear in each group) —
+    # there is no room for an in-drawing legend above the tallest bar.
+    if series:
+        caption = caption + " — " + ", ".join(s["name"] for s in series)
+    return {"kind": kind, "title": title, "labels": list(labels),
+            "values": list(values) if values is not None else None,
+            "series": series, "colours": list(colours or []),
+            "caption": caption, "empty": empty}
+
+
+def _sorted_counts(counts: dict) -> list[tuple]:
+    """Determinism rule (brief §5.2): count descending, ties
+    alphabetical, so the same report generates the same chart."""
+    return sorted(counts.items(), key=lambda kv: (-kv[1], str(kv[0])))
+
+
+def _chart_datasets(db: Session, report: Report, options: dict, rows,
+                    findings, services, changes, sev_counts, scan, arp):
+    """One dataset per chart key (brief §5.2), all from the same scoped
+    rows the tables read — the PDF, the CSV and the charts endpoint all
+    read these values, so the formats can never disagree. A dataset's
+    ``empty`` is its §7 sentence when there is nothing to draw; the
+    renderers show the sentence instead of a chart."""
+    suffix = _chart_scope_suffix(options)
+    total_findings = len(findings)
+    out: dict[str, dict] = {}
+
+    def _cap(title, total):
+        # The chart's Heading3 carries the title; the caption line
+        # under the chart states only the scope (brief §4.3).
+        return f"{total} in scope{suffix}"
+
+    # -- Findings charts -------------------------------------------------
+    sev_values = [sev_counts[s] for s in SEVERITIES]
+    out["chart_severity"] = _chart_dataset(
+        "bar", CHART_TITLES["chart_severity"],
+        [s.title() for s in SEVERITIES], sev_values,
+        colours=[SEVERITY_HEX[s] for s in SEVERITIES],
+        caption=_cap(CHART_TITLES["chart_severity"], total_findings),
+        empty=CHART_EMPTY["chart_severity"] if total_findings == 0 else None)
+
+    # Posture: whole-network scores (device_id IS NULL), in the report's
+    # date range or the last 30 points. Never a flat line at 100 for a
+    # period with no scores, never interpolated across a gap.
+    try:
+        pq = db.query(PostureHistory).filter(
+            PostureHistory.device_id.is_(None))
+        df = _parse_dt(options.get("date_from"))
+        dt = _parse_dt(options.get("date_to"))
+        if df:
+            pq = pq.filter(PostureHistory.computed_at >= df)
+        if dt:
+            pq = pq.filter(PostureHistory.computed_at <= dt)
+        points = pq.order_by(PostureHistory.computed_at).all()
+        if not df and not dt:
+            points = points[-30:]
+    except Exception:
+        points = []
+    p_labels = [p.computed_at.date().isoformat() if p.computed_at else ""
+                for p in points]
+    p_values = [p.score for p in points]
+    if not points:
+        p_empty = CHART_EMPTY["chart_posture"]
+    elif len(points) == 1:
+        p_empty = CHART_POSTURE_ONE_POINT
+    else:
+        p_empty = None
+    out["chart_posture"] = _chart_dataset(
+        "line", CHART_TITLES["chart_posture"], p_labels,
+        series=[{"name": "Posture score", "values": p_values}],
+        colours=["#2563eb"],
+        caption=_cap(CHART_TITLES["chart_posture"], len(points)),
+        empty=p_empty)
+
+    # Scans in scope, grouped by status. Scan-scoped report: that scan
+    # only; otherwise every scan (in the date range when one is set).
+    try:
+        if scan is not None:
+            scope_scans = [scan]
+        else:
+            sq = db.query(Scan)
+            df = _parse_dt(options.get("date_from"))
+            dt = _parse_dt(options.get("date_to"))
+            if df:
+                sq = sq.filter(Scan.created_at >= df)
+            if dt:
+                sq = sq.filter(Scan.created_at <= dt)
+            scope_scans = sq.all()
+    except Exception:
+        scope_scans = []
+    outcome_counts: dict[str, int] = {}
+    for s in scope_scans:
+        st = str(getattr(s.status, "value", s.status) or "")
+        if st in ("completed", "failed", "running"):
+            outcome_counts[st] = outcome_counts.get(st, 0) + 1
+    o_labels = [s.title() for s in ("completed", "failed", "running")
+                if outcome_counts.get(s, 0) > 0]
+    o_values = [outcome_counts[s] for s in ("completed", "failed", "running")
+                if outcome_counts.get(s, 0) > 0]
+    o_colours = {"completed": "#22c55e", "failed": "#ef4444",
+                 "running": "#f59e0b"}
+    out["chart_outcome"] = _chart_dataset(
+        "donut", CHART_TITLES["chart_outcome"], o_labels, o_values,
+        colours=[o_colours[s] for s in ("completed", "failed", "running")
+                 if outcome_counts.get(s, 0) > 0],
+        caption=_cap(CHART_TITLES["chart_outcome"],
+                     sum(outcome_counts.values())),
+        empty=CHART_EMPTY["chart_outcome"]
+        if not outcome_counts else None)
+
+    # -- Device / port charts --------------------------------------------
+    os_counts: dict[str, int] = {}
+    for r in rows:
+        os_counts[r["os"] or "Unknown"] = os_counts.get(r["os"] or "Unknown", 0) + 1
+    os_sorted = _sorted_counts(os_counts)
+    out["chart_os"] = _chart_dataset(
+        "pie", CHART_TITLES["chart_os"],
+        [k for k, _ in os_sorted], [v for _, v in os_sorted],
+        colours=[CHART_CATEGORICAL[i % len(CHART_CATEGORICAL)]
+                 for i in range(len(os_sorted))],
+        caption=_cap(CHART_TITLES["chart_os"], len(rows)),
+        empty=CHART_EMPTY["chart_os"] if not rows else None)
+
+    # Asset class: rows carry device_id; one lookup maps them to their
+    # class, labelled by class name, NULL → "Unclassified".
+    class_counts: dict[str, int] = {}
+    if rows:
+        try:
+            ids = [uuid.UUID(r["device_id"]) for r in rows if r.get("device_id")]
+            devs = db.query(Device).filter(Device.id.in_(ids)).all() if ids else []
+            cls_ids = {d.id: d.asset_class_id for d in devs}
+            names = {}
+            want = {c for c in cls_ids.values() if c is not None}
+            if want:
+                names = {c.id: c.name for c in
+                         db.query(AssetClass).filter(AssetClass.id.in_(list(want))).all()}
+            for r in rows:
+                cid = cls_ids.get(uuid.UUID(r["device_id"])) if r.get("device_id") else None
+                label = names.get(cid, "Unclassified") if cid else "Unclassified"
+                class_counts[label] = class_counts.get(label, 0) + 1
+        except Exception:
+            class_counts = {}
+    cl_sorted = _sorted_counts(class_counts)
+    out["chart_class"] = _chart_dataset(
+        "bar", CHART_TITLES["chart_class"],
+        [k for k, _ in cl_sorted], [v for _, v in cl_sorted],
+        colours=[CHART_CATEGORICAL[i % len(CHART_CATEGORICAL)]
+                 for i in range(len(cl_sorted))],
+        caption=_cap(CHART_TITLES["chart_class"], len(rows)),
+        empty=CHART_EMPTY["chart_class"] if not rows else None)
+
+    top_services = (services or [])[:10]
+    out["chart_services"] = _chart_dataset(
+        "bar", CHART_TITLES["chart_services"],
+        [s["service"] for s in top_services],
+        [s["count"] for s in top_services],
+        colours=[CHART_CATEGORICAL[i % len(CHART_CATEGORICAL)]
+                 for i in range(len(top_services))],
+        caption=_cap(CHART_TITLES["chart_services"],
+                     sum(s["count"] for s in top_services)),
+        empty=CHART_EMPTY["chart_services"] if not top_services else None)
+
+    port_counts: dict[int, set] = {}
+    for r in rows:
+        for p in r.get("port_rows") or []:
+            if p["state"] != "open":
+                continue
+            port_counts.setdefault(p["port"], set()).add(p["ip"])
+    port_sorted = sorted(port_counts.items(),
+                         key=lambda kv: (-len(kv[1]), kv[0]))[:10]
+    out["chart_ports"] = _chart_dataset(
+        "bar", CHART_TITLES["chart_ports"],
+        [str(p) for p, _ in port_sorted],
+        [len(hosts) for _, hosts in port_sorted],
+        colours=[CHART_CATEGORICAL[i % len(CHART_CATEGORICAL)]
+                 for i in range(len(port_sorted))],
+        caption=_cap(CHART_TITLES["chart_ports"],
+                     sum(len(h) for _, h in port_sorted)),
+        empty=CHART_EMPTY["chart_ports"] if not port_sorted else None)
+
+    # -- Vulnerability detail charts --------------------------------------
+    cvss_bands = ["9.0–10", "7.0–8.9", "4.0–6.9", "0.1–3.9", "No CVE"]
+    band_counts = {b: 0 for b in cvss_bands}
+    for f in findings:
+        score = f.get("cvss_score")
+        if score is None:
+            band_counts["No CVE"] += 1
+        elif score >= 9.0:
+            band_counts["9.0–10"] += 1
+        elif score >= 7.0:
+            band_counts["7.0–8.9"] += 1
+        elif score >= 4.0:
+            band_counts["4.0–6.9"] += 1
+        else:
+            band_counts["0.1–3.9"] += 1
+    out["chart_cvss"] = _chart_dataset(
+        "bar", CHART_TITLES["chart_cvss"], cvss_bands,
+        [band_counts[b] for b in cvss_bands],
+        colours=["#dc2626", "#ea580c", "#d97706", "#0284c7", "#64748b"],
+        caption=_cap(CHART_TITLES["chart_cvss"], total_findings),
+        empty=CHART_EMPTY["chart_cvss"] if total_findings == 0 else None)
+
+    source_labels = {"nuclei": "Nuclei", "zap": "ZAP",
+                     "metasploit": "Metasploit", "nse": "NSE",
+                     "default-creds": "Default creds"}
+    src_counts: dict[str, int] = {}
+    for f in findings:
+        s = str(f.get("source") or "nuclei").lower()
+        if s not in source_labels:
+            s = "nuclei"
+        src_counts[source_labels[s]] = src_counts.get(source_labels[s], 0) + 1
+    src_sorted = _sorted_counts(src_counts)
+    out["chart_source"] = _chart_dataset(
+        "bar", CHART_TITLES["chart_source"],
+        [k for k, _ in src_sorted], [v for _, v in src_sorted],
+        colours=[CHART_CATEGORICAL[i % len(CHART_CATEGORICAL)]
+                 for i in range(len(src_sorted))],
+        caption=_cap(CHART_TITLES["chart_source"], total_findings),
+        empty=CHART_EMPTY["chart_source"] if total_findings == 0 else None)
+
+    host_counts: dict[str, int] = {}
+    for f in findings:
+        h = f.get("host") or "Unknown"
+        host_counts[h] = host_counts.get(h, 0) + 1
+    host_sorted = _sorted_counts(host_counts)[:10]
+    out["chart_hosts"] = _chart_dataset(
+        "bar", CHART_TITLES["chart_hosts"],
+        [k for k, _ in host_sorted], [v for _, v in host_sorted],
+        colours=[CHART_CATEGORICAL[i % len(CHART_CATEGORICAL)]
+                 for i in range(len(host_sorted))],
+        caption=_cap(CHART_TITLES["chart_hosts"], total_findings),
+        empty=CHART_EMPTY["chart_hosts"] if total_findings == 0 else None)
+
+    # -- Port-change charts -----------------------------------------------
+    opened = len([c for c in changes if c["event_type"] == "port_opened"])
+    closed = len([c for c in changes if c["event_type"] == "port_closed"])
+    out["chart_changes"] = _chart_dataset(
+        "bar", CHART_TITLES["chart_changes"], ["Opened", "Closed"],
+        [opened, closed], colours=["#059669", "#dc2626"],
+        caption=_cap(CHART_TITLES["chart_changes"], opened + closed),
+        empty=CHART_EMPTY["chart_changes"]
+        if opened + closed == 0 else None)
+
+    per_day: dict[str, dict] = {}
+    for c in changes:
+        if c["event_type"] not in ("port_opened", "port_closed"):
+            continue
+        day = str(c.get("created_at") or "")[:10] or "undated"
+        per_day.setdefault(day, {"opened": 0, "closed": 0})
+        per_day[day]["opened" if c["event_type"] == "port_opened"
+                    else "closed"] += 1
+    t_days = sorted(per_day)
+    out["chart_trend"] = _chart_dataset(
+        "grouped", CHART_TITLES["chart_trend"], t_days,
+        series=[{"name": "Opened",
+                 "values": [per_day[d]["opened"] for d in t_days]},
+                {"name": "Closed",
+                 "values": [per_day[d]["closed"] for d in t_days]}],
+        colours=["#059669", "#dc2626"],
+        caption=_cap(CHART_TITLES["chart_trend"], opened + closed),
+        empty=CHART_EMPTY["chart_trend"] if not t_days else None)
+
+    # -- ARP charts (read ctx["arp"] only) ---------------------------------
+    if arp is not None:
+        vendors = (arp.get("vendors") or [])[:10]
+        out["chart_vendors"] = _chart_dataset(
+            "bar", CHART_TITLES["chart_vendors"],
+            [v["vendor"] for v in vendors],
+            [v["count"] for v in vendors],
+            colours=[CHART_CATEGORICAL[i % len(CHART_CATEGORICAL)]
+                     for i in range(len(vendors))],
+            caption=_cap(CHART_TITLES["chart_vendors"],
+                         sum(v["count"] for v in vendors)),
+            empty=CHART_EMPTY["chart_vendors"] if not vendors else None)
+
+        entries = arp.get("entries") or []
+        src_counts2: dict[str, int] = {}
+        if_counts: dict[str, int] = {}
+        for e in entries:
+            src_counts2[e.get("source_name") or "Unknown source"] = \
+                src_counts2.get(e.get("source_name") or "Unknown source", 0) + 1
+            iface = e.get("interface") or "No interface"
+            if_counts[iface] = if_counts.get(iface, 0) + 1
+        s2_sorted = _sorted_counts(src_counts2)
+        out["chart_arp_sources"] = _chart_dataset(
+            "bar", CHART_TITLES["chart_arp_sources"],
+            [k for k, _ in s2_sorted], [v for _, v in s2_sorted],
+            colours=[CHART_CATEGORICAL[i % len(CHART_CATEGORICAL)]
+                     for i in range(len(s2_sorted))],
+            caption=_cap(CHART_TITLES["chart_arp_sources"], len(entries)),
+            empty=CHART_EMPTY["chart_arp_sources"] if not entries else None)
+        i_sorted = _sorted_counts(if_counts)
+        out["chart_interfaces"] = _chart_dataset(
+            "bar", CHART_TITLES["chart_interfaces"],
+            [k for k, _ in i_sorted], [v for _, v in i_sorted],
+            colours=[CHART_CATEGORICAL[i % len(CHART_CATEGORICAL)]
+                     for i in range(len(i_sorted))],
+            caption=_cap(CHART_TITLES["chart_interfaces"], len(entries)),
+            empty=CHART_EMPTY["chart_interfaces"] if not entries else None)
+
+        daily = arp.get("daily_counts") or []
+        out["chart_arp_changes"] = _chart_dataset(
+            "grouped", CHART_TITLES["chart_arp_changes"],
+            [d["date"] for d in daily],
+            series=[{"name": "New hosts",
+                     "values": [d["new"] for d in daily]},
+                    {"name": "MACs changed",
+                     "values": [d["changed"] for d in daily]},
+                    {"name": "Gone stale",
+                     "values": [d["stale"] for d in daily]}],
+            colours=["#2563eb", "#d97706", "#64748b"],
+            caption=_cap(CHART_TITLES["chart_arp_changes"],
+                         sum(d["new"] + d["changed"] + d["stale"]
+                             for d in daily)),
+            empty=CHART_EMPTY["chart_arp_changes"] if not daily else None)
+
+        chg_src: dict[str, int] = {}
+        for c in arp.get("changes") or []:
+            s = c.get("source_name") or "Unknown source"
+            chg_src[s] = chg_src.get(s, 0) + 1
+        cs_sorted = _sorted_counts(chg_src)
+        out["chart_arp_change_sources"] = _chart_dataset(
+            "bar", CHART_TITLES["chart_arp_change_sources"],
+            [k for k, _ in cs_sorted], [v for _, v in cs_sorted],
+            colours=[CHART_CATEGORICAL[i % len(CHART_CATEGORICAL)]
+                     for i in range(len(cs_sorted))],
+            caption=_cap(CHART_TITLES["chart_arp_change_sources"],
+                         len(arp.get("changes") or [])),
+            empty=CHART_EMPTY["chart_arp_change_sources"]
+            if not (arp.get("changes") or []) else None)
+
+        conf = arp.get("conflicts") or []
+        resolved = arp.get("resolved") or []
+        conf_src: dict[str, dict] = {}
+        for r in conf:
+            s = r.get("source_name") or "Unknown source"
+            conf_src.setdefault(s, {"pending": 0, "resolved": 0})["pending"] += 1
+        for r in resolved:
+            s = r.get("source_name") or "not recorded"
+            conf_src.setdefault(s, {"pending": 0, "resolved": 0})["resolved"] += 1
+        conf_labels = [k for k, v in
+                       sorted(conf_src.items(),
+                              key=lambda kv: (-(kv[1]["pending"] + kv[1]["resolved"]),
+                                              kv[0]))]
+        out["chart_conflicts"] = _chart_dataset(
+            "stacked", CHART_TITLES["chart_conflicts"], conf_labels,
+            series=[{"name": "Pending",
+                     "values": [conf_src[s]["pending"] for s in conf_labels]},
+                    {"name": "Resolved",
+                     "values": [conf_src[s]["resolved"] for s in conf_labels]}],
+            colours=["#d97706", "#059669"],
+            caption=_cap(CHART_TITLES["chart_conflicts"],
+                         len(conf) + len(resolved)),
+            empty=CHART_EMPTY["chart_conflicts"]
+            if not conf and not resolved else None)
+
+        now = datetime.utcnow()
+        age_counts = {"< 1 day": 0, "1–7 days": 0, "> 7 days": 0}
+        for r in conf:
+            fs = r.get("first_seen")
+            if not fs:
+                continue
+            try:
+                age = (now - fs.replace(tzinfo=None)).days
+            except Exception:
+                continue
+            if age < 1:
+                age_counts["< 1 day"] += 1
+            elif age <= 7:
+                age_counts["1–7 days"] += 1
+            else:
+                age_counts["> 7 days"] += 1
+        out["chart_age"] = _chart_dataset(
+            "bar", CHART_TITLES["chart_age"],
+            list(age_counts), list(age_counts.values()),
+            colours=["#2563eb", "#d97706", "#dc2626"],
+            caption=_cap(CHART_TITLES["chart_age"], len(conf)),
+            empty=CHART_EMPTY["chart_age"] if not conf else None)
+
+        sources = arp.get("sources") or []
+        run_labels, run_ok, run_fail = [], [], []
+        try:
+            src_ids = [uuid.UUID(s["id"]) for s in sources if s.get("id")]
+            all_runs = (db.query(ArpSyncRun)
+                        .filter(ArpSyncRun.source_id.in_(src_ids))
+                        .order_by(ArpSyncRun.started_at.desc()).all()
+                        if src_ids else [])
+        except Exception:
+            all_runs = []
+        for s in sources:
+            try:
+                sid = uuid.UUID(s["id"])
+            except Exception:
+                continue
+            last10 = [r for r in all_runs if r.source_id == sid][:10]
+            run_labels.append(s["name"])
+            run_ok.append(len([r for r in last10 if r.status == "completed"]))
+            run_fail.append(len([r for r in last10 if r.status == "failed"]))
+        out["chart_runs"] = _chart_dataset(
+            "grouped", CHART_TITLES["chart_runs"], run_labels,
+            series=[{"name": "Succeeded", "values": run_ok},
+                    {"name": "Failed", "values": run_fail}],
+            colours=["#059669", "#dc2626"],
+            caption=_cap(CHART_TITLES["chart_runs"],
+                         sum(run_ok) + sum(run_fail)),
+            empty=CHART_EMPTY["chart_runs"] if not sources else None)
+    return out
+
+
 def build_report_context(db: Session, report: Report, options: dict) -> dict:
     """All data a report needs, computed once and shared by PDF + CSV
     so the two formats can never disagree."""
     report_type = normalise_report_type(report.report_type)
+    # ARP reports (1.16.0): an engine value on an ARP report is a
+    # 400 at the API — generation fails honestly too, never silently
+    # ignoring the scope.
+    if _is_arp_type(report_type) and (
+            options.get("engine") or getattr(report, "engine", None)):
+        raise ValueError(
+            "ARP reports do not take an engine scope")
+    # Engine scope (1.10.1): resolve the run first — a missing run is
+    # a loud failure (LookupError), never a report for another run.
+    # For masscan/zmap the run id IS the scan id, so the existing
+    # scan linkage below works unchanged once scan is set.
+    engine_info = None
+    engine = options.get("engine") or getattr(report, "engine", None)
+    engine_run_id = options.get("engine_run_id") or getattr(report, "engine_run_id", None)
+    if engine:
+        if not engine_run_id:
+            raise ValueError(f"engine report for {engine!r} has no engine_run_id")
+        engine_info = resolve_engine_run(db, engine, engine_run_id)
+        if engine_info["scan"] is not None:
+            options = {**options, "scan_id": str(engine_info["scan"].id)}
+        results = engine_results(db, engine, engine_run_id)
+        engine_info["results"] = results
+        engine_info["device_ips"] = _engine_device_ips(
+            engine, engine_info["target"], results)
+        engine_info["discovered"] = engine_discovered(
+            db, engine, engine_info["target"], results)
+        engine_info["finding_hosts"] = _engine_finding_hosts(
+            engine, engine_info["target"], results)
     scan = None
     scan_id = options.get("scan_id") or getattr(report, "scan_id", None)
     if scan_id:
@@ -544,9 +2232,26 @@ def build_report_context(db: Session, report: Report, options: dict) -> dict:
             scan = db.query(Scan).filter(Scan.id == uuid.UUID(str(scan_id))).first()
         except ValueError:
             scan = None
-    rows, scope_note = _rows(db, report, options, scan=scan)
-    findings = _finding_rows(db, report, options, scan=scan)
-    changes = _port_change_rows(db, options, scan=scan if report_type in ("scan", "port-changes") else None)
+    rows, scope_note = _rows(db, report, options, scan=scan, engine_info=engine_info)
+    findings = _finding_rows(db, report, options, scan=scan, engine_info=engine_info)
+    if engine_info is not None:
+        if engine_info["scan"] is not None:
+            # Scan-engine: port changes are the history events inside
+            # this run's own window (port_opened rows _upsert_results
+            # wrote while the run ran) — not all history.
+            changes = _port_change_rows(db, options, scan=scan)
+        else:
+            # Table engines write no ports and no DeviceHistory rows,
+            # so there are no port changes to report for them — [] and
+            # an honest note, never the whole inventory's history.
+            changes = []
+        if engine_info["scan"] is None:
+            scope_note += (" Findings are attributed by engine and host: "
+                           "the runners store no per-run id on findings, so "
+                           "findings from other runs of the same engine "
+                           "against the same host are included.")
+    else:
+        changes = _port_change_rows(db, options, scan=scan if report_type in ("scan", "port-changes") else None)
     sev_counts = {sev: 0 for sev in SEVERITIES}
     for f in findings:
         if f["severity"] in sev_counts:
@@ -570,22 +2275,40 @@ def build_report_context(db: Session, report: Report, options: dict) -> dict:
     # the previous completed scan's end (or, with no previous scan, an
     # honest statement that there is nothing to compare with).
     prev_note = "No previous scan to compare with."
+    if engine_info is not None and engine_info["scan"] is not None:
+        prev_note = f"No previous {engine_info['label']} run to compare with."
     changes_since_prev: list[dict] = []
-    if scan is not None:
-        prev = (db.query(Scan).filter(Scan.status == ScanStatus.COMPLETED,
+    if engine_info is not None and engine_info["scan"] is None:
+        # Table engines: no per-run port history exists, so there is
+        # nothing honest to compare against — say so.
+        prev_note = (f"No previous-run comparison for {engine_info['label']} "
+                     f"runs — this report lists what this run found.")
+    elif scan is not None:
+        prev_q = db.query(Scan).filter(Scan.status == ScanStatus.COMPLETED,
                                        Scan.id != scan.id)
-                .order_by(Scan.end_time.desc()).first())
+        if engine_info is not None:
+            # Same-engine comparison only: a masscan report compares
+            # with the previous masscan run, not with an unrelated
+            # nmap scan that happened in between.
+            prev_q = prev_q.filter(Scan.scan_type == engine_info["engine"])
+        prev = prev_q.order_by(Scan.end_time.desc()).first()
         if prev is not None and getattr(prev, "end_time", None):
             try:
-                since = db.query(DeviceHistory).filter(
+                since_q = db.query(DeviceHistory).filter(
                     DeviceHistory.created_at > prev.end_time,
                     DeviceHistory.event_type.in_(
-                        ("port_opened", "port_closed", "new_host", "new_device", "host_lost"))).all()
+                        ("port_opened", "port_closed", "new_host", "new_device", "host_lost")))
+                if getattr(scan, "end_time", None):
+                    since_q = since_q.filter(DeviceHistory.created_at <= scan.end_time)
+                since = since_q.all()
                 changes_since_prev = [{
                     "event_type": r.event_type, "description": r.description or "",
                     "created_at": r.created_at.isoformat() if r.created_at else "",
                 } for r in since]
-                prev_note = (f"Compared with the previous completed scan "
+                prev_label = (f"the previous {engine_info['label']} run"
+                              if engine_info is not None
+                              else "the previous completed scan")
+                prev_note = (f"Compared with {prev_label} "
                              f"({prev.id}, ended {prev.end_time.isoformat()}): "
                              f"{len(changes_since_prev)} change(s) since.")
             except Exception:
@@ -605,6 +2328,11 @@ def build_report_context(db: Session, report: Report, options: dict) -> dict:
         "branding": branding,
         "scope_note": scope_note,
         "scan": scan,
+        "engine": engine_info["engine"] if engine_info else None,
+        "engine_label": engine_info["label"] if engine_info else None,
+        "engine_run": engine_info if engine_info else None,
+        "engine_results": engine_info["results"] if engine_info else [],
+        "engine_discovered": engine_info["discovered"] if engine_info else [],
         "rows": rows,
         "findings": findings,
         "sev_counts": sev_counts,
@@ -617,6 +2345,22 @@ def build_report_context(db: Session, report: Report, options: dict) -> dict:
         "changes_since_prev": changes_since_prev,
         "generated_at": datetime.utcnow().isoformat(),
     }
+    # ARP reports (1.16.0): the ARP context carries the census /
+    # changes / conflicts / sources rows, the header lines and the
+    # §7 empty state. The device/finding rows above are unused by
+    # the ARP renderers; the scope note is replaced by the ARP one
+    # (which lists every filter applied).
+    if _is_arp_type(report_type):
+        arp_ctx = _arp_build(db, report_type, options)
+        ctx["arp"] = arp_ctx
+        ctx["arp_counts"] = _arp_counts(arp_ctx)
+        ctx["scope_note"] = arp_ctx["scope_note"]
+    # Report charts (1.17.16): one dataset per chart key, from the same
+    # scoped rows above — the PDF, the CSV and the charts endpoint all
+    # read these values.
+    ctx["charts"] = _chart_datasets(db, report, options, rows, findings,
+                                    service_rows, changes, sev_counts, scan,
+                                    ctx.get("arp"))
     ctx["recommendations"] = _recommendations(ctx)
     return ctx
 
@@ -668,6 +2412,55 @@ def _cvss_cell(f: dict) -> str:
     if f.get("cvss_score") is None:
         return "Score unavailable"
     return str(f["cvss_score"])
+
+
+def _engine_result_detail(engine: str, r: dict) -> str:
+    """One-line detail for an engine result row, from its stored
+    `extra` JSON only — never guessed. SNMP community strings are
+    never stored (only fingerprints), so there is nothing secret to
+    leak here; the fingerprint + default flag is what is shown."""
+    extra = r.get("extra") or {}
+    parts: list[str] = []
+    if extra.get("ips"):
+        parts.append("IPs: " + ", ".join(str(i) for i in extra["ips"]))
+    if extra.get("sources"):
+        parts.append("Sources: " + ", ".join(str(s) for s in extra["sources"]))
+    if extra.get("status") is not None:
+        parts.append(f"Status: {extra['status']}")
+    if extra.get("size") is not None:
+        parts.append(f"Size: {extra['size']}")
+    if extra.get("length") is not None:
+        parts.append(f"Length: {extra['length']}")
+    if extra.get("url"):
+        parts.append(str(extra["url"]))
+    if extra.get("redirect"):
+        parts.append(f"Redirects to: {extra['redirect']}")
+    if extra.get("host"):
+        parts.append(f"Host: {extra['host']}")
+    if extra.get("name"):
+        parts.append(str(extra["name"]))
+    if extra.get("value"):
+        parts.append(str(extra["value"]))
+    if extra.get("is_default") is True:
+        parts.append("Default community — change it")
+    elif extra.get("is_default") is False:
+        parts.append("Non-default community")
+    if extra.get("community_fingerprint"):
+        parts.append(f"Community fingerprint: {extra['community_fingerprint'][:16]}…")
+    if extra.get("sysdescr"):
+        parts.append(str(extra["sysdescr"]))
+    if extra.get("values"):
+        vals = extra["values"]
+        bits = []
+        for k in ("version", "string", "os", "module"):
+            if vals.get(k):
+                bits.append(f"{k}: {', '.join(str(v) for v in vals[k])}")
+        parts.extend(bits)
+    if extra.get("description"):
+        parts.append(str(extra["description"]))
+    if extra.get("severity"):
+        parts.append(f"Severity: {extra['severity']}")
+    return "; ".join(parts)
 
 
 def _pdf(path, ctx):
@@ -765,6 +2558,230 @@ def _pdf(path, ctx):
     def _head(text):
         return [Paragraph(h, header_style) for h in text]
 
+    # -- Report charts (1.17.16, report-charts-brief.md §5.3) -------------
+    # Three helpers, no more: one generic bar builder (simple, grouped
+    # and stacked via the series shape), one pie/donut builder, one
+    # line builder. Each returns a Drawing; the caller wraps it in
+    # KeepTogether with its Heading3 + caption, so a chart never splits
+    # across pages and never floats to a page of its own. A helper that
+    # cannot draw its data returns None and the caller renders the
+    # section's empty-state sentence instead.
+    from reportlab.graphics.charts.barcharts import VerticalBarChart
+    from reportlab.graphics.charts.legends import Legend
+    from reportlab.graphics.charts.linecharts import HorizontalLineChart
+    from reportlab.graphics.charts.piecharts import Pie
+    from reportlab.graphics.shapes import Drawing
+    from reportlab.platypus import KeepTogether
+
+    def _chart_axis_label(label, limit=12):
+        """Axis labels are shortened for the drawing only — the full
+        label is in the section table and the CSV, so nothing is lost."""
+        label = str(label)
+        return label if len(label) <= limit else label[: limit - 1] + "…"
+
+    def _nice_max(value):
+        if value <= 0:
+            return 1
+        top = int(value * 1.15) + 1
+        return max(top, 1)
+
+    def _bar_chart(ds, width, height):
+        d = Drawing(width, height)
+        bc = VerticalBarChart()
+        bc.x = 38
+        bc.y = 24
+        bc.width = width - 48
+        bc.height = height - 52
+        bc.valueAxis.valueMin = 0
+        bc.valueAxis.labelTextFormat = "%d"
+        bc.valueAxis.labels.fontSize = 7.5
+        bc.categoryAxis.labels.fontSize = 7.5
+        if ds["kind"] == "bar":
+            bc.data = [ds["values"]]
+            bc.categoryAxis.categoryNames = [
+                _chart_axis_label(l) for l in ds["labels"]]
+            bc.valueAxis.valueMax = _nice_max(max(ds["values"] or [0]))
+            bc.valueAxis.valueStep = max(1, bc.valueAxis.valueMax // 4)
+            bc.bars[0].fillColor = colors.HexColor(
+                ds["colours"][0] if len(ds["colours"]) == 1 else "#1f2937")
+            # Multi-category bars: one colour per bar (brief §4.3 —
+            # the categorical palette, assigned in data order).
+            if len(ds["colours"]) > 1:
+                for j, c in enumerate(ds["colours"]):
+                    bc.bars[(0, j)].fillColor = colors.HexColor(c)
+        else:
+            bc.data = [s["values"] for s in ds["series"]]
+            bc.categoryAxis.categoryNames = [
+                _chart_axis_label(l) for l in ds["labels"]]
+            if ds["kind"] == "stacked":
+                bc.categoryAxis.style = "stacked"
+            top = 0
+            for i in range(len(ds["labels"])):
+                col = sum(s["values"][i] for s in ds["series"])
+                top = max(top, col) if ds["kind"] == "stacked" else max(
+                    top, max((s["values"][i] for s in ds["series"]),
+                             default=0))
+            bc.valueAxis.valueMax = _nice_max(top)
+            bc.valueAxis.valueStep = max(1, bc.valueAxis.valueMax // 4)
+            for i, c in enumerate(ds["colours"]):
+                bc.bars[i].fillColor = colors.HexColor(c)
+            # No in-drawing legend: the strip above the chart is where
+            # the tallest bars reach. The series names ride in the
+            # caption instead (see _chart_dataset), in series order.
+        # Thin crowded category labels (trend charts with many days):
+        # show every kth label, the rest blank — the CSV has them all.
+        names = list(bc.categoryAxis.categoryNames or [])
+        if len(names) > 12:
+            step = -(-len(names) // 12)
+            bc.categoryAxis.categoryNames = [
+                n if i % step == 0 else "" for i, n in enumerate(names)]
+        bc.barLabels.nudge = 6
+        bc.barLabels.fontSize = 7.5
+        bc.barLabels.fontName = "Helvetica"
+        d.add(bc)
+        return d
+
+    def _pie_chart(ds, width, height, donut=False):
+        d = Drawing(width, height)
+        # Zero-value slices are omitted (a zero slice is not a slice) —
+        # the legend then lists exactly the slices drawn.
+        pairs = [(l, v, c) for l, v, c in
+                 zip(ds["labels"], ds["values"], ds["colours"]) if v > 0]
+        pie = Pie()
+        pie.x = 20
+        pie.y = 10
+        pie.width = height - 20
+        pie.height = height - 20
+        pie.data = [v for _, v, _ in pairs]
+        if donut:
+            pie.innerRadiusFraction = 0.45
+        for i, (_, _, c) in enumerate(pairs):
+            pie.slices[i].fillColor = colors.HexColor(c)
+        d.add(pie)
+        leg = Legend()
+        leg.x = height + 10
+        leg.y = height - 30
+        leg.dx = 8
+        leg.dy = 8
+        leg.fontSize = 7.5
+        # Counts in the legend, never percentages alone (brief §5.3).
+        leg.colorNamePairs = [
+            (colors.HexColor(c), f"{l}: {v}") for l, v, c in pairs]
+        d.add(leg)
+        return d
+
+    def _line_chart(ds, width, height):
+        d = Drawing(width, height)
+        lc = HorizontalLineChart()
+        lc.x = 38
+        lc.y = 24
+        lc.width = width - 48
+        lc.height = height - 52
+        lc.data = [s["values"] for s in ds["series"]]
+        names = [_chart_axis_label(l, limit=10) for l in ds["labels"]]
+        if len(names) > 10:
+            step = -(-len(names) // 10)
+            names = [n if i % step == 0 else ""
+                     for i, n in enumerate(names)]
+        lc.categoryAxis.categoryNames = names
+        lc.categoryAxis.labels.fontSize = 7.5
+        # Posture axis is fixed 0–100: a rescaled axis would turn a
+        # 2-point change into a cliff (brief §5.3).
+        lc.valueAxis.valueMin = 0
+        lc.valueAxis.valueMax = 100
+        lc.valueAxis.valueStep = 20
+        lc.valueAxis.labelTextFormat = "%d"
+        lc.valueAxis.labels.fontSize = 7.5
+        lc.joinedLines = 1
+        lc.lines[0].strokeWidth = 2
+        lc.lines[0].strokeColor = colors.HexColor(
+            ds["colours"][0] if ds["colours"] else "#2563eb")
+        d.add(lc)
+        return d
+
+    # Chart placement (brief §4.3): each chart renders as a titled
+    # sub-block immediately after its related section block, in the
+    # same section flow — _pdf's section blocks are monolithic
+    # (heading + table in one `if`), so the chart sits after the
+    # section rather than between its heading and its table; it is
+    # still in-flow, wrapped in KeepTogether, never split and never
+    # on a page of its own. The executive tier is the exception: its
+    # charts render as a side-by-side pair after the summary block
+    # (§4.3). `chart_done` guards keys shared by two types.
+    chart_done: set = set()
+
+    def _render_chart(key, width=520, height=190):
+        """Flowables for one chart key, or [] when it is not in this
+        report's resolved sections or was already rendered."""
+        if key not in sections or key in chart_done:
+            return []
+        ds = (ctx.get("charts") or {}).get(key)
+        if ds is None:
+            return []
+        chart_done.add(key)
+        head = Paragraph(escape(CHART_TITLES[key]), styles["Heading3"])
+        if ds["empty"] is not None:
+            return [KeepTogether([
+                head, Paragraph(escape(ds["empty"]), styles["Normal"]),
+                Spacer(1, 4 * mm)])]
+        if ds["kind"] in ("bar", "grouped", "stacked"):
+            drawing = _bar_chart(ds, width, height)
+        elif ds["kind"] in ("pie", "donut"):
+            drawing = _pie_chart(ds, width, height,
+                                 donut=(ds["kind"] == "donut"))
+        else:
+            drawing = _line_chart(ds, width, height)
+        return [KeepTogether([
+            head, drawing,
+            Paragraph(escape(ds["caption"]), small),
+            Spacer(1, 4 * mm)])]
+
+    def _render_exec_charts():
+        """Executive tier: at most 2 charts, at most 360×140 each,
+        side by side in a two-column table where both fit (brief
+        §4.3). Returns flowables or []."""
+        if ctx["tier"] != "executive":
+            return []
+        keys = [k for k in _EXEC_CHARTS.get(ctx["report_type"], [])
+                if k in sections and k not in chart_done]
+        if not keys:
+            return []
+        cells = []
+        for key in keys:
+            ds = (ctx.get("charts") or {}).get(key)
+            if ds is None:
+                continue
+            chart_done.add(key)
+            cell = [Paragraph(escape(CHART_TITLES[key]),
+                              styles["Heading3"])]
+            if ds["empty"] is not None:
+                cell.append(Paragraph(escape(ds["empty"]),
+                                      styles["Normal"]))
+            else:
+                if ds["kind"] in ("bar", "grouped", "stacked"):
+                    cell.append(_bar_chart(ds, 360, 140))
+                elif ds["kind"] in ("pie", "donut"):
+                    cell.append(_pie_chart(ds, 360, 140,
+                                           donut=(ds["kind"] == "donut")))
+                else:
+                    cell.append(_line_chart(ds, 360, 140))
+                cell.append(Paragraph(escape(ds["caption"]), small))
+            cells.append(cell)
+        if not cells:
+            return []
+        if len(cells) == 1:
+            table = Table([[cells[0]]], colWidths=[380])
+        else:
+            table = Table([cells], colWidths=[380, 380])
+        table.setStyle(TableStyle([
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 4),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+            ("TOPPADDING", (0, 0), (-1, -1), 2),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+        ]))
+        return [KeepTogether([table, Spacer(1, 4 * mm)])]
+
     org_style = ParagraphStyle("MosNICOrg", parent=styles["Normal"], fontName="Helvetica-Bold",
                                fontSize=14, leading=17, textColor=colors.HexColor(accent))
     story = []
@@ -803,8 +2820,102 @@ def _pdf(path, ctx):
             styles["Normal"]))
         story.append(Spacer(1, 4 * mm))
 
+    # Engine run this report covers (1.10.1): label, target, run id
+    # and status, plus the run's own progress note when it has one
+    # (e.g. Amass's honest "0 subdomains" note). For masscan/zmap
+    # the scan block above already names the scan row; this line
+    # still says which engine it was.
+    if ctx.get("engine_run"):
+        er = ctx["engine_run"]
+        story.append(Paragraph(
+            f"Engine: {escape(ctx['engine_label'])} — target: "
+            f"{escape(er['target'])} — run {escape(str(er['run'].id))} "
+            f"({escape(er['status'])})"
+            + (f" | results: {er['results_count']}" if ctx.get("engine") in ("masscan", "zmap") else f" | results: {len(ctx['engine_results'])}")
+            + (f" | started {escape(er['started_at'].isoformat())}" if er.get("started_at") else "")
+            + (f" | ended {escape(er['ended_at'].isoformat())}" if er.get("ended_at") else ""),
+            styles["Normal"]))
+        if er.get("progress_note"):
+            story.append(Paragraph(escape(er["progress_note"]), small))
+        story.append(Spacer(1, 4 * mm))
+
+    # -- ARP header lines (1.16.0, brief §2.5, D11) ----------------------
+    # Every ARP report carries these two lines so a reader of a
+    # printed copy cannot mistake stub data for live proof: the
+    # newest sync across the sources in scope, and the per-source
+    # live-vs-stub verification status.
+    if ctx.get("arp") is not None:
+        arp = ctx["arp"]
+        story.append(Paragraph(escape(arp["as_of_text"]), small))
+        if arp["verification"]:
+            story.append(Paragraph(
+                escape("Verification: " + "; ".join(arp["verification"])), small))
+        else:
+            story.append(Paragraph(escape("Verification: no ARP sources in scope"), small))
+        story.append(Spacer(1, 4 * mm))
+
     # -- Summary (headline numbers + risk posture) -------------------------
-    if "summary" in sections:
+    if "summary" in sections and ctx.get("arp") is not None:
+        arp = ctx["arp"]
+        counts = ctx["arp_counts"]
+        rt = ctx["report_type"]
+        story.append(Paragraph("Summary", styles["Heading2"]))
+        if arp.get("empty_state") and arp.get("empty_cause") in ("no_sources", "never_synced"):
+            story.append(Paragraph(escape(arp["empty_state"]), styles["Normal"]))
+        elif rt == "arp-inventory":
+            story.append(Paragraph(
+                f"Hosts known: {counts['hosts_known']} | MACs held: {counts['macs_held']} | "
+                f"Devices with no MAC seen yet: {counts['no_mac_devices']} | "
+                f"Unknown vendors: {counts['unknown_vendors']} | "
+                f"Stale entries: {counts['stale_entries']} | "
+                f"Sources reporting: {counts['sources_reporting']} of {counts['sources_total']}",
+                styles["Normal"]))
+            if arp.get("empty_state"):
+                story.append(Paragraph(escape(arp["empty_state"]), styles["Normal"]))
+        elif rt == "arp-changes":
+            n, m, k = counts["new_hosts"], counts["macs_changed"], counts["went_stale"]
+            story.append(Paragraph(
+                f"{n} new host{'s' if n != 1 else ''} appeared, "
+                f"{m} MAC{'s' if m != 1 else ''} changed, "
+                f"{k} {'entry' if k == 1 else 'entries'} went stale.",
+                styles["Normal"]))
+            if arp.get("empty_state"):
+                story.append(Paragraph(escape(arp["empty_state"]), styles["Normal"]))
+        elif rt == "arp-conflicts":
+            n = counts["conflicts_pending"]
+            if n:
+                oldest = min((c["first_seen"] for c in arp["conflicts"]
+                              if c.get("first_seen")), default=None)
+                story.append(Paragraph(
+                    f"{n} MAC disagreement{'s' if n != 1 else ''} "
+                    f"{'needs' if n == 1 else 'need'} your decision — the oldest "
+                    f"is from {_arp_age_text(oldest)}. "
+                    f"{counts['conflicts_resolved']} resolved in this period.",
+                    styles["Normal"]))
+            else:
+                story.append(Paragraph(
+                    escape(arp.get("empty_state") or ARP_EMPTY_NO_CONFLICTS),
+                    styles["Normal"]))
+        elif rt == "arp-sources":
+            total = counts["sources_total"]
+            failing = counts["sources_failing"]
+            if failing:
+                worst = None
+                for s in arp["source_rows"]:
+                    if s["last_sync_status"] == "failed":
+                        worst = s
+                        break
+                good = _arp_age_text(worst["last_good_sync"]) if worst else "never"
+                story.append(Paragraph(
+                    f"{failing} of {total} source{'s' if total != 1 else ''} failing — "
+                    f"last good sync {good}. The data below is from then, not from now.",
+                    styles["Normal"]))
+            else:
+                story.append(Paragraph(
+                    f"All {total} source{'s' if total != 1 else ''} reporting.",
+                    styles["Normal"]))
+        story.append(Spacer(1, 4 * mm))
+    elif "summary" in sections:
         story.append(Paragraph("Summary", styles["Heading2"]))
         story.append(Paragraph(
             f"Devices: {len(rows)} | Open ports: {ctx['total_open']} | "
@@ -821,9 +2932,23 @@ def _pdf(path, ctx):
         story.append(_table(sev_data, [120, 60, 589], header_bg="#7f1d1d"))
         story.append(Spacer(1, 4 * mm))
 
+    # -- Report charts after the summary (1.17.16) -------------------------
+    # Executive tier: the side-by-side pair (§4.3). Senior/junior:
+    # severity, posture and outcome sit with the summary they summarise.
+    story += _render_exec_charts()
+    for _ck in ("chart_severity", "chart_posture", "chart_outcome"):
+        story += _render_chart(_ck)
+
     # -- Executive top risks (plain language: names + hosts only, no
     #    CVE ids, no port numbers) -----------------------------------------
-    if "risks" in sections:
+    if "risks" in sections and ctx.get("arp") is not None:
+        # ARP executive tier: counts and consequences only — no IP,
+        # MAC or hostname ever reaches a leadership report (brief §3).
+        story.append(Paragraph("What needs attention", styles["Heading2"]))
+        for line in _arp_attention_lines(ctx["arp"], ctx["report_type"]):
+            story.append(Paragraph(f"\u2022 {escape(line)}", styles["Normal"]))
+        story.append(Spacer(1, 4 * mm))
+    elif "risks" in sections:
         story.append(Paragraph("Top risks", styles["Heading2"]))
         top = findings[:5]
         if not top:
@@ -843,7 +2968,30 @@ def _pdf(path, ctx):
         story.append(Spacer(1, 4 * mm))
 
     # -- What changed -------------------------------------------------------
-    if "changes" in sections:
+    if "changes" in sections and ctx.get("arp") is not None:
+        story.append(Paragraph("What changed since last time", styles["Heading2"]))
+        arp = ctx["arp"]
+        if ctx["report_type"] == "arp-changes":
+            counts = ctx["arp_counts"]
+            n, m, k = counts["new_hosts"], counts["macs_changed"], counts["went_stale"]
+            story.append(Paragraph(
+                f"{n} new host{'s' if n != 1 else ''} appeared, "
+                f"{m} MAC{'s' if m != 1 else ''} changed, "
+                f"{k} {'entry' if k == 1 else 'entries'} went stale.",
+                styles["Normal"]))
+            if arp["daily_counts"]:
+                story.append(Paragraph(
+                    "Per day: " + "; ".join(
+                        f"{d['date']}: {d['new']} new, {d['changed']} changed, "
+                        f"{d['stale']} stale" for d in arp["daily_counts"]),
+                    styles["Normal"]))
+        else:
+            story.append(Paragraph(
+                "This report is a snapshot of the current state — what "
+                "changed over time is in the ARP changes report.",
+                styles["Normal"]))
+        story.append(Spacer(1, 4 * mm))
+    elif "changes" in sections:
         story.append(Paragraph("What changed since last time", styles["Heading2"]))
         story.append(Paragraph(escape(ctx["prev_note"]), styles["Normal"]))
         if ctx["changes_since_prev"]:
@@ -857,6 +3005,8 @@ def _pdf(path, ctx):
                 f"{ctx['changes_closed']} port(s) closed.",
                 styles["Normal"]))
         story.append(Spacer(1, 4 * mm))
+    # Report charts (1.17.16): opened vs closed, with the changes.
+    story += _render_chart("chart_changes")
 
     # -- Trends (senior/junior) --------------------------------------------
     if "trends" in sections:
@@ -887,6 +3037,9 @@ def _pdf(path, ctx):
                              Paragraph(escape(r["ports"]), body)])
             story.append(_table(data, col_widths))
         story.append(Spacer(1, 4 * mm))
+    # Report charts (1.17.16): OS and class, with the devices.
+    for _ck in ("chart_os", "chart_class"):
+        story += _render_chart(_ck)
 
     # -- Ports (one row per open port) ---------------------------------------
     if "ports" in sections:
@@ -906,6 +3059,8 @@ def _pdf(path, ctx):
                              Paragraph(escape(p["version"]), body)])
             story.append(_table(data, [100, 140, 50, 60, 120, 150, 149]))
         story.append(Spacer(1, 4 * mm))
+    # Report charts (1.17.16): top ports, with the ports.
+    story += _render_chart("chart_ports")
 
     # -- Services ------------------------------------------------------------
     if "services" in sections:
@@ -919,6 +3074,51 @@ def _pdf(path, ctx):
                              Paragraph(str(s["count"]), body),
                              Paragraph(str(s["hosts"]), body)])
             story.append(_table(data, [300, 120, 349]))
+        story.append(Spacer(1, 4 * mm))
+    # Report charts (1.17.16): top services, with the services.
+    story += _render_chart("chart_services")
+
+    # -- Engine results (1.10.1) -------------------------------------------
+    # The run's own result rows, exactly as stored — never summarised
+    # away, never invented. Masscan/ZMap have no result table (their
+    # ports are the Ports section above), so this section is empty
+    # for them by design and renders nothing. Discovered host/IP
+    # names are listed again here with their inventory status, so a
+    # name with no device row is visible as discovered-not-in-
+    # inventory rather than silently absent.
+    if "engine_results" in sections and ctx.get("engine"):
+        eres = ctx["engine_results"]
+        story.append(Paragraph(
+            f"{escape(ctx['engine_label'])} results ({len(eres)})", styles["Heading2"]))
+        if not eres:
+            story.append(Paragraph(
+                f"This {escape(ctx['engine_label'])} run found no results. "
+                f"That means the tool reported nothing for its target — "
+                f"not that the target is clear.",
+                styles["Normal"]))
+        else:
+            data = [_head(("Kind", "Result", "Source", "Detail"))]
+            for r in eres:
+                detail = _engine_result_detail(ctx["engine"], r)
+                data.append([Paragraph(escape(r["kind"]), body),
+                             Paragraph(escape(r["value"]), body),
+                             Paragraph(escape(r["source"]), body),
+                             Paragraph(escape(detail), body)])
+            story.append(_table(data, [90, 260, 90, 329]))
+        disc = ctx.get("engine_discovered") or []
+        if disc:
+            not_inv = [d for d in disc if not d["in_inventory"]]
+            story.append(Spacer(1, 3 * mm))
+            story.append(Paragraph(
+                f"Discovered hosts ({len(disc)} — "
+                f"{len(not_inv)} not in the inventory)", styles["Heading3"]))
+            data = [_head(("Kind", "Name", "In inventory", "Device"))]
+            for d in disc:
+                data.append([Paragraph(escape(d["kind"]), body),
+                             Paragraph(escape(d["value"]), body),
+                             Paragraph("Yes" if d["in_inventory"] else "No — discovered only", body),
+                             Paragraph(escape(d["device_ip"] or "—"), body)])
+            story.append(_table(data, [90, 300, 140, 239]))
         story.append(Spacer(1, 4 * mm))
 
     # -- Vulnerabilities (grouped by severity, then host) --------------------
@@ -1018,9 +3218,19 @@ def _pdf(path, ctx):
                     story.append(_table(f_data, f_widths, header_bg="#7f1d1d"))
                 story.append(Spacer(1, 3 * mm))
 
+    # Report charts (1.17.16): CVSS bands, sources and top hosts, with
+    # the findings.
+    for _ck in ("chart_cvss", "chart_source", "chart_hosts"):
+        story += _render_chart(_ck)
+
     # -- Port changes ---------------------------------------------------------
     if "port_changes" in sections:
         story.append(Paragraph(f"Port changes ({len(ctx['changes'])})", styles["Heading2"]))
+        # The comparison basis for this report: which previous run (if
+        # any) the changes are measured against, or the honest
+        # statement that there is nothing to compare with.
+        story.append(Paragraph(escape(ctx["prev_note"]), styles["Normal"]))
+        story.append(Spacer(1, 3 * mm))
         if not ctx["changes"]:
             story.append(Paragraph("No port or host changes in scope.", styles["Normal"]))
         else:
@@ -1032,6 +3242,285 @@ def _pdf(path, ctx):
                              Paragraph(escape(c["description"] or c["new_value"]), body)])
             story.append(_table(data, [140, 110, 100, 419]))
         story.append(Spacer(1, 4 * mm))
+    # Report charts (1.17.16): changes per day, with the port changes.
+    story += _render_chart("chart_trend")
+
+    # -- ARP sections (1.16.0) ----------------------------------------------
+    # Senior/junior only: the executive tier drops these sections in
+    # _resolve_sections, so no raw IP/MAC/hostname can reach a
+    # leadership report through them. Group subheadings follow the
+    # report's group_by; rows arrive pre-sorted by (group, sort).
+    if ctx.get("arp") is not None:
+        arp = ctx["arp"]
+        junior = ctx["tier"] == "junior"
+        fmt_dt = lambda d: d.strftime("%Y-%m-%d %H:%M") if d else "—"  # noqa: E731
+
+        def _arp_groups(rows, key_fn):
+            out: list = []
+            for r in rows:
+                label = key_fn(r)
+                if out and out[-1][0] == label:
+                    out[-1][1].append(r)
+                else:
+                    out.append((label, [r]))
+            return out
+
+        if "arp_entries" in sections:
+            if arp.get("no_mac_only"):
+                story.append(Paragraph(
+                    f"Devices without a MAC ({len(arp['no_mac_devices'])})",
+                    styles["Heading2"]))
+                if not arp["no_mac_devices"]:
+                    story.append(Paragraph(escape(ARP_EMPTY_ALL_MAC), styles["Normal"]))
+                else:
+                    data = [_head(("IP", "Hostname"))]
+                    for d in arp["no_mac_devices"]:
+                        data.append([Paragraph(escape(d["ip"]), body),
+                                     Paragraph(escape(d["hostname"] or "—"), body)])
+                    story.append(_table(data, [200, 569]))
+                story.append(Spacer(1, 4 * mm))
+            else:
+                story.append(Paragraph(
+                    f"ARP entries ({len(arp['entries'])})", styles["Heading2"]))
+                if not arp["entries"]:
+                    story.append(Paragraph(
+                        escape(arp.get("empty_state") or "No ARP entries in scope."),
+                        styles["Normal"]))
+                else:
+                    gb = arp.get("group_by") or "source"
+                    if gb == "interface":
+                        gkey = lambda r: f"Interface: {r['interface'] or '(no interface)'}"  # noqa: E731
+                    elif gb == "vendor":
+                        gkey = lambda r: f"Vendor: {r['vendor']}"  # noqa: E731
+                    else:
+                        gkey = lambda r: f"Source: {r['source_name']}"  # noqa: E731
+                    for label, group in _arp_groups(arp["entries"], gkey):
+                        story.append(Paragraph(
+                            f"{escape(label)} ({len(group)})", styles["Heading3"]))
+                        data = [_head(("IP", "MAC", "Vendor", "Source", "Interface",
+                                       "Hostname", "First seen", "Last seen", "Status"))]
+                        for r in group:
+                            status = r["conflict_status"] or ""
+                            if r.get("stale"):
+                                status = (status + " — stale").strip(" —")
+                            data.append([Paragraph(escape(r["ip"]), body),
+                                         Paragraph(escape(r["mac"]), body),
+                                         Paragraph(escape(r["vendor"]), body),
+                                         Paragraph(escape(r["source_name"]), body),
+                                         Paragraph(escape(r["interface"] or "—"), body),
+                                         Paragraph(escape(r["hostname"] or "—"), body),
+                                         Paragraph(fmt_dt(r["first_seen"]), body),
+                                         Paragraph(fmt_dt(r["last_seen"]), body),
+                                         Paragraph(escape(status or "—"), body)])
+                        story.append(_table(
+                            data, [80, 95, 95, 80, 65, 95, 70, 70, 119]))
+                        story.append(Spacer(1, 2 * mm))
+                # "Devices without a MAC" — junior lists every one;
+                # senior gets the count only (brief §3).
+                story.append(Paragraph(
+                    f"Devices without a MAC ({len(arp['no_mac_devices'])})",
+                    styles["Heading3"]))
+                if not arp["no_mac_devices"]:
+                    story.append(Paragraph(escape(ARP_EMPTY_ALL_MAC), styles["Normal"]))
+                elif junior:
+                    data = [_head(("IP", "Hostname"))]
+                    for d in arp["no_mac_devices"]:
+                        data.append([Paragraph(escape(d["ip"]), body),
+                                     Paragraph(escape(d["hostname"] or "—"), body)])
+                    story.append(_table(data, [200, 569]))
+                else:
+                    story.append(Paragraph(
+                        "See the inventory for the list — "
+                        f"{len(arp['no_mac_devices'])} device(s) have "
+                        "no MAC seen yet.",
+                        styles["Normal"]))
+                story.append(Spacer(1, 4 * mm))
+        # Report charts (1.17.16): entries per source / interface, with
+        # the ARP entries.
+        for _ck in ("chart_arp_sources", "chart_interfaces"):
+            story += _render_chart(_ck)
+
+        if "arp_vendors" in sections:
+            story.append(Paragraph(
+                f"Vendors ({len(arp['vendors'])})", styles["Heading2"]))
+            if not arp["vendors"]:
+                story.append(Paragraph(
+                    "No vendor data — no ARP entries in scope.", styles["Normal"]))
+            else:
+                data = [_head(("Vendor", "Entries"))]
+                for v in arp["vendors"]:
+                    data.append([Paragraph(escape(v["vendor"]), body),
+                                 Paragraph(str(v["count"]), body)])
+                story.append(_table(data, [569, 200]))
+            story.append(Spacer(1, 4 * mm))
+        # Report charts (1.17.16): top vendors, with the vendors.
+        story += _render_chart("chart_vendors")
+
+        if "arp_changes" in sections:
+            story.append(Paragraph(
+                f"MAC changes ({len(arp['changes'])})", styles["Heading2"]))
+            if not arp["changes"]:
+                story.append(Paragraph(
+                    escape(arp.get("empty_state") or "No MAC changes in scope."),
+                    styles["Normal"]))
+            else:
+                gb = arp.get("group_by") or "day"
+                if gb == "source":
+                    gkey = lambda c: f"Source: {c['source_name']}"  # noqa: E731
+                else:
+                    gkey = lambda c: ("Day: " + (c["seen_at"].date().isoformat()  # noqa: E731
+                                                if c.get("seen_at") else "undated"))
+                for label, group in _arp_groups(arp["changes"], gkey):
+                    story.append(Paragraph(
+                        f"{escape(label)} ({len(group)})", styles["Heading3"]))
+                    data = [_head(("When", "Change", "IP", "Old MAC", "New MAC", "Source"))]
+                    for c in group:
+                        if c["kind"] == "new":
+                            change = "New host"
+                        elif c["kind"] == "stale":
+                            change = "Gone stale"
+                        else:
+                            change = ("MAC changed "
+                                      f"({c['decision'] or 'resolved'})")
+                        data.append([Paragraph(fmt_dt(c["seen_at"]), body),
+                                     Paragraph(escape(change), body),
+                                     Paragraph(escape(c["ip"]), body),
+                                     Paragraph(escape(c["old_mac"] or "—"), body),
+                                     Paragraph(escape(c["new_mac"] or "—"), body),
+                                     Paragraph(escape(c["source_name"]), body)])
+                    story.append(_table(data, [110, 130, 100, 110, 110, 209]))
+                    story.append(Spacer(1, 2 * mm))
+                if arp["daily_counts"]:
+                    story.append(Paragraph("Changes per day", styles["Heading3"]))
+                    data = [_head(("Day", "New hosts", "MACs changed", "Gone stale"))]
+                    for d in arp["daily_counts"]:
+                        data.append([Paragraph(escape(d["date"]), body),
+                                     Paragraph(str(d["new"]), body),
+                                     Paragraph(str(d["changed"]), body),
+                                     Paragraph(str(d["stale"]), body)])
+                    story.append(_table(data, [300, 150, 150, 169]))
+            story.append(Spacer(1, 4 * mm))
+        # Report charts (1.17.16): changes per day / per source, with
+        # the MAC changes.
+        for _ck in ("chart_arp_changes", "chart_arp_change_sources"):
+            story += _render_chart(_ck)
+
+        if "arp_conflicts" in sections:
+            story.append(Paragraph(
+                f"Conflicts to review ({len(arp['conflicts'])})", styles["Heading2"]))
+            if not arp["conflicts"]:
+                story.append(Paragraph(
+                    escape(arp.get("empty_state") or ARP_EMPTY_NO_CONFLICTS),
+                    styles["Normal"]))
+            else:
+                for label, group in _arp_groups(
+                        arp["conflicts"],
+                        lambda r: f"Source: {r['source_name']}"):  # noqa: E731
+                    story.append(Paragraph(
+                        f"{escape(label)} ({len(group)})", styles["Heading3"]))
+                    data = [_head(("IP", "Stored MAC", "Origin", "New MAC",
+                                   "Source", "First seen"))]
+                    for r in group:
+                        data.append([Paragraph(escape(r["ip"]), body),
+                                     Paragraph(escape(r["stored_mac"] or ARP_NO_MAC), body),
+                                     Paragraph(escape(r["stored_origin"]), body),
+                                     Paragraph(escape(r["new_mac"]), body),
+                                     Paragraph(escape(r["source_name"]), body),
+                                     Paragraph(fmt_dt(r["first_seen"]), body)])
+                    story.append(_table(data, [90, 105, 110, 105, 100, 259]))
+                    story.append(Spacer(1, 2 * mm))
+            # Resolved history: junior always; senior when the queue
+            # itself is empty (brief §7 — the report still says what
+            # was decided in the period).
+            if junior or not arp["conflicts"]:
+                story.append(Paragraph(
+                    f"Resolved in this period ({len(arp['resolved'])})",
+                    styles["Heading3"]))
+                if not arp["resolved"]:
+                    story.append(Paragraph(escape(ARP_EMPTY_NO_RESOLVED),
+                                           styles["Normal"]))
+                else:
+                    data = [_head(("IP", "Decision", "Old MAC", "New MAC",
+                                   "Source", "Resolved at"))]
+                    for h in arp["resolved"]:
+                        data.append([Paragraph(escape(h["ip"] or "—"), body),
+                                     Paragraph(escape(h["decision"] or "resolved"), body),
+                                     Paragraph(escape(h["old_mac"] or "—"), body),
+                                     Paragraph(escape(h["new_mac"] or "—"), body),
+                                     Paragraph(escape(h.get("source_name")
+                                                      or "not recorded"), body),
+                                     Paragraph(fmt_dt(h["resolved_at"]), body)])
+                    story.append(_table(data, [90, 80, 105, 105, 110, 279]))
+            story.append(Spacer(1, 4 * mm))
+        # Report charts (1.17.16): conflicts per source / by age, with
+        # the conflicts.
+        for _ck in ("chart_conflicts", "chart_age"):
+            story += _render_chart(_ck)
+
+        if "arp_sources" in sections:
+            story.append(Paragraph(
+                f"Sync sources ({len(arp['source_rows'])})", styles["Heading2"]))
+            if not arp["source_rows"]:
+                story.append(Paragraph(
+                    escape(arp.get("empty_state") or "No ARP sources in scope."),
+                    styles["Normal"]))
+            else:
+                data = [_head(("Source", "Kind", "Status", "Last sync",
+                               "Rows", "Failed / 10", "Entries", "Interfaces"))]
+                for s in arp["source_rows"]:
+                    data.append([Paragraph(escape(s["name"]), body),
+                                 Paragraph(escape(s["kind_label"]), body),
+                                 Paragraph(escape(s["last_sync_status"]), body),
+                                 Paragraph(fmt_dt(s["last_sync_at"]), body),
+                                 Paragraph(str(s["last_sync_rows"]), body),
+                                 Paragraph(str(s["failed_last_10"]), body),
+                                 Paragraph(str(s["entries_count"]), body),
+                                 Paragraph(escape(", ".join(s["interfaces"]) or "—"), body)])
+                story.append(_table(data, [110, 80, 70, 110, 45, 60, 60, 234]))
+                story.append(Spacer(1, 3 * mm))
+                for s in arp["source_rows"]:
+                    if s["last_sync_status"] == "failed":
+                        good = (_arp_age_text(s["last_good_sync"])
+                                if s["last_good_sync"] else "never")
+                        story.append(Paragraph(
+                            f"{escape(s['name'])}: Last error: "
+                            f"{escape(s['last_error'] or 'not recorded')}. "
+                            f"Last good sync {good} — the data below is from "
+                            "then, not from now.",
+                            styles["Normal"]))
+                    elif s["last_sync_status"] == "never":
+                        story.append(Paragraph(
+                            f"{escape(s['name'])}: Never synced.",
+                            styles["Normal"]))
+                if junior:
+                    for s in arp["source_rows"]:
+                        runs = s.get("runs") or []
+                        story.append(Paragraph(
+                            f"Recent runs — {escape(s['name'])} ({len(runs)})",
+                            styles["Heading3"]))
+                        if not runs:
+                            story.append(Paragraph(
+                                "No sync runs yet for this source.", styles["Normal"]))
+                        else:
+                            data = [_head(("Started", "Status", "Seen", "New MACs",
+                                           "Updated", "Conflicts", "Skipped", "Error"))]
+                            for r in runs:
+                                data.append([Paragraph(fmt_dt(r["started_at"]), body),
+                                             Paragraph(escape(r["status"]), body),
+                                             Paragraph(str(r["rows_seen"]), body),
+                                             Paragraph(str(r["rows_new_mac"]), body),
+                                             Paragraph(str(r["rows_updated"]), body),
+                                             Paragraph(str(r["rows_conflicted"]), body),
+                                             Paragraph(str(r["rows_skipped"]), body),
+                                             Paragraph(escape(r["error"] or "—"), body)])
+                            story.append(_table(
+                                data, [110, 70, 50, 65, 65, 65, 55, 289]))
+                            story.append(Spacer(1, 2 * mm))
+            story.append(Spacer(1, 4 * mm))
+        # Report charts (1.17.16): entries per source / sync runs, with
+        # the sync sources.
+        for _ck in ("chart_arp_sources", "chart_runs"):
+            story += _render_chart(_ck)
 
     # -- Recommendations -------------------------------------------------------
     if "recommendations" in sections:
@@ -1074,9 +3563,54 @@ def _csv(path, ctx):
             w.writerow(["header_text", branding["header_text"]])
         w.writerow(["type", report_type])
         w.writerow(["tier", f"{ctx['tier']} ({ctx['tier_label']})"])
+        if ctx.get("engine"):
+            er = ctx["engine_run"]
+            w.writerow(["engine", ctx["engine_label"]])
+            w.writerow(["engine_run", str(er["run"].id)])
+            w.writerow(["engine_target", er["target"]])
+            w.writerow(["engine_status", er["status"]])
         w.writerow(["scope", ctx["scope_note"]])
         w.writerow(["generated", ctx["generated_at"]])
+        # ARP header lines (1.16.0, brief §2.5, D11): the same 'data
+        # as of' + verification lines as the PDF, so a CSV reader can
+        # tell how fresh the data is and whether it is live or stub.
+        if ctx.get("arp") is not None:
+            arp = ctx["arp"]
+            w.writerow(["data_as_of", arp["as_of_text"]])
+            w.writerow(["verification",
+                        "; ".join(arp["verification"])
+                        if arp["verification"] else "no ARP sources in scope"])
         w.writerow([])
+
+        def _engine_block():
+            """One row per stored result of this run, with the same
+            detail as the PDF section — plus the discovered-hosts
+            table with inventory status, so a discovered name with
+            no device row is visible, never dropped."""
+            eres = ctx.get("engine_results") or []
+            w.writerow(["Engine results"])
+            if not eres:
+                w.writerow([f"This {ctx.get('engine_label') or ctx.get('engine')} "
+                            f"run found no results"])
+            else:
+                ew = csv.DictWriter(f, fieldnames=["kind", "value", "source", "detail"])
+                ew.writeheader()
+                for r in eres:
+                    ew.writerow({"kind": r["kind"], "value": r["value"],
+                                 "source": r["source"],
+                                 "detail": _engine_result_detail(ctx["engine"], r)})
+            disc = ctx.get("engine_discovered") or []
+            if disc:
+                w.writerow([])
+                w.writerow(["Discovered hosts"])
+                dw = csv.DictWriter(f, fieldnames=["kind", "value", "source",
+                                                   "in_inventory", "device_ip"])
+                dw.writeheader()
+                for d in disc:
+                    dw.writerow({"kind": d["kind"], "value": d["value"],
+                                 "source": d["source"],
+                                 "in_inventory": "yes" if d["in_inventory"] else "no",
+                                 "device_ip": d["device_ip"]})
 
         def _devices_block():
             w.writerow(["Devices"])
@@ -1137,6 +3671,43 @@ def _csv(path, ctx):
             cw.writeheader()
             cw.writerows(ctx["changes"])
 
+        def _chart_block(key):
+            """One CSV block per chart section (brief §4.4): the chart's
+            numbers as a table, in the same order as the PDF chart —
+            both read the same ctx['charts'] values, so the formats
+            never disagree. Tier rules apply: a chart the tier forbids
+            is not in ctx['sections'] at that tier, so it has no block.
+            A chart with no data writes its §7 sentence as the block's
+            single row, never an empty block."""
+            if key not in sections:
+                return
+            ds = (ctx.get("charts") or {}).get(key)
+            if ds is None:
+                return
+            w.writerow([])
+            w.writerow([CHART_TITLES[key]])
+            if ds["empty"] is not None:
+                w.writerow([ds["empty"]])
+                return
+            if ds["kind"] in ("grouped", "stacked"):
+                cw = csv.DictWriter(f, fieldnames=["label", "series", "count"])
+                cw.writeheader()
+                for i, label in enumerate(ds["labels"]):
+                    for s in ds["series"]:
+                        cw.writerow({"label": label, "series": s["name"],
+                                     "count": s["values"][i]})
+            elif ds["kind"] == "line":
+                lw = csv.DictWriter(f, fieldnames=["date", "score"])
+                lw.writeheader()
+                for label, value in zip(ds["labels"],
+                                        ds["series"][0]["values"]):
+                    lw.writerow({"date": label, "score": value})
+            else:
+                bw = csv.DictWriter(f, fieldnames=["label", "count"])
+                bw.writeheader()
+                for label, value in zip(ds["labels"], ds["values"]):
+                    bw.writerow({"label": label, "count": value})
+
         if report_type == "vulnerability":
             if "summary" in sections:
                 w.writerow(["Summary"])
@@ -1149,6 +3720,12 @@ def _csv(path, ctx):
                 _findings_block(extended=True)
             else:
                 w.writerow(["No vulnerability findings in scope"])
+            if ctx.get("engine") and "engine_results" in sections:
+                w.writerow([])
+                _engine_block()
+            for _ck in ("chart_severity", "chart_cvss", "chart_source",
+                        "chart_hosts"):
+                _chart_block(_ck)
             if "recommendations" in sections:
                 w.writerow([])
                 w.writerow(["Recommendations"])
@@ -1179,6 +3756,8 @@ def _csv(path, ctx):
             if "changes" in sections:
                 w.writerow(["What changed since last time", ctx["prev_note"]])
                 w.writerow([])
+            for _ck in ("chart_severity", "chart_posture", "chart_changes"):
+                _chart_block(_ck)
             if "recommendations" in sections:
                 w.writerow(["Recommendations"])
                 for i, rec in enumerate(ctx["recommendations"], 1):
@@ -1194,16 +3773,239 @@ def _csv(path, ctx):
                 sw = csv.DictWriter(f, fieldnames=["service", "count", "hosts"])
                 sw.writeheader()
                 sw.writerows(ctx["services"])
+            for _ck in ("chart_services", "chart_ports", "chart_os"):
+                _chart_block(_ck)
+            if ctx.get("engine") and "engine_results" in sections:
+                w.writerow([])
+                _engine_block()
             return
 
         if report_type == "port-changes":
+            w.writerow(["Comparison", ctx["prev_note"]])
+            w.writerow([])
             if "port_changes" in sections or "changes" in sections:
                 _changes_block()
+            for _ck in ("chart_changes", "chart_trend"):
+                _chart_block(_ck)
             if "recommendations" in sections:
                 w.writerow([])
                 w.writerow(["Recommendations"])
                 for i, rec in enumerate(ctx["recommendations"], 1):
                     w.writerow([i, rec])
+            return
+
+        if report_type in ARP_TYPES:
+            # ARP reports (1.16.0): one block per section, one row per
+            # entry/change/conflict/source at junior tier, grouped rows
+            # at senior, counts only at executive (brief §3, §5.4).
+            # The CSV follows the PDF's grouping and sorting exactly —
+            # both read the same ctx["arp"] rows in the same order.
+            # An empty report still writes its header rows and zero
+            # data rows, so a consumer can tell empty from broken.
+            arp = ctx["arp"]
+            counts = ctx["arp_counts"]
+            junior = ctx["tier"] == "junior"
+            executive = ctx["tier"] == "executive"
+
+            def _arp_summary_block():
+                w.writerow(["Summary"])
+                if report_type == "arp-inventory":
+                    w.writerow(["hosts_known", counts["hosts_known"]])
+                    w.writerow(["macs_held", counts["macs_held"]])
+                    w.writerow(["devices_no_mac", counts["no_mac_devices"]])
+                    w.writerow(["unknown_vendors", counts["unknown_vendors"]])
+                    w.writerow(["stale_entries", counts["stale_entries"]])
+                    w.writerow(["sources_reporting", counts["sources_reporting"]])
+                    w.writerow(["sources_total", counts["sources_total"]])
+                elif report_type == "arp-changes":
+                    w.writerow(["new_hosts", counts["new_hosts"]])
+                    w.writerow(["macs_changed", counts["macs_changed"]])
+                    w.writerow(["went_stale", counts["went_stale"]])
+                elif report_type == "arp-conflicts":
+                    w.writerow(["conflicts_pending", counts["conflicts_pending"]])
+                    w.writerow(["conflicts_resolved", counts["conflicts_resolved"]])
+                elif report_type == "arp-sources":
+                    w.writerow(["sources_total", counts["sources_total"]])
+                    w.writerow(["sources_reporting", counts["sources_reporting"]])
+                    w.writerow(["sources_failing", counts["sources_failing"]])
+                if arp.get("empty_state"):
+                    w.writerow(["note", arp["empty_state"]])
+
+            def _arp_recs():
+                if "recommendations" in sections:
+                    w.writerow([])
+                    w.writerow(["Recommendations"])
+                    for i, rec in enumerate(ctx["recommendations"], 1):
+                        w.writerow([i, rec])
+
+            if "summary" in sections:
+                _arp_summary_block()
+            if executive:
+                # Executive tier: counts + plain-language attention
+                # lines only — no IP, MAC or hostname anywhere.
+                w.writerow([])
+                w.writerow(["What needs attention"])
+                for line in _arp_attention_lines(arp, report_type):
+                    w.writerow([line])
+                for _ck in ("chart_vendors", "chart_arp_changes"):
+                    _chart_block(_ck)
+                _arp_recs()
+                return
+            if report_type == "arp-inventory":
+                if arp.get("no_mac_only"):
+                    w.writerow([])
+                    w.writerow(["Devices without a MAC"])
+                    dw = csv.DictWriter(f, fieldnames=["ip", "hostname"])
+                    dw.writeheader()
+                    dw.writerows([{k: d[k] for k in ("ip", "hostname")}
+                                  for d in arp["no_mac_devices"]])
+                else:
+                    if "arp_entries" in sections:
+                        w.writerow([])
+                        w.writerow(["ARP entries"])
+                        ew = csv.DictWriter(f, fieldnames=[
+                            "ip", "mac", "vendor", "source", "interface",
+                            "hostname", "first_seen", "last_seen",
+                            "conflict_status", "stale"])
+                        ew.writeheader()
+                        for r in arp["entries"]:
+                            ew.writerow({
+                                "ip": r["ip"], "mac": r["mac"],
+                                "vendor": r["vendor"],
+                                "source": r["source_name"],
+                                "interface": r["interface"],
+                                "hostname": r["hostname"],
+                                "first_seen": r["first_seen"].isoformat()
+                                if r["first_seen"] else "",
+                                "last_seen": r["last_seen"].isoformat()
+                                if r["last_seen"] else "",
+                                "conflict_status": r["conflict_status"],
+                                "stale": "yes" if r.get("stale") else "no"})
+                    if "arp_vendors" in sections:
+                        w.writerow([])
+                        w.writerow(["Vendors"])
+                        vw = csv.DictWriter(f, fieldnames=["vendor", "count"])
+                        vw.writeheader()
+                        vw.writerows(arp["vendors"])
+                    # "Devices without a MAC": junior lists every one;
+                    # senior gets the count (brief §3).
+                    w.writerow([])
+                    w.writerow(["Devices without a MAC"])
+                    if junior:
+                        dw = csv.DictWriter(f, fieldnames=["ip", "hostname"])
+                        dw.writeheader()
+                        dw.writerows([{k: d[k] for k in ("ip", "hostname")}
+                                      for d in arp["no_mac_devices"]])
+                    else:
+                        w.writerow(["count", len(arp["no_mac_devices"])])
+                for _ck in ("chart_vendors", "chart_arp_sources",
+                            "chart_interfaces"):
+                    _chart_block(_ck)
+            elif report_type == "arp-changes":
+                if "arp_changes" in sections:
+                    w.writerow([])
+                    w.writerow(["ARP changes"])
+                    cw = csv.DictWriter(f, fieldnames=[
+                        "kind", "seen_at", "ip", "old_mac", "new_mac",
+                        "source", "decision"])
+                    cw.writeheader()
+                    for c in arp["changes"]:
+                        cw.writerow({
+                            "kind": c["kind"],
+                            "seen_at": c["seen_at"].isoformat()
+                            if c.get("seen_at") else "",
+                            "ip": c["ip"], "old_mac": c["old_mac"],
+                            "new_mac": c["new_mac"],
+                            "source": c["source_name"],
+                            "decision": c["decision"] or ""})
+                    w.writerow([])
+                    w.writerow(["Changes per day"])
+                    dw = csv.DictWriter(f, fieldnames=["date", "new", "changed", "stale"])
+                    dw.writeheader()
+                    dw.writerows(arp["daily_counts"])
+                for _ck in ("chart_arp_changes", "chart_arp_change_sources"):
+                    _chart_block(_ck)
+            elif report_type == "arp-conflicts":
+                if "arp_conflicts" in sections:
+                    w.writerow([])
+                    w.writerow(["Conflicts"])
+                    cw = csv.DictWriter(f, fieldnames=[
+                        "ip", "stored_mac", "stored_origin", "new_mac",
+                        "source", "first_seen"])
+                    cw.writeheader()
+                    for r in arp["conflicts"]:
+                        cw.writerow({
+                            "ip": r["ip"],
+                            "stored_mac": r["stored_mac"] or ARP_NO_MAC,
+                            "stored_origin": r["stored_origin"],
+                            "new_mac": r["new_mac"],
+                            "source": r["source_name"],
+                            "first_seen": r["first_seen"].isoformat()
+                            if r["first_seen"] else ""})
+                    # Resolved history: junior always; senior when the
+                    # queue itself is empty (brief §7, same as the PDF).
+                    if junior or not arp["conflicts"]:
+                        w.writerow([])
+                        w.writerow(["Resolved history"])
+                        rw = csv.DictWriter(f, fieldnames=[
+                            "ip", "decision", "old_mac", "new_mac",
+                            "source", "resolved_at"])
+                        rw.writeheader()
+                        for h in arp["resolved"]:
+                            rw.writerow({
+                                "ip": h["ip"], "decision": h["decision"],
+                                "old_mac": h["old_mac"],
+                                "new_mac": h["new_mac"],
+                                "source": h.get("source_name") or "not recorded",
+                                "resolved_at": h["resolved_at"].isoformat()
+                                if h.get("resolved_at") else ""})
+                for _ck in ("chart_conflicts", "chart_age"):
+                    _chart_block(_ck)
+            elif report_type == "arp-sources":
+                if "arp_sources" in sections:
+                    w.writerow([])
+                    w.writerow(["Sources"])
+                    sw = csv.DictWriter(f, fieldnames=[
+                        "name", "kind", "method", "host", "enabled", "status",
+                        "last_sync_at", "last_sync_rows", "failed_last_10",
+                        "entries", "interfaces"])
+                    sw.writeheader()
+                    for s in arp["source_rows"]:
+                        sw.writerow({
+                            "name": s["name"], "kind": s["kind_label"],
+                            "method": s["method"], "host": s["host"],
+                            "enabled": "yes" if s["enabled"] else "no",
+                            "status": s["last_sync_status"],
+                            "last_sync_at": s["last_sync_at"].isoformat()
+                            if s["last_sync_at"] else "",
+                            "last_sync_rows": s["last_sync_rows"],
+                            "failed_last_10": s["failed_last_10"],
+                            "entries": s["entries_count"],
+                            "interfaces": ", ".join(s["interfaces"])})
+                    if junior:
+                        w.writerow([])
+                        w.writerow(["Sync runs"])
+                        rw = csv.DictWriter(f, fieldnames=[
+                            "source", "started_at", "status", "rows_seen",
+                            "rows_new_mac", "rows_updated", "rows_conflicted",
+                            "rows_skipped", "error"])
+                        rw.writeheader()
+                        for s in arp["source_rows"]:
+                            for r in s.get("runs") or []:
+                                rw.writerow({
+                                    "source": s["name"],
+                                    "started_at": r["started_at"].isoformat()
+                                    if r["started_at"] else "",
+                                    "status": r["status"],
+                                    "rows_seen": r["rows_seen"],
+                                    "rows_new_mac": r["rows_new_mac"],
+                                    "rows_updated": r["rows_updated"],
+                                    "rows_conflicted": r["rows_conflicted"],
+                                    "rows_skipped": r["rows_skipped"],
+                                    "error": r["error"]})
+                for _ck in ("chart_arp_sources", "chart_runs"):
+                    _chart_block(_ck)
+            _arp_recs()
             return
 
         # inventory / scan (default): devices, then ports/services when
@@ -1219,12 +4021,19 @@ def _csv(path, ctx):
             sw = csv.DictWriter(f, fieldnames=["service", "count", "hosts"])
             sw.writeheader()
             sw.writerows(ctx["services"])
+        if ctx.get("engine") and "engine_results" in sections:
+            w.writerow([])
+            _engine_block()
         if "vulnerabilities" in sections and ctx["findings"]:
             w.writerow([])
             _findings_block()
         if "port_changes" in sections and ctx["changes"]:
             w.writerow([])
             _changes_block()
+        for _ck in ("chart_severity", "chart_posture", "chart_os",
+                    "chart_class", "chart_services", "chart_outcome",
+                    "chart_ports"):
+            _chart_block(_ck)
         if "recommendations" in sections:
             w.writerow([])
             w.writerow(["Recommendations"])

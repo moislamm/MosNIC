@@ -488,17 +488,21 @@ def test_stage_rejects_unconfirmed_prove_before_any_msf_call(client):
         db.close()
 
 
-def test_stage_rejects_out_of_allowlist_before_any_msf_call(client):
+def test_stage_accepts_public_target_and_calls_msf(client):
+    # Public scope checks were removed 2026-11-29: a public target no
+    # longer raises before any msf call — the stage runs in check mode
+    # against the fake framework exactly as for a LAN target.
     db = SessionLocal()
     try:
         scan = _make_scan(db, mode="check", targets=("8.8.8.8",))
         fake = FakeMsfRpc()
-        with pytest.raises(TargetValidationError):
-            run_metasploit_stage(db, scan, [{"ip": "8.8.8.8", "ports": [
-                {"port": 445, "protocol": "tcp", "state": "open",
-                 "service": "microsoft-ds"}]}], client=fake)
-        assert fake.logins == 0, "no msf call for an out-of-allowlist target"
-        assert fake.writes == []
+        out = run_metasploit_stage(db, scan, [{"ip": "8.8.8.8", "ports": [
+            {"port": 445, "protocol": "tcp", "state": "open",
+             "service": "microsoft-ds"}]}], client=fake)
+        assert fake.logins == 1, "framework must be contacted for a public target now"
+        assert out["modules_run"] == 2, out  # ms17_010 + smb_version
+        assert out["findings"] == 2, out
+        assert out["errors"] == []
     finally:
         db.close()
 

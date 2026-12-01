@@ -26,9 +26,13 @@
 #   5. Detects the host `docker` group id and writes it to .env as
 #      DOCKER_GROUP_ID (the backend needs it for read-only Docker
 #      socket access on the Health page).
-#   6. Warns about any MosNIC host port already in use, naming the
+#   6. Generates a self-signed TLS certificate (nginx/certs/) if none
+#      exists, so nginx HTTPS works on first boot; an existing pair is
+#      never overwritten (the user may have replaced it with their own
+#      certificate).
+#   7. Warns about any MosNIC host port already in use, naming the
 #      port and the .env variable that overrides it.
-#   7. Validates the compose file, builds and starts all services,
+#   8. Validates the compose file, builds and starts all services,
 #      waits for postgres + backend to report healthy, prints
 #      `docker compose ps`, then prints the web URL, the setup
 #      wizard URL, the API docs URL and the next steps.
@@ -268,6 +272,26 @@ else
   info "DOCKER_GROUP_ID is already set in .env — leaving it untouched."
 fi
 
+# ------------------------------------------------- TLS certificate
+# nginx serves HTTPS (port 8443) with a self-signed certificate; the
+# certs volume is mounted read-only into nginx, so the files must
+# exist before `docker compose up` or nginx fails to start. Generate
+# them on first run only — never overwrite an existing pair, so a
+# user-supplied certificate survives re-runs of this installer.
+banner "TLS certificate (self-signed, for nginx HTTPS)"
+if [[ ! -f nginx/certs/fullchain.pem || ! -f nginx/certs/privkey.pem ]]; then
+  mkdir -p nginx/certs
+  openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
+    -keyout nginx/certs/privkey.pem -out nginx/certs/fullchain.pem \
+    -subj "/CN=mosnic.local" \
+    -addext "subjectAltName=DNS:mosnic.local,IP:127.0.0.1" >/dev/null 2>&1
+  info "Generated a self-signed certificate (nginx/certs/, CN=mosnic.local)."
+  info "Your browser will warn about it on first visit — that is expected;"
+  info "accept it once (Firefox: Advanced -> Accept the Risk and Continue)."
+else
+  info "TLS certificate already exists — leaving it untouched."
+fi
+
 # ------------------------------------------------------------ port check
 banner "Port check"
 # Map each MosNIC host port to the .env variable that overrides it.
@@ -373,6 +397,8 @@ fi
 
 banner "MosNIC is up"
 info "Web UI:      http://${HOST_IP}:${HTTP_PORT}/"
+info "Web UI (HTTPS, self-signed certificate — accept the browser warning once):"
+info "             https://${HOST_IP}:${HTTPS_PORT}/"
 info "Setup wizard (create the admin account — there is no default password):"
 info "             http://${HOST_IP}:${HTTP_PORT}/setup"
 info "API docs:    http://${HOST_IP}:${HTTP_PORT}/docs"

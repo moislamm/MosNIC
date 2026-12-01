@@ -68,10 +68,26 @@ def test_dashboard_stats_shape(client, auth_headers):
         assert k in r.json()
 
 
-def test_scan_create_rejects_public_target(client, auth_headers):
+def test_scan_create_accepts_public_target(client, auth_headers):
+    # Public scope checks were removed 2026-11-29: a public target is
+    # accepted like any other — no toggle, no confirmation, any role
+    # that may create scans (junior holds scans.create by default).
     r = client.post("/api/v1/scans", json={"targets": ["8.8.8.8"], "scan_type": "standard"},
                     headers=auth_headers)
-    assert r.status_code == 400, r.text
+    assert r.status_code == 201, r.text
+    assert r.json()["status"] == "pending"
+    r = client.post("/api/v1/users",
+                    json={"username": "junior-pub", "email": "jp@example.com",
+                          "password": "Str0ngPass!", "role": "junior"},
+                    headers=auth_headers)
+    assert r.status_code == 201, r.text
+    r = client.post("/api/v1/auth/login",
+                    data={"username": "junior-pub", "password": "Str0ngPass!"})
+    assert r.status_code == 200, r.text
+    junior = {"Authorization": f"Bearer {r.json()['access_token']}"}
+    r = client.post("/api/v1/scans", json={"targets": ["8.8.8.8"], "scan_type": "quick"},
+                    headers=junior)
+    assert r.status_code == 201, r.text
 
 
 def test_scan_create_and_get(client, auth_headers):

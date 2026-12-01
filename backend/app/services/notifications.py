@@ -236,4 +236,13 @@ def deliver_event_notifications(db, event: str, payload: dict,
         dispatch_webhooks(db, event, payload)
     except Exception as e:
         logger.warning("Webhook dispatch failed for %s: %s", event, e)
+    # 1.12.0 syslog / SIEM: the same fan-out point, the same
+    # best-effort contract — the event channel (brief §1.1). A
+    # syslog failure is logged in services/syslog and never fails
+    # the notification delivery (or the scan that raised it).
+    try:
+        from .syslog import dispatch_syslog
+        dispatch_syslog(db, event, payload, channel="events")
+    except Exception as e:
+        logger.warning("Syslog dispatch failed for %s: %s", event, e)
     return {"delivered": delivered, "event": event}

@@ -355,13 +355,25 @@ def test_stage_critical_for_root_ssh_and_never_fails_on_untestable(db, monkeypat
         session.close()
 
 
-def test_stage_fails_loudly_on_out_of_allowlist_target(db):
+def test_stage_accepts_public_target(db, monkeypatch):
+    # Public scope checks were removed 2026-11-29: a public target no
+    # longer raises before any login attempt — the stage runs. The
+    # credential check itself is faked (no real network in tests).
+    calls = []
+
+    def fake_check(host, port, service, use_tls=None):
+        calls.append((host, port, service))
+        return {"outcome": "not_testable", "reason": "fake: no network in tests"}
+
+    monkeypatch.setattr(dc, "check_service", fake_check)
     session = SessionLocal()
     try:
         scan = _seed_scan(session)
-        with pytest.raises(Exception):
-            run_default_creds_stage(session, scan, [{"ip": "8.8.8.8", "ports": [
-                {"port": 22, "protocol": "tcp", "state": "open", "service": "ssh"}]}])
+        out = run_default_creds_stage(session, scan, [{"ip": "8.8.8.8", "ports": [
+            {"port": 22, "protocol": "tcp", "state": "open", "service": "ssh"}]}])
+        assert calls == [("8.8.8.8", 22, "ssh")], "stage must reach the check for a public target"
+        assert out["targets"] == 1 and out["not_testable"] == 1, out
+        assert out["findings"] == 0
     finally:
         session.close()
 

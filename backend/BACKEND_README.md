@@ -1,4 +1,4 @@
-# MosNIC Backend — Nmap Network Intelligence Centre
+# MosNIC Backend — Mo's Network Intelligence Centre
 
 FastAPI + SQLAlchemy 2.x + Celery + Redis. Python 3.12.
 **No frontend, docker-compose, nginx or scripts here** — other agents own those.
@@ -67,7 +67,7 @@ service/OS change).
 ## Worker / Scheduler (`../worker/`, `../scheduler/`)
 - `worker/celery_app.py` — Celery app, queues `scans` / `reports` / `notifications`;
   tasks are imported there so Beat registers them (unregistered periodic
-  tasks are silently discarded — a lesson from an earlier project).
+  tasks are silently discarded — another service lesson).
 - Tasks: `run_scan`, `run_scheduled_scan`, `generate_report`, `send_notification`,
   `check_schedules` (Beat, every 60 s).
 - `scheduler/scheduler.py` — DB-driven due-schedule checker; advances

@@ -4,6 +4,8 @@ Accepted keys (PUT rejects anything else with a clear 400, so the UI
 cannot silently write dead keys):
   max_concurrent_scans    int 1-20 (default "3")
   scan_retention_days     int 1-3650 (default "90")
+  arp_runs_keep_last      int 0-100 (default "5") — ARP sync runs kept
+                          per source, newest first; 0 keeps every run
   allowed_target_networks comma-separated list of scope entries, e.g.
                           "127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
                           (default: the 4 RFC1918 + loopback networks;
@@ -29,7 +31,8 @@ cannot silently write dead keys):
                           separated, e.g. "corp.example" (default "" = use
                           the system's search domains from
                           /etc/resolv.conf — live 2026-11-28 the backend
-                          container already has "corp.example" and resolves webserver.corp.example, so
+                          container already has "vpn.example
+                          corp.example" and resolves webserver.corp.example, so
                           this is normally left empty)
   dns_server              DNS server for name-target lookups, a single
                           IP (default "" = the system resolver). Only
@@ -86,16 +89,35 @@ cannot silently write dead keys):
                           enabled, e.g. '["superadmin"]' (default "[]";
                           nobody is forced into TOTP by default)
   netbox_url              NetBox base URL, e.g.
-                          "http://netbox.example.com:8000" (default "")
-  netbox_token            NetBox API token (read access to devices) —
-                          NEVER returned by GET; a stored token is shown
-                          as "********" and PUT only overwrites it with
-                          a non-empty, non-masked value (same convention
-                          as smtp_password / radius_secret). The global
-                          netbox_url/netbox_token rows are the SYSTEM
-                          DEFAULT (Alembic 0025): a user who connects
-                          their own NetBox in My settings overrides
-                          them; a user who never does keeps using these.
+                          "http://192.168.1.17:8000" (default "")
+  netbox_token            NetBox API token (read access to devices and
+                          IPAM) — NEVER returned by GET; a stored token
+                          is shown as "********" and PUT only overwrites
+                          it with a non-empty, non-masked value (same
+                          convention as smtp_password / radius_secret).
+                          The global netbox_url/netbox_token rows are
+                          the SYSTEM DEFAULT (Alembic 0025): a user who
+                          connects their own NetBox in My settings
+                          overrides them; a user who never does keeps
+                          using these.
+  netbox_lookup_enabled   true/false (default "true") — the global
+                          kill-switch for the IPAM lookup tab (1.11.0).
+                          When false, the Lookup tab hides and
+                          POST /netbox/lookup returns 403.
+  syslog_enabled          true/false (default "false") — the global
+                          kill-switch for syslog / SIEM streaming
+                          (1.12.0). When false (the default) no
+                          destination receives anything.
+  syslog_hostname         The hostname the SIEM sees in every message
+                          (default "mosnic") — e.g. mosnic or
+                          server-01. Never the Docker container id.
+  syslog_pen              Optional IANA PEN (digits only, default "")
+                          for RFC 5424 structured data. Empty = no SD;
+                          the 5424 envelope carries a JSON MSG instead.
+                          MosNIC has no PEN and must not apply for one.
+  syslog_max_queued       Per-destination queue cap (default 10000):
+                          over the cap new messages are dropped with a
+                          syslog_queue_overflow audit row.
   telegram_bot_token      The Telegram bot token — SYSTEM-level,
                           superadmin-only. NEVER returned by GET; a
                           stored token is shown as "********" and PUT
@@ -153,6 +175,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ...database import get_db
+from ...engines import ENGINE_SETTINGS
 from ...models import Role, Setting, User
 from ...permissions import (
     BASE_ROLES, LEGACY_ROLE_MAP, canonical_role_name, require_permission,
@@ -200,9 +223,12 @@ DEFAULT_SETTINGS = {
     "watchlist_last_error": "",
     "watchlist_last_targets": "[]",
     "scan_retention_days": "90",
+    # ARP sync runs retention (1.17.11, arp-sync-controls-brief.md
+    # §3): sync runs kept per source, newest first. 0 = keep all.
+    "arp_runs_keep_last": "5",
     "notifications_enabled": "true",
     "rogue_alerts_enabled": "true",
-    # Email / SMTP. Default provider is Yahoo:
+    # Email / SMTP. Default provider is Yahoo (the user's mailbox):
     # smtp.mail.yahoo.com:587 STARTTLS.
     # The user only has to enter the Yahoo
     # app password (generated in Yahoo Account Security → App passwords)
@@ -235,13 +261,31 @@ DEFAULT_SETTINGS = {
     "auto_classification_mode": "suggest",
     # NetBox integration (read-only device browser): base URL of the
     # user's own NetBox instance and an API token with read access to
-    # devices. Empty = not configured. The token is masked on GET and
+    # devices and IPAM. Empty = not configured. The token is masked on GET and
     # only ever sent server-side from the backend to NetBox.
     # These global rows are the SYSTEM DEFAULT (Alembic 0025): a user
     # who connects their own NetBox in My settings overrides them;
     # a user who never does keeps using these.
     "netbox_url": "",
     "netbox_token": "",
+    # IPAM lookup kill-switch (1.11.0): the global off-switch for the
+    # NetBox IPAM lookup tab (POST /netbox/lookup). Default on. When
+    # off, the Lookup tab hides and the endpoint returns 403. It is
+    # global, not per-user, because it is an off-switch for the
+    # feature, not a connection setting.
+    "netbox_lookup_enabled": "true",
+    # Syslog / SIEM streaming (1.12.0): global off-switch (default
+    # off — nothing is sent until the user turns it on), the hostname
+    # the SIEM sees, an optional IANA PEN for RFC 5424 structured
+    # data (empty = no SD, the 5424 envelope carries a JSON MSG
+    # instead — MosNIC has no PEN and must not apply for one), and
+    # the per-destination queue cap (default 10,000 pending
+    # messages; over the cap new messages are dropped with a
+    # syslog_queue_overflow audit row).
+    "syslog_enabled": "false",
+    "syslog_hostname": "mosnic",
+    "syslog_pen": "",
+    "syslog_max_queued": "10000",
     # Telegram bot token (Alembic 0025): SYSTEM-level, superadmin-only.
     # The token identifies the bot itself, so it is shared by every
     # user's Telegram alerts — each user supplies only their own
@@ -275,6 +319,14 @@ DEFAULT_SETTINGS = {
     # NVD_API_KEY env var is the fallback when no row is stored.
     # No key is ever signed up for on the user's behalf.
     "nvd_api_key": "",
+    # 1.10.0 engines (backend/app/engines.py ENGINE_SETTINGS): one
+    # toggle per engine, default OFF, plus each engine's defaults.
+    # NO cap settings anywhere (user instruction): masscan_default_rate
+    # and zmap_default_rate are pre-fills only, with no upper bound;
+    # masscan_timeout_seconds / zmap_timeout_seconds / zmap_max_runtime_seconds
+    # are 0 (no limit) by default, with no upper bound when set.
+    # snmp_communities is a masked secret (never returned by GET).
+    **{k: v for spec in ENGINE_SETTINGS.values() for k, v in spec.items()},
 }
 
 
@@ -309,6 +361,16 @@ def _validate(key: str, value, db: Session | None = None,
             raise HTTPException(status_code=400, detail="scan_retention_days must be an integer")
         if not 1 <= n <= 3650:
             raise HTTPException(status_code=400, detail="scan_retention_days must be between 1 and 3650")
+        return str(n)
+    if key == "arp_runs_keep_last":
+        # 1.17.11 (arp-sync-controls-brief.md §3.1): sync runs kept
+        # per source, newest first; 0 keeps every run (retention off).
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="arp_runs_keep_last must be an integer")
+        if not 0 <= n <= 100:
+            raise HTTPException(status_code=400, detail="arp_runs_keep_last must be between 0 and 100")
         return str(n)
     if key == "allowed_target_networks":
         # Any target form (CIDR / IP / IP range / hostname / PQDN /
@@ -346,6 +408,50 @@ def _validate(key: str, value, db: Session | None = None,
         if str(value).lower() in ("true", "false"):
             return str(value).lower()
         raise HTTPException(status_code=400, detail="allow_public_targets must be true or false")
+    if key == "netbox_lookup_enabled":
+        # The IPAM lookup kill-switch (1.11.0): same boolean shape as
+        # allow_public_targets.
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if str(value).lower() in ("true", "false"):
+            return str(value).lower()
+        raise HTTPException(status_code=400, detail="netbox_lookup_enabled must be true or false")
+    if key == "syslog_enabled":
+        # The syslog / SIEM kill-switch (1.12.0): same boolean shape.
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if str(value).lower() in ("true", "false"):
+            return str(value).lower()
+        raise HTTPException(status_code=400, detail="syslog_enabled must be true or false")
+    if key == "syslog_hostname":
+        # The name the SIEM sees: a plain hostname (letters, digits,
+        # hyphens, dots), 1-253 chars. Empty = the default "mosnic".
+        v = str(value or "").strip()
+        if not v:
+            return "mosnic"
+        if len(v) > 253 or not re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?", v):
+            raise HTTPException(status_code=400,
+                                detail="syslog_hostname must be a valid hostname")
+        return v
+    if key == "syslog_pen":
+        # Optional IANA PEN for RFC 5424 structured data: digits
+        # only, empty = no SD (the 5424 envelope carries a JSON MSG
+        # instead). MosNIC has no PEN; the user supplies their own.
+        v = str(value or "").strip()
+        if v and not v.isdigit():
+            raise HTTPException(status_code=400,
+                                detail="syslog_pen must be digits only (an IANA PEN), or empty")
+        return v
+    if key == "syslog_max_queued":
+        # Per-destination queue cap: a positive integer, no upper
+        # bound (user instruction: no limits).
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="syslog_max_queued must be an integer")
+        if n < 1:
+            raise HTTPException(status_code=400, detail="syslog_max_queued must be at least 1")
+        return str(n)
     if key == "max_scan_hosts":
         try:
             n = int(value)
@@ -498,7 +604,12 @@ def _validate(key: str, value, db: Session | None = None,
             from email_validator import validate_email
             validate_email(addr, check_deliverability=False)
         except ImportError:
-            import re
+            # `re` is the module-level import (line 150): do NOT import
+            # it here — a local `import re` makes `re` a local of this
+            # whole function, so every other `re.fullmatch` in _validate
+            # (dns_search_domain, harvester_default_sources, nikto_tuning)
+            # raised NameError/UnboundLocalError and the global Settings
+            # save 500'd (1.10.1).
             if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", addr):
                 raise HTTPException(status_code=400, detail="smtp_from must be a valid email address")
         except Exception:
@@ -679,6 +790,249 @@ def _validate(key: str, value, db: Session | None = None,
             return validate_branding_value(key, value)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
+    # --- 1.10.0 engine settings (backend/app/engines.py) -------------
+    if key.endswith("_enabled") and key[:-len("_enabled")] in ENGINE_SETTINGS:
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if str(value).lower() in ("true", "false"):
+            return str(value).lower()
+        raise HTTPException(status_code=400, detail=f"{key} must be true or false")
+    if key == "harvester_default_sources":
+        raw = str(value or "").strip()
+        if not raw:
+            raise HTTPException(status_code=400, detail="harvester_default_sources must not be empty")
+        parts = [p.strip().lower() for p in raw.split(",") if p.strip()]
+        if not parts or any(not re.fullmatch(r"[a-z0-9-]+", p) for p in parts):
+            raise HTTPException(status_code=400, detail="harvester_default_sources must be a comma-separated list of source names")
+        return ",".join(parts)
+    if key == "harvester_limit_per_source":
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="harvester_limit_per_source must be an integer")
+        if not 1 <= n <= 5000:
+            raise HTTPException(status_code=400, detail="harvester_limit_per_source must be between 1 and 5000")
+        return str(n)
+    if key == "harvester_timeout_seconds":
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="harvester_timeout_seconds must be an integer")
+        if not 60 <= n <= 7200:
+            raise HTTPException(status_code=400, detail="harvester_timeout_seconds must be between 60 and 7200")
+        return str(n)
+    if key == "harvester_dns_lookup":
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if str(value).lower() in ("true", "false"):
+            return str(value).lower()
+        raise HTTPException(status_code=400, detail="harvester_dns_lookup must be true or false")
+    if key in ("masscan_default_rate", "zmap_default_rate"):
+        # Positive number only — NO upper bound (user instruction).
+        try:
+            f = float(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"{key} must be a number")
+        if f <= 0:
+            raise HTTPException(status_code=400, detail=f"{key} must be a positive number")
+        return str(value).strip()
+    if key in ("masscan_timeout_seconds", "zmap_timeout_seconds"):
+        # 1.10.1 item 7: whole seconds, 0 = NO timeout (the default).
+        # No upper bound (user instruction — no limits): a set value
+        # is honoured exactly, however large.
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"{key} must be an integer")
+        if n < 0:
+            raise HTTPException(status_code=400, detail=f"{key} must be 0 (no timeout) or a positive number of seconds")
+        return str(n)
+    if key == "amass_timeout_minutes":
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="amass_timeout_minutes must be an integer")
+        if not 1 <= n <= 1440:
+            raise HTTPException(status_code=400, detail="amass_timeout_minutes must be between 1 and 1440")
+        return str(n)
+    if key in ("amass_passive", "amass_brute", "amass_active",
+               "ffuf_auto_calibrate"):
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if str(value).lower() in ("true", "false"):
+            return str(value).lower()
+        raise HTTPException(status_code=400, detail=f"{key} must be true or false")
+    if key == "whatweb_aggression":
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="whatweb_aggression must be an integer")
+        if n not in (1, 2, 3, 4):
+            raise HTTPException(status_code=400, detail="whatweb_aggression must be 1, 2, 3 or 4")
+        return str(n)
+    if key == "nikto_tuning":
+        tuning = str(value or "").strip().lower()
+        if tuning and not re.fullmatch(r"[0-9abx]+", tuning):
+            raise HTTPException(status_code=400, detail="nikto_tuning must be tuning categories (0-9, a, b, x)")
+        return tuning
+    if key == "nikto_timeout_seconds":
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="nikto_timeout_seconds must be an integer")
+        if not 1 <= n <= 120:
+            raise HTTPException(status_code=400, detail="nikto_timeout_seconds must be between 1 and 120")
+        return str(n)
+    if key in ("gobuster_threads", "ffuf_threads"):
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"{key} must be an integer")
+        if n < 1:
+            raise HTTPException(status_code=400, detail=f"{key} must be at least 1")
+        return str(n)
+    if key in ("gobuster_wordlist", "ffuf_wordlist"):
+        name = str(value or "").strip()
+        if len(name) > 255 or "/" in name or "\\" in name:
+            raise HTTPException(status_code=400, detail=f"{key} must be a plain wordlist filename")
+        return name
+    # --- 1.14.0 engine pack (Prowler, massdns, subfinder) ------------
+    if key == "prowler_default_severity":
+        sev = str(value or "").strip().lower()
+        if sev and sev not in ("critical", "high", "medium", "low", "informational"):
+            raise HTTPException(
+                status_code=400,
+                detail="prowler_default_severity must be empty (all) or one of "
+                       "critical, high, medium, low, informational")
+        return sev
+    if key == "prowler_providers":
+        raw = str(value or "").strip().lower()
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        if not parts or any(p not in ("aws", "azure", "gcp") for p in parts):
+            raise HTTPException(
+                status_code=400,
+                detail="prowler_providers must be a comma-separated list of aws, azure, gcp")
+        return ",".join(sorted(set(parts)))
+    if key in ("prowler_timeout_seconds", "massdns_timeout_seconds",
+               "subfinder_timeout_seconds"):
+        # 0 = NO timeout (the 1.10.1 rule). No upper bound (user
+        # instruction — no limits): a set value is honoured exactly.
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"{key} must be an integer")
+        if n < 0:
+            raise HTTPException(status_code=400, detail=f"{key} must be 0 (no timeout) or a positive number of seconds")
+        return str(n)
+    if key == "massdns_resolvers":
+        mode = str(value or "").strip().lower()
+        if mode not in ("system", "public", "custom"):
+            raise HTTPException(status_code=400, detail="massdns_resolvers must be system, public or custom")
+        return mode
+    if key == "massdns_custom_resolvers":
+        import ipaddress
+        lines = [ln.strip() for ln in str(value or "").splitlines() if ln.strip()]
+        for ln in lines:
+            try:
+                ipaddress.ip_address(ln)
+            except ValueError:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"massdns_custom_resolvers must be one IP per line — {ln!r} is not an IP")
+        return "\n".join(lines)
+    if key == "massdns_record_types":
+        raw = str(value or "").strip().upper()
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        allowed = {"A", "AAAA", "CNAME", "MX", "TXT", "NS"}
+        if not parts or any(p not in allowed for p in parts):
+            raise HTTPException(
+                status_code=400,
+                detail="massdns_record_types must be a comma-separated list of A, AAAA, CNAME, MX, TXT, NS")
+        return ",".join(sorted(set(parts)))
+    if key == "massdns_retries":
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="massdns_retries must be an integer")
+        if n < 0:
+            raise HTTPException(status_code=400, detail="massdns_retries must be 0 or more")
+        return str(n)
+    if key in ("subfinder_all", "subfinder_recursive"):
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if str(value).lower() in ("true", "false"):
+            return str(value).lower()
+        raise HTTPException(status_code=400, detail=f"{key} must be true or false")
+    if key == "subfinder_sources":
+        from scanner.subfinder_runner import KNOWN_SOURCES
+        raw = str(value or "").strip().lower()
+        if not raw:
+            return ""
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        unknown = sorted(set(parts) - KNOWN_SOURCES)
+        if unknown:
+            raise HTTPException(status_code=400, detail=f"unknown subfinder source(s): {', '.join(unknown)}")
+        return ",".join(sorted(set(parts)))
+    if key == "ffuf_match_codes":
+        raw = str(value or "").strip()
+        if not raw:
+            raise HTTPException(status_code=400, detail="ffuf_match_codes must not be empty")
+        for part in raw.split(","):
+            part = part.strip()
+            if "-" in part:
+                a, b = part.split("-", 1)
+                if not (a.strip().isdigit() and b.strip().isdigit()):
+                    raise HTTPException(status_code=400, detail="ffuf_match_codes must be status codes or ranges")
+            elif not part.isdigit():
+                raise HTTPException(status_code=400, detail="ffuf_match_codes must be status codes or ranges")
+        return raw
+    if key == "snmp_version":
+        if str(value).strip() not in ("1", "2c", "3"):
+            raise HTTPException(status_code=400, detail="snmp_version must be 1, 2c or 3")
+        return str(value).strip()
+    if key == "snmp_timeout_seconds":
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="snmp_timeout_seconds must be an integer")
+        if not 1 <= n <= 60:
+            raise HTTPException(status_code=400, detail="snmp_timeout_seconds must be between 1 and 60")
+        return str(n)
+    if key == "snmp_retries":
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="snmp_retries must be an integer")
+        if not 0 <= n <= 10:
+            raise HTTPException(status_code=400, detail="snmp_retries must be between 0 and 10")
+        return str(n)
+    if key == "snmp_communities":
+        # Masked secret (same convention as snmp_community): any
+        # string up to 2000 chars, including "" (keep) and "********"
+        # (keep stored) — the store/keep decision is in update_settings.
+        text = str(value or "")
+        if len(text) > 2000:
+            raise HTTPException(status_code=400, detail="snmp_communities is too long")
+        return text
+    if key == "zmap_max_runtime_seconds":
+        # 1.10.1 item 7: 0 = NO ZMap-side -t cap (the default — the
+        # old default of 300 stopped long low-rate runs after 5
+        # minutes). No upper bound (user instruction).
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="zmap_max_runtime_seconds must be an integer")
+        if n < 0:
+            raise HTTPException(status_code=400, detail="zmap_max_runtime_seconds must be 0 (no limit) or a positive number of seconds")
+        return str(n)
+    if key == "zmap_cooldown_seconds":
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="zmap_cooldown_seconds must be an integer")
+        if not 0 <= n <= 300:
+            raise HTTPException(status_code=400, detail="zmap_cooldown_seconds must be between 0 and 300")
+        return str(n)
     raise HTTPException(status_code=400, detail=f"Unknown setting: {key!r}")
 
 
@@ -727,6 +1081,9 @@ def get_settings_api(db: Session = Depends(get_db), user: User = Depends(require
     # is shown masked, sending the mask back keeps it unchanged.
     _nvd_row = next((r for r in rows if r.key == "nvd_api_key"), None)
     out["nvd_api_key"] = MASKED_SECRET if (_nvd_row and _nvd_row.value) else ""
+    # 1.10.0 SNMP communities (saved): masked secret, same convention.
+    _snmp_comms = next((r for r in rows if r.key == "snmp_communities"), None)
+    out["snmp_communities"] = MASKED_SECRET if (_snmp_comms and _snmp_comms.value) else ""
     return out
 
 
@@ -821,6 +1178,11 @@ def update_settings(payload: dict, request: Request, db: Session = Depends(get_d
         # string or the masked placeholder means "keep what is stored"
         # (same convention as the other secrets).
         if k == "nvd_api_key" and (not payload[k] or payload[k] == MASKED_SECRET):
+            continue
+        # snmp_communities (saved SNMP communities) is only overwritten
+        # by a real new value: empty or the masked placeholder means
+        # "keep what is stored" (same convention as the other secrets).
+        if k == "snmp_communities" and (not payload[k] or payload[k] == MASKED_SECRET):
             continue
         row = db.query(Setting).filter(Setting.key == k).first()
         if row:

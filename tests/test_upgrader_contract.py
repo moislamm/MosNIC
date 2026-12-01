@@ -483,7 +483,7 @@ def test_upgrade_refuses_same_version_bundle(tmp_path, monkeypatch):
 def test_ownership_fix_wired_in_scripts():
     """Regression: the 05:02 auto-rollback restored .env /
     docker-compose.yml / VERSION as root-owned 640, so `docker compose`
-    as the project owner failed with "permission denied". Every script that writes
+    as mosnic failed with "permission denied". Every script that writes
     into the project tree must define fix_owner (chown to the project
     directory's owner) and call it on the files it writes:
     - snapshot.sh: chown the staging dir BEFORE tarring (busybox tar

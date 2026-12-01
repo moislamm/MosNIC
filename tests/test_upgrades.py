@@ -12,6 +12,13 @@ import pytest
 
 from backend.app.database import SessionLocal
 from backend.app.models import AppSnapshot, Scan, ScanStatus, UpgradeHistory, User
+from backend.app.version import get_app_version
+
+# The VERSION file is the single source of truth for the current
+# version (see backend/app/version.py): every assertion below derives
+# its expected value from it, so the next version bump does not break
+# these tests again.
+CURRENT_VERSION = get_app_version()
 
 
 # --- helpers -----------------------------------------------------------------
@@ -53,10 +60,10 @@ def _seed_snapshot(db=None, name="snap-20261128-000000", version="1.5.0"):
 
 # --- versioning ---------------------------------------------------------------
 
-def test_version_file_is_1_6_1_and_version_py_reads_it():
+def test_version_file_and_version_py_agree():
     from backend.app.version import get_app_version
-    assert Path("VERSION").read_text().strip().splitlines()[-1] == "1.6.1"
-    assert get_app_version() == "1.6.1"
+    assert Path("VERSION").read_text().strip().splitlines()[-1] == CURRENT_VERSION
+    assert get_app_version() == CURRENT_VERSION
 
 
 def test_python_dockerfiles_copy_version_file():
@@ -75,7 +82,7 @@ def test_version_info_payload_shape():
     info = get_version_info()
     assert set(info) == {"version", "alembic_head", "alembic_current",
                          "git_sha", "image_digest", "deployed_at"}
-    assert info["version"] == "1.6.1"
+    assert info["version"] == CURRENT_VERSION
     # No git checkout on the build VM (and no digest env) -> nulls, not errors.
     assert info["git_sha"] is None
     assert info["image_digest"] is None
@@ -84,14 +91,14 @@ def test_version_info_payload_shape():
 def test_system_version_endpoint(client, auth_headers):
     r = client.get("/api/v1/system/version", headers=auth_headers)
     assert r.status_code == 200, r.text
-    assert r.json()["version"] == "1.6.1"
+    assert r.json()["version"] == CURRENT_VERSION
     assert client.get("/api/v1/system/version").status_code == 401
 
 
 def test_upgrades_version_endpoint(client, auth_headers):
     r = client.get("/api/v1/upgrades/version", headers=auth_headers)
     assert r.status_code == 200, r.text
-    assert r.json()["version"] == "1.6.1"
+    assert r.json()["version"] == CURRENT_VERSION
 
 
 def test_login_token_carries_superadmin_role_claim(client, auth_headers):
@@ -339,7 +346,7 @@ def test_upgrade_validation_errors(client, auth_headers, monkeypatch, tmp_path):
     assert r.status_code == 400
     # target == current version is refused
     r = client.post("/api/v1/upgrades/upgrade",
-                    json={"target_version": "1.6.1", "bundle_id": "9.9.9", "confirm": True},
+                    json={"target_version": CURRENT_VERSION, "bundle_id": "9.9.9", "confirm": True},
                     headers=auth_headers)
     assert r.status_code == 400
     # unknown bundle -> 404
@@ -384,7 +391,7 @@ def test_upgrade_enqueues_and_records_history(client, auth_headers, monkeypatch,
         row = s.query(UpgradeHistory).filter(
             UpgradeHistory.id == uuid.UUID(r.json()["history_id"])).first()
         assert row is not None and row.status == "started"
-        assert row.from_version == "1.6.1" and row.to_version == "9.9.9"
+        assert row.from_version == CURRENT_VERSION and row.to_version == "9.9.9"
     finally:
         s.close()
 
@@ -428,7 +435,9 @@ def test_check_for_updates_local_bundles(client, auth_headers, monkeypatch, tmp_
     monkeypatch.setattr(upg.settings, "RELEASES_DIR", str(tmp_path))
     monkeypatch.setattr(upg.settings, "RELEASE_SOURCE_URL", "")
     # Older bundle is ignored; newer one is reported with its notes.
-    for version in ("1.4.0", "1.7.0"):
+    # (9.9.9 is used as the "newer" bundle so this stays true across
+    # version bumps; 1.0.0 is older than any current release.)
+    for version in ("1.0.0", "9.9.9"):
         bundle = tmp_path / f"mosnic-{version}.tar.gz"
         with tarfile.open(bundle, "w:gz") as tf:
             import io
@@ -444,10 +453,10 @@ def test_check_for_updates_local_bundles(client, auth_headers, monkeypatch, tmp_
     r = client.post("/api/v1/upgrades/check", headers=auth_headers)
     assert r.status_code == 200, r.text
     body = r.json()
-    assert body["current_version"] == "1.6.1"
-    assert body["available_version"] == "1.7.0"
-    assert body["release_notes"] == "notes for 1.7.0"
-    assert body["bundle_path"] == str(tmp_path / "mosnic-1.7.0.tar.gz")
+    assert body["current_version"] == CURRENT_VERSION
+    assert body["available_version"] == "9.9.9"
+    assert body["release_notes"] == "notes for 9.9.9"
+    assert body["bundle_path"] == str(tmp_path / "mosnic-9.9.9.tar.gz")
     assert body["source"] == "local"
 
 
@@ -461,7 +470,7 @@ def test_snapshot_list_and_status_shape(client, auth_headers):
     r = client.get("/api/v1/upgrades/status", headers=auth_headers)
     assert r.status_code == 200
     assert r.json()["state"] in ("idle", "upgrading")
-    assert r.json()["current_version"] == "1.6.1"
+    assert r.json()["current_version"] == CURRENT_VERSION
     r = client.get("/api/v1/upgrades/history", headers=auth_headers)
     assert r.status_code == 200 and r.json()["history"] == []
 

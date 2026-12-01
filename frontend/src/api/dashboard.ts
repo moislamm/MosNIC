@@ -1,0 +1,742 @@
+import { api } from './client'
+
+/**
+ * Dashboard widgets + profile + date/time range (1.13.0, brief
+ * ~/workspace/dashboard-widgets-brief.md §2, §6, §7).
+ *
+ * The registry is the server's (`GET /dashboard/widgets`); this file
+ * only holds the shape + the fallback registry used when that endpoint
+ * has not landed yet (the backend build runs in parallel). Empty by
+ * default (1.15.0, brief §2.6): a fresh user sees an EMPTY dashboard
+ * — DEFAULT_LAYOUT hides every registry key — and adds only the
+ * widgets they want. A saved layout is untouched; reset returns to
+ * this empty default.
+ */
+
+export type WidgetKind = 'range-aware' | 'current-state' | 'tool'
+
+export interface WidgetEntry {
+  key: string
+  title: string
+  permission: string
+  kind: WidgetKind
+  /** Allowed sizes as [cols, rows] pairs. */
+  sizes: [number, number][]
+  default_size: [number, number]
+  visible: boolean
+  size: [number, number]
+  label: string
+  /** False only for a widget whose feature has not landed yet
+   *  (Master Scan) — it renders "not available yet" and is never
+   *  permission-gated. Absent means true. */
+  available?: boolean
+  /** When present, the widget is permitted when the caller holds ANY
+   *  of these (engine-status, per engine — brief §4.1). */
+  engine_permissions?: string[]
+  /** Which tab(s) the widget belongs to (1.17.7): "global" (the KPI
+   *  strip, Global only), "all" (every tab), or an engine slug (that
+   *  tab, and Global where it is also addable). Absent means "all". */
+  scope?: string
+}
+
+export type CustomWidgetType = 'note' | 'rss' | 'links'
+
+export interface CustomWidget {
+  id: string
+  type: CustomWidgetType
+  label: string
+  size: [number, number]
+  config: Record<string, unknown>
+  /** The tab the widget lives on (1.17.7): "global" or one engine
+   *  slug. Absent means Global, as before. */
+  tab?: string
+}
+
+export interface DashboardWidgetsResponse {
+  widgets: WidgetEntry[]
+  custom_widgets: CustomWidget[]
+}
+
+export type RangePreset = '24h' | '7d' | '30d' | 'custom'
+
+export interface DashboardRange {
+  preset: RangePreset
+  from: string | null
+  to: string | null
+}
+
+export interface DashboardLayout {
+  hidden: string[]
+  sizes: Record<string, [number, number]>
+  labels: Record<string, string>
+  /** Display order of the built-in widgets (1.17.4, brief §3.1):
+   *  drag-and-drop writes it; an empty/absent order means registry
+   *  order. Stored canonically (every key exactly once) by the
+   *  backend; normaliseOrder below is the frontend safety net. */
+  order: string[]
+}
+
+/** Columns per breakpoint (1.17.4, brief §3.3): how many grid
+ *  columns the card grid uses on a wide screen, a tablet and a
+ *  phone. Defaults 6/3/1; the backend refuses anything outside
+ *  1–12, parseColumns below is the tolerant frontend safety net. */
+export interface DashboardColumns {
+  desktop: number
+  tablet: number
+  phone: number
+}
+
+export const DEFAULT_COLUMNS: DashboardColumns = { desktop: 6, tablet: 3, phone: 1 }
+
+export function parseColumns(raw: unknown): DashboardColumns {
+  const v = parseSettingValue<Partial<DashboardColumns>>(raw, {})
+  const n = (x: unknown, d: number) =>
+    typeof x === 'number' && Number.isInteger(x) && x >= 1 && x <= 12 ? x : d
+  return { desktop: n(v.desktop, 6), tablet: n(v.tablet, 3), phone: n(v.phone, 1) }
+}
+
+export const DEFAULT_RANGE: DashboardRange = { preset: '24h', from: null, to: null }
+
+/** Plain-language size labels (brief §2.5). Key is "colsxrows". */
+export const SIZE_LABELS: Record<string, string> = {
+  '1x1': 'Compact — 1 column × 1 row',
+  '2x1': 'Wide — 2 columns × 1 row',
+  '1x2': 'Tall — 1 column × 2 rows',
+  '2x2': 'Large — 2 columns × 2 rows',
+  '3x1': 'Extra wide — 3 columns × 1 row',
+  '3x2': 'Grand — 3 columns × 2 rows',
+  '3x3': 'Tower — 3 columns × 3 rows',
+  '6x1': 'Full width — all 6 columns × 1 row',
+  '6x2': 'Banner — all 6 columns × 2 rows',
+}
+
+export function sizeLabel(size: [number, number], columns = 6): string {
+  // A size that spans the whole grid names the grid width: with 4
+  // desktop columns a [6, 1] widget is "Full width — all 4 columns".
+  // A 6-wide size on a wider grid is no longer full width, so it
+  // falls back to the plain "6 columns × 1 row" wording.
+  if (size[0] >= columns) {
+    return size[1] === 1
+      ? `Full width — all ${columns} columns × 1 row`
+      : size[1] === 2
+        ? `Banner — all ${columns} columns × 2 rows`
+        : `Full width — all ${columns} columns × ${size[1]} rows`
+  }
+  if (size[0] === 6) {
+    return `${size[0]} columns × ${size[1]} row${size[1] === 1 ? '' : 's'}`
+  }
+  return SIZE_LABELS[`${size[0]}x${size[1]}`] ?? `${size[0]} columns × ${size[1]} rows`
+}
+
+export function sizeKey(size: [number, number]): string {
+  return `${size[0]}x${size[1]}`
+}
+
+/**
+ * Grid span classes. These are literal strings (not built at runtime)
+ * so Tailwind's content scanner picks them up at build time.
+ * A widget span wider than the grid at a breakpoint clamps to that
+ * breakpoint's column count (brief §3.3): clampedSpanClasses does
+ * the clamping per breakpoint from the user's dashboard_columns.
+ * Phone is the unprefixed table (base grid), tablet md:, desktop xl:.
+ */
+export const COL_SPAN_CLASS: Record<number, string> = {
+  1: '',
+  2: 'col-span-2',
+  3: 'col-span-3',
+  4: 'col-span-4',
+  5: 'col-span-5',
+  6: 'col-span-6',
+  7: 'col-span-7',
+  8: 'col-span-8',
+  9: 'col-span-9',
+  10: 'col-span-10',
+  11: 'col-span-11',
+  12: 'col-span-12',
+}
+export const MD_COL_SPAN_CLASS: Record<number, string> = {
+  1: '',
+  2: 'md:col-span-2',
+  3: 'md:col-span-3',
+  4: 'md:col-span-4',
+  5: 'md:col-span-5',
+  6: 'md:col-span-6',
+  7: 'md:col-span-7',
+  8: 'md:col-span-8',
+  9: 'md:col-span-9',
+  10: 'md:col-span-10',
+  11: 'md:col-span-11',
+  12: 'md:col-span-12',
+}
+export const XL_COL_SPAN_CLASS: Record<number, string> = {
+  1: '',
+  2: 'xl:col-span-2',
+  3: 'xl:col-span-3',
+  4: 'xl:col-span-4',
+  5: 'xl:col-span-5',
+  6: 'xl:col-span-6',
+  7: 'xl:col-span-7',
+  8: 'xl:col-span-8',
+  9: 'xl:col-span-9',
+  10: 'xl:col-span-10',
+  11: 'xl:col-span-11',
+  12: 'xl:col-span-12',
+}
+
+/** Span classes for a widget of `cols` columns, clamped per
+ *  breakpoint to the user's column counts (brief §3.3). */
+export function clampedSpanClasses(cols: number, columns: DashboardColumns): string {
+  const base = Math.min(cols, columns.phone)
+  const md = Math.min(cols, columns.tablet)
+  const xl = Math.min(cols, columns.desktop)
+  return [COL_SPAN_CLASS[base] ?? '', MD_COL_SPAN_CLASS[md] ?? '', XL_COL_SPAN_CLASS[xl] ?? '']
+    .filter(Boolean)
+    .join(' ')
+}
+
+/** Grid column-count classes per breakpoint (literal tables, same
+ *  Tailwind-scanner rule as the span tables). */
+export const GRID_COLS_CLASS: Record<number, string> = {
+  1: 'grid-cols-1',
+  2: 'grid-cols-2',
+  3: 'grid-cols-3',
+  4: 'grid-cols-4',
+  5: 'grid-cols-5',
+  6: 'grid-cols-6',
+  7: 'grid-cols-7',
+  8: 'grid-cols-8',
+  9: 'grid-cols-9',
+  10: 'grid-cols-10',
+  11: 'grid-cols-11',
+  12: 'grid-cols-12',
+}
+export const MD_GRID_COLS_CLASS: Record<number, string> = {
+  1: 'md:grid-cols-1',
+  2: 'md:grid-cols-2',
+  3: 'md:grid-cols-3',
+  4: 'md:grid-cols-4',
+  5: 'md:grid-cols-5',
+  6: 'md:grid-cols-6',
+  7: 'md:grid-cols-7',
+  8: 'md:grid-cols-8',
+  9: 'md:grid-cols-9',
+  10: 'md:grid-cols-10',
+  11: 'md:grid-cols-11',
+  12: 'md:grid-cols-12',
+}
+export const XL_GRID_COLS_CLASS: Record<number, string> = {
+  1: 'xl:grid-cols-1',
+  2: 'xl:grid-cols-2',
+  3: 'xl:grid-cols-3',
+  4: 'xl:grid-cols-4',
+  5: 'xl:grid-cols-5',
+  6: 'xl:grid-cols-6',
+  7: 'xl:grid-cols-7',
+  8: 'xl:grid-cols-8',
+  9: 'xl:grid-cols-9',
+  10: 'xl:grid-cols-10',
+  11: 'xl:grid-cols-11',
+  12: 'xl:grid-cols-12',
+}
+
+/** Grid classes for the card grid at the user's column counts. */
+export function gridColsClasses(columns: DashboardColumns): string {
+  return [GRID_COLS_CLASS[columns.phone] ?? 'grid-cols-1',
+    MD_GRID_COLS_CLASS[columns.tablet] ?? 'md:grid-cols-3',
+    XL_GRID_COLS_CLASS[columns.desktop] ?? 'xl:grid-cols-6'].join(' ')
+}
+export const ROW_SPAN_CLASS: Record<number, string> = {
+  1: 'row-span-1',
+  2: 'row-span-2',
+  3: 'row-span-3',
+}
+
+/** Fallback registry (brief §3) — used only when GET /dashboard/widgets 404s. */
+export const FALLBACK_REGISTRY: Omit<WidgetEntry, 'visible' | 'size' | 'label'>[] = [
+  { key: 'kpi-total-devices', title: 'Total Devices', permission: 'dashboard.view', kind: 'current-state', sizes: [[1, 1]], default_size: [1, 1], scope: 'global' },
+  { key: 'kpi-active-hosts', title: 'Active Hosts', permission: 'dashboard.view', kind: 'current-state', sizes: [[1, 1]], default_size: [1, 1], scope: 'global' },
+  { key: 'kpi-open-ports', title: 'Open Ports', permission: 'dashboard.view', kind: 'current-state', sizes: [[1, 1]], default_size: [1, 1], scope: 'global' },
+  { key: 'kpi-services', title: 'Services', permission: 'dashboard.view', kind: 'current-state', sizes: [[1, 1]], default_size: [1, 1], scope: 'global' },
+  { key: 'kpi-scans', title: 'Scans', permission: 'dashboard.view', kind: 'range-aware', sizes: [[1, 1]], default_size: [1, 1], scope: 'global' },
+  { key: 'kpi-vulnerabilities', title: 'Vulnerabilities', permission: 'dashboard.view', kind: 'range-aware', sizes: [[1, 1]], default_size: [1, 1], scope: 'global' },
+  { key: 'kpi-unknown-devices', title: 'Unknown Devices', permission: 'dashboard.view', kind: 'current-state', sizes: [[1, 1]], default_size: [1, 1], scope: 'global' },
+  { key: 'posture', title: 'Security posture', permission: 'dashboard.view', kind: 'current-state', sizes: [[2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 2] },
+  { key: 'vuln-summary', title: 'Vulnerabilities', permission: 'findings.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 2] },
+  { key: 'chart-hosts-discovered', title: 'Hosts discovered', permission: 'dashboard.view', kind: 'range-aware', sizes: [[2, 1], [3, 1], [3, 2], [6, 1]], default_size: [3, 2] },
+  { key: 'chart-top-ports', title: 'Top open ports', permission: 'dashboard.view', kind: 'current-state', sizes: [[2, 1], [3, 1], [3, 2], [6, 1]], default_size: [3, 2] },
+  { key: 'chart-os', title: 'OS distribution', permission: 'dashboard.view', kind: 'current-state', sizes: [[2, 1], [3, 1], [3, 2], [6, 1]], default_size: [3, 2] },
+  { key: 'chart-scan-outcomes', title: 'Scan outcomes', permission: 'dashboard.view', kind: 'range-aware', sizes: [[2, 1], [3, 1], [3, 2], [6, 1]], default_size: [3, 2] },
+  { key: 'chart-severity-donut', title: 'Findings by severity', permission: 'findings.view', kind: 'range-aware', sizes: [[2, 1], [3, 1], [3, 2], [6, 1]], default_size: [3, 2] },
+  { key: 'chart-top-services', title: 'Top services', permission: 'dashboard.view', kind: 'current-state', sizes: [[2, 1], [3, 1], [3, 2], [6, 1]], default_size: [3, 2] },
+  { key: 'activity-feed', title: 'Recent activity', permission: 'dashboard.view', kind: 'range-aware', sizes: [[1, 2], [2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 3] },
+  { key: 'latest-devices', title: 'Latest devices', permission: 'dashboard.view', kind: 'current-state', sizes: [[1, 2], [2, 2], [3, 2]], default_size: [3, 2] },
+  { key: 'engine-status', title: 'Engine status', permission: 'dashboard.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2], engine_permissions: ['whatweb.view', 'nikto.view', 'findings.view', 'scans.view'] },
+  { key: 'netbox-lookup', title: 'NetBox lookup', permission: 'inventory.view', kind: 'tool', sizes: [[2, 1], [3, 2], [6, 1]], default_size: [3, 2] },
+  { key: 'master-scan-progress', title: 'Master Scan progress', permission: 'masterscan.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2], available: false },
+  { key: 'upcoming-scans', title: 'Upcoming scheduled scans', permission: 'schedules.manage', kind: 'current-state', sizes: [[2, 1], [2, 2], [3, 2]], default_size: [3, 2] },
+  // Engine summary widgets (1.17.7): one per tabbed engine, scoped
+  // to its own tab (and addable on Global). Sizes Large/Grand/Tower/
+  // Banner, default [3, 2] — same as the other summary cards.
+  { key: 'engine-nmap-summary', title: 'Nmap summary', permission: 'scans.create', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 2], scope: 'nmap' },
+  { key: 'engine-masscan-summary', title: 'Masscan summary', permission: 'masscan.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 2], scope: 'masscan' },
+  { key: 'engine-zmap-summary', title: 'ZMap summary', permission: 'zmap.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 2], scope: 'zmap' },
+  { key: 'engine-amass-summary', title: 'Amass summary', permission: 'amass.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 2], scope: 'amass' },
+  { key: 'engine-subfinder-summary', title: 'subfinder summary', permission: 'subfinder.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 2], scope: 'subfinder' },
+  { key: 'engine-massdns-summary', title: 'massdns summary', permission: 'massdns.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 2], scope: 'massdns' },
+  { key: 'engine-harvester-summary', title: 'theHarvester summary', permission: 'harvester.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 2], scope: 'harvester' },
+  { key: 'engine-whatweb-summary', title: 'WhatWeb summary', permission: 'whatweb.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 2], scope: 'whatweb' },
+  { key: 'engine-nikto-summary', title: 'Nikto summary', permission: 'nikto.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 2], scope: 'nikto' },
+  { key: 'engine-gobuster-summary', title: 'Gobuster summary', permission: 'gobuster.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 2], scope: 'gobuster' },
+  { key: 'engine-ffuf-summary', title: 'ffuf summary', permission: 'ffuf.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 2], scope: 'ffuf' },
+  { key: 'engine-snmp-summary', title: 'SNMP summary', permission: 'snmp.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 2], scope: 'snmp' },
+  { key: 'engine-prowler-summary', title: 'Prowler summary', permission: 'prowler.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 2], scope: 'prowler' },
+]
+
+/**
+ * The dashboard tabs (1.17.7, multi-dashboard-tabs-brief.md §2):
+ * Global first, then one tab per engine in this fixed order (the v1
+ * set; ZAP and Metasploit have no tab). Field order here is load-
+ * bearing for the backend parity test (tests/test_global_search_
+ * 1_17_0.py parses slug, label, perm, hideWhenOff in that order).
+ * `hideWhenOff` is the engine slug whose off-switch hides the tab
+ * (the 1.14.0 engines); the 1.10.0 engines hide when off too, via
+ * the nav — only the three listed carry the flag in the registry.
+ */
+export const DASHBOARD_TABS: { slug: string; label: string; perm: string; hideWhenOff?: string }[] = [
+  { slug: 'nmap', label: 'Nmap', perm: 'scans.create' },
+  { slug: 'masscan', label: 'Masscan', perm: 'masscan.view' },
+  { slug: 'zmap', label: 'ZMap', perm: 'zmap.view' },
+  { slug: 'amass', label: 'Amass', perm: 'amass.view' },
+  { slug: 'subfinder', label: 'subfinder', perm: 'subfinder.view', hideWhenOff: 'subfinder' },
+  { slug: 'massdns', label: 'massdns', perm: 'massdns.view', hideWhenOff: 'massdns' },
+  { slug: 'harvester', label: 'theHarvester', perm: 'harvester.view' },
+  { slug: 'whatweb', label: 'WhatWeb', perm: 'whatweb.view' },
+  { slug: 'nikto', label: 'Nikto', perm: 'nikto.view' },
+  { slug: 'gobuster', label: 'Gobuster', perm: 'gobuster.view' },
+  { slug: 'ffuf', label: 'ffuf', perm: 'ffuf.view' },
+  { slug: 'snmp', label: 'SNMP', perm: 'snmp.view' },
+  { slug: 'prowler', label: 'Prowler', perm: 'prowler.view', hideWhenOff: 'prowler' },
+]
+
+export const TAB_SLUGS: Set<string> = new Set(DASHBOARD_TABS.map((t) => t.slug))
+
+export function tabLabel(slug: string): string {
+  if (slug === 'global') return 'Global'
+  return DASHBOARD_TABS.find((t) => t.slug === slug)?.label ?? slug
+}
+
+export function tabPermission(slug: string): string {
+  return DASHBOARD_TABS.find((t) => t.slug === slug)?.perm ?? 'dashboard.view'
+}
+
+/** One engine tab's own layout + range (1.17.7). */
+export interface DashboardTabState {
+  layout: DashboardLayout
+  range: DashboardRange
+}
+
+/** The per-user dashboard_tabs envelope: which tab is active, each
+ *  engine tab's own layout + range, and the last-seen timestamp per
+ *  tab (for the unread-critical badge). */
+export interface DashboardTabs {
+  active: string
+  tabs: Record<string, DashboardTabState>
+  seen: Record<string, string>
+}
+
+export const DEFAULT_TABS_STATE: DashboardTabs = { active: 'global', tabs: {}, seen: {} }
+
+/** Tolerant parse of a stored dashboard_tabs value: unknown tabs
+ *  dropped, a corrupt tab entry falls back to that tab's empty
+ *  default, a bad `active` falls back to Global. */
+export function parseDashboardTabs(raw: unknown): DashboardTabs {
+  const v = parseSettingValue<Partial<DashboardTabs>>(raw, {})
+  const active =
+    typeof v.active === 'string' && (v.active === 'global' || TAB_SLUGS.has(v.active)) ? v.active : 'global'
+  const tabs: Record<string, DashboardTabState> = {}
+  if (v.tabs && typeof v.tabs === 'object') {
+    for (const [slug, entry] of Object.entries(v.tabs as Record<string, unknown>)) {
+      if (!TAB_SLUGS.has(slug) || !entry || typeof entry !== 'object') continue
+      const e = entry as Record<string, unknown>
+      tabs[slug] = { layout: parseLayout(e.layout), range: parseRange(e.range) }
+    }
+  }
+  const seen: Record<string, string> = {}
+  if (v.seen && typeof v.seen === 'object') {
+    for (const [slug, ts] of Object.entries(v.seen as Record<string, unknown>)) {
+      if ((slug === 'global' || TAB_SLUGS.has(slug)) && typeof ts === 'string' && ts) seen[slug] = ts
+    }
+  }
+  return { active, tabs, seen }
+}
+
+/** One row of GET /dashboard/tabs: the tab strip's badge data. */
+export interface DashboardTabBadge {
+  slug: string
+  label: string
+  running: boolean
+  /** Critical findings since the caller last opened the tab; null
+   *  for the eight engines that produce no findings. */
+  critical_since_seen: number | null
+}
+
+/** GET /dashboard/engine/{slug}/summary (§3.3): one engine's summary
+ *  card. Sections an engine has no data for are null, never invented. */
+export interface EngineSummaryRun {
+  id: string
+  target?: string
+  scan_type?: string
+  status: string
+  stage?: string | null
+  results_count?: number
+  hosts_discovered?: number | null
+  ports_found?: number | null
+  targets?: string[]
+  started_at?: string | null
+  ended_at?: string | null
+  created_at?: string | null
+}
+
+export interface EngineSummary {
+  slug: string
+  label: string
+  range: { from: string | null; to: string | null }
+  runs: { completed: number; running: number; failed: number; total: number }
+  latest: EngineSummaryRun[]
+  findings: { critical: number; high: number; medium: number; low: number; total: number } | null
+  scan_totals: { hosts_discovered: number; ports_found: number } | null
+  found: { emails: number; hosts: number; ips: number } | null
+  results_by_kind: Record<string, number> | null
+  provider_checks: Record<string, { failed: number; accounts: string[] }> | null
+  latest_results: { kind: string; value: string; source?: string | null; created_at?: string | null }[] | null
+}
+
+/**
+ * The empty default (§2.6, 1.15.0): every registered widget hidden.
+ * Computed from the FALLBACK_REGISTRY keys at runtime, never a
+ * literal list — a 35th widget stays hidden for no-row users too.
+ * Must stay after FALLBACK_REGISTRY (it is derived from it).
+ */
+export const DEFAULT_LAYOUT: DashboardLayout = {
+  hidden: FALLBACK_REGISTRY.map((w) => w.key).sort(),
+  sizes: {},
+  labels: {},
+  order: [],
+}
+
+export const CUSTOM_WIDGET_SIZES: Record<CustomWidgetType, [number, number][]> = {
+  note: [[1, 1], [2, 1], [1, 2], [2, 2], [3, 2], [3, 3], [6, 1], [6, 2]],
+  rss: [[2, 1], [3, 1], [3, 2], [3, 3], [6, 1]],
+  links: [[1, 1], [2, 1], [1, 2], [2, 2], [3, 2]],
+}
+export const CUSTOM_WIDGET_DEFAULT_SIZE: Record<CustomWidgetType, [number, number]> = {
+  note: [3, 2],
+  rss: [3, 2],
+  links: [2, 1],
+}
+export const CUSTOM_WIDGET_DESCRIPTIONS: Record<CustomWidgetType, string> = {
+  note: 'Note — a free-text note for reminders',
+  rss: 'RSS feed — latest items from a website feed',
+  links: 'Links — quick links to pages you open often',
+}
+
+/** Parse a /my-settings value that may be a JSON object or a JSON string. */
+export function parseSettingValue<T>(raw: unknown, fallback: T): T {
+  if (raw === undefined || raw === null || raw === '') return fallback
+  if (typeof raw === 'object') return raw as T
+  if (typeof raw === 'string') {
+    try {
+      return JSON.parse(raw) as T
+    } catch {
+      return fallback
+    }
+  }
+  return fallback
+}
+
+export function parseLayout(raw: unknown): DashboardLayout {
+  // No saved value at all → the empty default (§2.6): every widget
+  // hidden. A stored value is parsed as before — a stored row with
+  // hidden: [] is a user who chose to show everything, not a default.
+  if (raw === undefined || raw === null || raw === '') {
+    return { hidden: [...DEFAULT_LAYOUT.hidden], sizes: {}, labels: {}, order: [] }
+  }
+  const v = parseSettingValue<Partial<DashboardLayout>>(raw, {})
+  return {
+    hidden: Array.isArray(v.hidden) ? v.hidden.map(String) : [],
+    sizes: v.sizes && typeof v.sizes === 'object' ? (v.sizes as Record<string, [number, number]>) : {},
+    labels: v.labels && typeof v.labels === 'object' ? (v.labels as Record<string, string>) : {},
+    order: normaliseOrder(v.order),
+  }
+}
+
+/** Normalise a stored widget order (1.17.4, brief §3.1): unknown
+ *  keys dropped, duplicates dropped (first wins), any key not
+ *  listed appended in registry order — so the result always covers
+ *  every widget exactly once. `registryKeys` is the live registry
+ *  when known, else the fallback registry. */
+export function normaliseOrder(order: unknown, registryKeys?: string[]): string[] {
+  const keys = registryKeys ?? FALLBACK_REGISTRY.map((w) => w.key)
+  const seen = new Set<string>()
+  const out: string[] = []
+  if (Array.isArray(order)) {
+    for (const k of order) {
+      if (typeof k === 'string' && keys.includes(k) && !seen.has(k)) {
+        seen.add(k)
+        out.push(k)
+      }
+    }
+  }
+  for (const k of keys) {
+    if (!seen.has(k)) out.push(k)
+  }
+  return out
+}
+
+export function parseRange(raw: unknown): DashboardRange {
+  const v = parseSettingValue<Partial<DashboardRange>>(raw, {})
+  const preset = v.preset === '7d' || v.preset === '30d' || v.preset === 'custom' ? v.preset : '24h'
+  return {
+    preset,
+    from: typeof v.from === 'string' ? v.from : null,
+    to: typeof v.to === 'string' ? v.to : null,
+  }
+}
+
+export function parseCustomWidgets(raw: unknown): CustomWidget[] {
+  const v = parseSettingValue<unknown>(raw, [])
+  return Array.isArray(v) ? (v as CustomWidget[]) : []
+}
+
+/**
+ * Normalise GET /dashboard/widgets, whose exact envelope is the
+ * backend's to choose (brief §7.2 describes the contents, not the
+ * envelope): an array, {widgets, custom_widgets}, or {widgets,
+ * customWidgets}. Unknown/missing entries fall back to the local
+ * registry so the dashboard still renders.
+ */
+export function normaliseWidgetsResponse(data: unknown, layout: DashboardLayout): DashboardWidgetsResponse {
+  let rawWidgets: unknown[] = []
+  let rawCustom: unknown[] = []
+  if (Array.isArray(data)) rawWidgets = data
+  else if (data && typeof data === 'object') {
+    const d = data as Record<string, unknown>
+    if (Array.isArray(d.widgets)) rawWidgets = d.widgets as unknown[]
+    if (Array.isArray(d.custom_widgets)) rawCustom = d.custom_widgets as unknown[]
+    else if (Array.isArray(d.customWidgets)) rawCustom = d.customWidgets as unknown[]
+    // A bare registry array nested under another key is not expected;
+    // anything else falls through to the fallback registry below.
+  }
+  const byKey = new Map<string, Record<string, unknown>>()
+  for (const w of rawWidgets) {
+    if (w && typeof w === 'object' && typeof (w as Record<string, unknown>).key === 'string') {
+      byKey.set((w as Record<string, unknown>).key as string, w as Record<string, unknown>)
+    }
+  }
+  const widgets: WidgetEntry[] = FALLBACK_REGISTRY.map((def) => {
+    const w = byKey.get(def.key)
+    const size = (w?.size ?? layout.sizes[def.key] ?? def.default_size) as [number, number]
+    const label = typeof w?.label === 'string' && w.label ? (w.label as string) : layout.labels[def.key] || def.title
+    const visible =
+      typeof w?.visible === 'boolean' ? (w.visible as boolean) : !layout.hidden.includes(def.key)
+    const sizes = Array.isArray(w?.sizes) && (w.sizes as unknown[]).length > 0 ? (w.sizes as [number, number][]) : def.sizes
+    const available =
+      typeof w?.available === 'boolean' ? (w.available as boolean) : (def.available ?? true)
+    const enginePermissions = Array.isArray(w?.engine_permissions)
+      ? (w.engine_permissions as string[])
+      : def.engine_permissions
+    const scope = typeof w?.scope === 'string' ? (w.scope as string) : (def.scope ?? 'all')
+    return {
+      key: def.key,
+      title: typeof w?.title === 'string' && w.title ? (w.title as string) : def.title,
+      permission: typeof w?.permission === 'string' ? (w.permission as string) : def.permission,
+      kind: w?.kind === 'range-aware' || w?.kind === 'current-state' || w?.kind === 'tool' ? (w.kind as WidgetKind) : def.kind,
+      sizes,
+      default_size: def.default_size,
+      visible,
+      size: Array.isArray(size) && size.length === 2 ? size : def.default_size,
+      label,
+      available,
+      engine_permissions: enginePermissions,
+      scope,
+    }
+  })
+  const custom: CustomWidget[] = (rawCustom as CustomWidget[]).filter(
+    (c) => c && typeof c === 'object' && typeof c.id === 'string' && typeof c.type === 'string',
+  )
+  return { widgets, custom_widgets: custom }
+}
+
+/**
+ * Mirrors the backend's `widget_permitted` (services/dashboard_widgets.py)
+ * exactly: a not-yet-deployed widget (available === false) is never
+ * permission-gated; a widget with engine_permissions is permitted when
+ * the caller holds ANY of them; otherwise its single permission must
+ * be held. The render filter AND the save path must both use this —
+ * `hasPermission(w.permission)` alone is wrong for engine-status
+ * (permission is dashboard.view, gating is per engine) and for
+ * master-scan-progress (masterscan.view does not exist yet, so a plain
+ * check would hide a widget that must render "not available yet").
+ */
+export function widgetPermitted(
+  entry: WidgetEntry,
+  hasPermission: (perm: string) => boolean,
+): boolean {
+  if (entry.available === false) return true
+  if (entry.engine_permissions && entry.engine_permissions.length > 0)
+    return entry.engine_permissions.some((p) => hasPermission(p))
+  return hasPermission(entry.permission)
+}
+
+/**
+ * The backend's save-time gate (§7.1) rejects a layout whose visible
+ * set (registry minus hidden) contains a widget the caller may not
+ * see — so every layout PUT must include the widgets the caller
+ * lacks permission for in `hidden` (the backend explicitly allows
+ * hiding a widget you lack: it is already invisible to you). Without
+ * this, a user lacking one widget's permission — a junior without
+ * schedules.manage, say — could never save ANY layout change: the
+ * first toggle/resize would 400. The hidden entries added here are
+ * invisible to the user (their toggle list never shows forbidden
+ * widgets) and a reset clears them.
+ */
+export function withForbiddenHidden(
+  layout: DashboardLayout,
+  widgets: WidgetEntry[],
+  hasPermission: (perm: string) => boolean,
+): DashboardLayout {
+  const forbidden = widgets.filter((w) => !widgetPermitted(w, hasPermission)).map((w) => w.key)
+  if (forbidden.length === 0) return layout
+  return { ...layout, hidden: Array.from(new Set([...layout.hidden, ...forbidden])) }
+}
+
+/** Effective [from, to] for a range, as UTC ISO strings. Presets are computed from now. */
+export function effectiveRange(range: DashboardRange, now = new Date()): { from: string; to: string } {
+  const to = range.preset === 'custom' && range.to ? range.to : now.toISOString()
+  if (range.preset === 'custom' && range.from) return { from: range.from, to }
+  const spanMs = range.preset === '7d' ? 7 * 24 * 60 * 60 * 1000 : range.preset === '30d' ? 30 * 24 * 60 * 60 * 1000 : 24 * 60 * 60 * 1000
+  return { from: new Date(new Date(to).getTime() - spanMs).toISOString(), to }
+}
+
+export function rangePresetLabel(range: DashboardRange): string {
+  if (range.preset === '24h') return 'Last 24 hours'
+  if (range.preset === '7d') return 'Last 7 days'
+  if (range.preset === '30d') return 'Last 30 days'
+  return 'Custom'
+}
+
+/** "12 Nov 00:00 – 19 Nov 00:00" in the browser's local timezone — never raw UTC (brief §6.4). */
+export function formatRangeLocal(fromIso: string, toIso: string): string {
+  const fmt = (iso: string) => {
+    const d = new Date(iso)
+    if (Number.isNaN(d.getTime())) return iso
+    return d.toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
+  }
+  return `${fmt(fromIso)} – ${fmt(toIso)}`
+}
+
+/** Client-side Custom validation, same messages as the server 400s (brief §6.4). */
+export function validateCustomRange(fromLocal: string, toLocal: string): string | null {
+  if (!fromLocal || !toLocal) return 'Pick both a start and an end date and time.'
+  const from = new Date(fromLocal).getTime()
+  const to = new Date(toLocal).getTime()
+  if (Number.isNaN(from) || Number.isNaN(to)) return 'That date and time could not be understood — pick them from the calendar.'
+  if (from >= to) return 'The start must be before the end.'
+  if (to - from > 365 * 24 * 60 * 60 * 1000) return 'The range must be 365 days or less.'
+  return null
+}
+
+/** Convert a datetime-local input value to a UTC ISO string. */
+export function localInputToIso(local: string): string {
+  return new Date(local).toISOString()
+}
+
+/** Convert a UTC ISO string to a datetime-local input value (local timezone). */
+export function isoToLocalInput(iso: string | null): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+/** Date (yyyy-mm-dd) in local time, for the Reports date inputs (§8). */
+export function isoToLocalDate(iso: string | null): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+}
+
+/* ---------- Avatar ---------- */
+
+// Blob-URL cache for the signed-in user's avatar: <img> cannot send
+// the Bearer token, so the avatar is fetched with auth and served as
+// a blob URL (same pattern as the branding logo, client.ts).
+let avatarBlobUrl: string | null = null
+let avatarBlobFor: string | null = null
+
+export async function fetchMyAvatarUrl(): Promise<string | null> {
+  if (avatarBlobUrl && avatarBlobFor === 'me') return avatarBlobUrl
+  try {
+    const { blob } = await api.download('/my-profile/avatar')
+    if (avatarBlobUrl) URL.revokeObjectURL(avatarBlobUrl)
+    avatarBlobUrl = URL.createObjectURL(blob)
+    avatarBlobFor = 'me'
+    return avatarBlobUrl
+  } catch {
+    return null
+  }
+}
+
+export function bustAvatarCache() {
+  if (avatarBlobUrl) URL.revokeObjectURL(avatarBlobUrl)
+  avatarBlobUrl = null
+  avatarBlobFor = null
+}
+
+/* ---------- Profile ---------- */
+
+export interface MyProfile {
+  username: string
+  email?: string | null
+  display_name?: string | null
+  role?: string | { id?: string | number; name?: string; description?: string | null } | null
+  avatar_url?: string | null
+  totp_enabled?: boolean
+  /** RADIUS-provisioned flag, if the backend exposes it (brief §5.3).
+   *  Read tolerantly — several key spellings are accepted; the note
+   *  is shown only when the backend flags the user, never guessed.
+   *  The 1.13.0 backend returns `is_radius_user` (+ `radius_enabled`). */
+  radius_provisioned?: boolean
+  is_radius?: boolean
+  radius?: boolean
+  is_radius_user?: boolean
+  radius_enabled?: boolean
+}
+
+export function profileIsRadius(p: MyProfile | null | undefined): boolean {
+  if (!p) return false
+  return p.radius_provisioned === true || p.is_radius === true || p.radius === true || p.is_radius_user === true
+}
+
+export const LOGIN_NOTICE_KEY = 'mosnic_login_notice'
+
+export function setLoginNotice(message: string) {
+  try {
+    sessionStorage.setItem(LOGIN_NOTICE_KEY, message)
+  } catch {
+    // Storage unavailable: the notice is simply not shown.
+  }
+}
+
+export function takeLoginNotice(): string | null {
+  try {
+    const v = sessionStorage.getItem(LOGIN_NOTICE_KEY)
+    if (v) sessionStorage.removeItem(LOGIN_NOTICE_KEY)
+    return v
+  } catch {
+    return null
+  }
+}

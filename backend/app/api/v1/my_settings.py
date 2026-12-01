@@ -30,7 +30,9 @@ from sqlalchemy.orm import Session
 from ...auth import get_current_user
 from ...database import get_db
 from ...models import User, UserSetting
+from ...permissions import refresh_role_permissions, require_permission
 from ...services.audit import write_audit
+from ...services.dashboard_widgets import DEFAULT_LAYOUT, DEFAULT_RANGE
 from ...services.user_settings import (
     MASKED_SECRET, SECRET_KEYS, USER_SETTING_KEYS, get_user_settings,
     resolve_telegram, validate_user_setting,
@@ -66,10 +68,26 @@ def _write(db: Session, user: User, payload: dict) -> dict:
                    f"System settings (SMTP server, Telegram bot token, "
                    f"scanning scope, RADIUS) live under PUT /settings "
                    f"and are superadmin-only.")
+    # 1.17.12 (§7): saving the inventory_columns choice requires
+    # inventory.customise — a caller without it gets a 403 naming the
+    # key (the same wording require_permission uses). Reading the
+    # choice and viewing with the default columns needs only
+    # inventory.view, so this gate is save-time only.
+    perms = refresh_role_permissions(db, user)
+    if "inventory_columns" in payload and "inventory.customise" not in perms:
+        raise HTTPException(
+            status_code=403,
+            detail="Requires permission 'inventory.customise'")
     stored = {}
     for k, v in payload.items():
         try:
-            stored[k] = validate_user_setting(k, v, user=user)
+            # Fresh permissions only for the new key: the dashboard
+            # keys keep their existing resolution from user.role, so
+            # their behaviour is unchanged.
+            if k == "inventory_columns":
+                stored[k] = validate_user_setting(k, v, user=user, permissions=perms)
+            else:
+                stored[k] = validate_user_setting(k, v, user=user)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
     for k, v in stored.items():
@@ -104,6 +122,29 @@ def update_my_settings(payload: dict, request: Request,
                 description=f"Own settings updated: {', '.join(payload.keys())}",
                 user=user, ip_address=request.client.host if request.client else None)
     return out
+
+
+@router.delete("/my-settings/dashboard")
+def reset_dashboard(request: Request, db: Session = Depends(get_db),
+                    user: User = Depends(require_permission("dashboard.customise"))):
+    """Reset-to-empty (§2.1/§2.6, 1.15.0; tabs added 1.17.7): deletes
+    the caller's dashboard_layout, dashboard_range AND dashboard_tabs
+    rows — every tab starts empty again — custom widgets survive
+    (reset removes the built-in widgets and restores the range to
+    24h; a user's own widgets stay exactly as they are). Returns the
+    empty defaults."""
+    (db.query(UserSetting)
+       .filter(UserSetting.user_id == user.id,
+               UserSetting.key.in_(("dashboard_layout", "dashboard_range",
+                                    "dashboard_tabs")))
+       .delete(synchronize_session=False))
+    db.commit()
+    write_audit(db, action="my_settings_updated", component="my_settings",
+                description="Dashboard reset to empty (layout, range and tabs)",
+                user=user, ip_address=request.client.host if request.client else None)
+    return {"dashboard_layout": dict(DEFAULT_LAYOUT),
+            "dashboard_range": dict(DEFAULT_RANGE),
+            "dashboard_tabs": {"active": "global", "tabs": {}, "seen": {}}}
 
 
 @router.get("/my-settings/{user_id}")

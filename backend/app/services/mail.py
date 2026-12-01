@@ -37,8 +37,10 @@ logger = logging.getLogger("mosnic.mail")
 # as the RADIUS shared secret in services/radius.py).
 MASKED_SECRET = "********"
 
-# Default sending mailbox. Used as the default smtp_user/smtp_from for the Yahoo provider
-# only; the Gmail provider has no default user/from.
+# Default sending mailbox for the Yahoo provider (empty: the user
+# enters their own Yahoo address on first setup). Used as the default
+# smtp_user/smtp_from for the Yahoo provider only; the Gmail provider
+# has no default user/from.
 DEFAULT_YAHOO_ADDRESS = ""
 
 PROVIDERS: dict[str, dict] = {

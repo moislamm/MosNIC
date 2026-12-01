@@ -1,8 +1,8 @@
-import { Fragment, useCallback, useEffect, useState } from 'react'
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
-import { api, asArray, buildQuery, deleteInventoryView, getDeviceGroups, getErrorMessage, listInventoryViews, saveInventoryView } from '../api/client'
+import { api, asArray, buildQuery, deleteInventoryView, getDeviceAggregates, getDeviceGroups, getErrorMessage, getInventoryColumns, listInventoryViews, saveBlob, saveInventoryView } from '../api/client'
 import { BULK_MAX, bulkDeleteByIds, skippedCount } from '../api/bulk'
-import type { AssetClass, Device, DeviceGroup, DeviceHistoryEvent, DevicePort, FindingsSummary, InventoryColumnKey, InventoryGroupBy, InventoryView, NetworkPosture, TagInfo } from '../api/types'
+import type { AssetClass, ColumnDefinition, Device, DeviceAggregate, DeviceGroup, DeviceHistoryEvent, DevicePort, FindingsSummary, InventoryColumnKey, InventoryGroupBy, InventoryView, NetworkPosture, SuggestionReview, TagInfo } from '../api/types'
 import { DEVICE_TYPES } from '../api/types'
 import { Badge, Button, Card, EmptyState, ErrorBox, Field, Modal, Pagination, Skeleton, Spinner, formatDateTime, inputCls, statusColor, useToast } from '../components/ui'
 import { ConfirmDialog } from '../components/ConfirmDialog'
@@ -10,6 +10,7 @@ import { LifecycleBar } from '../components/LifecycleBar'
 import { FindingsSummaryCards, SeverityBadge, worstSeverity } from '../components/Findings'
 import { PermissionNote } from '../components/Access'
 import { ScoreBadge } from '../components/Posture'
+import { IntelButton } from '../components/IntelLookup'
 import { usePermissions } from '../context/AuthContext'
 import { PageHeader } from '../components/Layout'
 
@@ -22,38 +23,63 @@ const SORT_OPTIONS = [
   { value: 'hostname', label: 'Hostname' },
   { value: 'os_name', label: 'Operating system' },
   { value: 'status', label: 'Status' },
+  { value: 'mac_vendor', label: 'Vendor' },
 ]
-/** Column chooser (A6): every column the table can show, in display
- *  order. "type" is the device_type column; "tags" is the A10
- *  tagging plug point (the column already exists — A10 owns the
- *  tagging UI, not this page). "trusted" is the Unknown-device badge
- *  column (part of Status today — kept as its own toggle for A1's
- *  bulk-action bar, which reads the same selection state). */
-const ALL_COLUMNS: { key: InventoryColumnKey; label: string }[] = [
-  { key: 'ip', label: 'IP address' },
-  { key: 'hostname', label: 'Hostname' },
-  { key: 'type', label: 'Type' },
-  { key: 'class', label: 'Class' },
-  { key: 'os', label: 'OS' },
-  { key: 'mac', label: 'MAC / Vendor' },
-  { key: 'status', label: 'Status' },
-  { key: 'open_ports', label: 'Open ports' },
-  { key: 'score', label: 'Score' },
-  { key: 'last_seen', label: 'Last seen' },
-  { key: 'tags', label: 'Tags' },
-]
-const DEFAULT_COLUMNS: InventoryColumnKey[] = ['ip', 'hostname', 'type', 'class', 'os', 'mac', 'status', 'open_ports', 'score', 'last_seen', 'tags']
+/** Column chooser (1.17.12): the registry is server-side
+ *  (GET /inventory/columns) — the picker renders from it and never
+ *  hardcodes its own list. FALLBACK_DEFAULT_COLUMNS is only the
+ *  first-paint value before the registry loads; the server's
+ *  `default_columns` is authoritative and replaces it on load. */
+const FALLBACK_DEFAULT_COLUMNS: InventoryColumnKey[] = ['ip', 'hostname', 'type', 'class', 'os', 'mac_address', 'mac_vendor', 'status', 'open_ports', 'score', 'last_seen', 'tags']
+/** Header labels for the first paint before the registry loads —
+ *  the server's registry labels are authoritative. */
+const FALLBACK_LABELS: Record<InventoryColumnKey, string> = {
+  ip: 'IP address', hostname: 'Hostname', first_seen: 'First seen', notes: 'Notes', os: 'OS',
+  mac_address: 'MAC address', mac_vendor: 'Vendor', mac_source: 'MAC source', arp_last_seen: 'ARP last seen', arp_interface: 'ARP interface',
+  snmp: 'SNMP', wmi: 'WMI', findings: 'Findings', resolved_names: 'Resolved names', subdomains: 'Subdomains',
+  score: 'Score', status: 'Status', trusted: 'Trusted', type: 'Type', class: 'Class', tags: 'Tags',
+  open_ports: 'Open ports', last_seen: 'Last seen',
+}
 const COLUMNS_KEY = 'mosnic_inventory_columns'
 const DENSITY_KEY = 'mosnic_inventory_density'
-function loadColumns(): InventoryColumnKey[] {
+/** Parse a /my-settings `inventory_columns` value that may be a JSON
+ *  object or a JSON string (the dashboard's parseLayout pattern). */
+function parseColumnsSetting(value: unknown): string[] | null {
+  try {
+    const raw = typeof value === 'string' ? JSON.parse(value) : value
+    if (raw && typeof raw === 'object' && Array.isArray((raw as { columns?: unknown }).columns)) {
+      return (raw as { columns: unknown[] }).columns.map(String)
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+/** Expand the retired `mac` key to its two halves in place (§3.2),
+ *  keep only keys the registry offers, dedupe, and make sure `ip`
+ *  (always shown) is first. Engine-off columns stay in the list —
+ *  they render nothing until the engine comes back (§4.2). */
+function importColumns(list: string[], offered: Set<string>): InventoryColumnKey[] {
+  const expanded: string[] = []
+  for (const key of list) {
+    if (key === 'mac') expanded.push('mac_address', 'mac_vendor')
+    else expanded.push(key)
+  }
+  const kept = expanded.filter((k, i) => offered.has(k) && expanded.indexOf(k) === i)
+  if (!kept.includes('ip')) kept.unshift('ip')
+  return kept as InventoryColumnKey[]
+}
+/** The one-time localStorage adoption (§3.2): the old local key, if
+ *  any, parsed the same way as a server value. */
+function loadLegacyLocalColumns(): string[] | null {
   try {
     const raw = localStorage.getItem(COLUMNS_KEY)
-    if (!raw) return DEFAULT_COLUMNS
-    const parsed = JSON.parse(raw) as string[]
-    const kept = parsed.filter((c): c is InventoryColumnKey => ALL_COLUMNS.some((a) => a.key === c))
-    return kept.length ? kept : DEFAULT_COLUMNS
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as unknown
+    if (!Array.isArray(parsed)) return null
+    return parsed.map(String)
   } catch {
-    return DEFAULT_COLUMNS
+    return null
   }
 }
 function loadDensity(): 'comfortable' | 'compact' {
@@ -157,7 +183,20 @@ export default function Inventory() {
   // restores them too).
   const [pageSize, setPageSize] = useState(25)
   const [density, setDensity] = useState<'comfortable' | 'compact'>(() => loadDensity())
-  const [visibleColumns, setVisibleColumns] = useState<InventoryColumnKey[]>(() => loadColumns())
+  // 1.17.12: visible columns are server-side (per-user
+  // `inventory_columns` in /my-settings). The state starts at the
+  // default and is replaced by the server value on load; the
+  // registry (columnDefs) is the source of truth for the picker.
+  const [visibleColumns, setVisibleColumns] = useState<InventoryColumnKey[]>(FALLBACK_DEFAULT_COLUMNS)
+  const [columnDefs, setColumnDefs] = useState<ColumnDefinition[]>([])
+  const [defaultColumns, setDefaultColumns] = useState<InventoryColumnKey[]>(FALLBACK_DEFAULT_COLUMNS)
+  const [columnsReady, setColumnsReady] = useState(false)
+  const [columnsDirty, setColumnsDirty] = useState(false)
+  const columnsTimer = useRef<number | null>(null)
+  // Batched aggregates for the Findings / Resolved names / Subdomains
+  // columns (one GET /devices/aggregates call per page; a failure
+  // leaves those cells "—" and never blocks the list).
+  const [aggregates, setAggregates] = useState<Record<string, DeviceAggregate>>({})
   const [showColumns, setShowColumns] = useState(false)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
@@ -186,10 +225,19 @@ export default function Inventory() {
   const [allMatchingSelected, setAllMatchingSelected] = useState(false)
   const [rescanning, setRescanning] = useState<Set<string>>(new Set())
   const [bulkBusy, setBulkBusy] = useState(false)
+  // 1.10.5: review list for the auto-classifier's suggestions.
+  // Checked defaults to the agreeing rows only; a disagreeing row
+  // can never be checked (its checkbox is disabled) — a class is
+  // only applied where device type and suggestion agree.
+  const [suggestions, setSuggestions] = useState<SuggestionReview[]>([])
+  const [showSuggestions, setShowSuggestions] = useState(false)
+  const [checkedSuggestions, setCheckedSuggestions] = useState<Set<string>>(new Set())
+  const [suggestionsBusy, setSuggestionsBusy] = useState(false)
   const { push } = useToast()
   const navigate = useNavigate()
   const { hasPermission, roleName } = usePermissions()
   const canEdit = hasPermission('inventory.edit')
+  const canCustomise = hasPermission('inventory.customise')
   const canRescan = hasPermission('inventory.rescan')
   const canArchive = hasPermission('inventory.archive')
   const canDelete = hasPermission('inventory.delete')
@@ -238,6 +286,53 @@ export default function Inventory() {
   const [jumpText, setJumpText] = useState('')
   const [jumpError, setJumpError] = useState('')
 
+  // 1.10.6: the list query's filter params, shared by the list load
+  // and the CSV export — the export sends exactly the filters the
+  // list shows, so the file and the page can never disagree. The
+  // export adds no skip/limit: GET /devices/export returns every
+  // matching row, not just the visible page.
+  const filterParams = useCallback(
+    () => ({
+      search: search || undefined,
+      // Backend status values are 'active' / 'inactive' (never 'up'/'down').
+      status: status || undefined,
+      os_name: osName || undefined,
+      vendor: vendor || undefined,
+      subnet: subnet || undefined,
+      device_type: deviceType || undefined,
+      asset_class: assetClass || undefined,
+      tag: tagFilter || undefined,
+      // Rogue alerts: trusted=false lists unknown devices only.
+      trusted: unknownOnly ? false : undefined,
+      sort,
+      archived: tab === 'archived' ? true : undefined,
+      // Server-side group filter: when a group is open, the list
+      // shows only that group's rows (paged, same as ungrouped).
+      group_by: selectedGroup && groupBy ? groupBy : undefined,
+      group: selectedGroup && groupBy ? selectedGroup : undefined,
+      // A6 second level: a subgroup view shows only its rows.
+      subgroup_by: selectedSubgroup && subgroupBy ? subgroupBy : undefined,
+      subgroup: selectedSubgroup && subgroupBy ? selectedSubgroup : undefined,
+    }),
+    [search, status, osName, vendor, subnet, deviceType, assetClass, tagFilter, unknownOnly, sort, tab, groupBy, selectedGroup, subgroupBy, selectedSubgroup],
+  )
+
+  const [exportBusy, setExportBusy] = useState(false)
+  async function exportCsv() {
+    setExportBusy(true)
+    try {
+      // 1.17.12 (§8): the export carries the visible columns, in
+      // order — the file is the same table the page shows.
+      const { blob, filename } = await api.download(`/devices/export${buildQuery({ ...filterParams(), columns: visibleColumns.join(',') })}`)
+      saveBlob(blob, filename)
+      push('success', `Exported ${total} device${total === 1 ? '' : 's'} to ${filename}`)
+    } catch (e) {
+      push('error', getErrorMessage(e))
+    } finally {
+      setExportBusy(false)
+    }
+  }
+
   const load = useCallback(() => {
     setLoading(true)
     // Server-side pagination: the backend returns X-Total-Count, so
@@ -246,26 +341,7 @@ export default function Inventory() {
     api
       .getPage<Device>(
         `/devices${buildQuery({
-          search: search || undefined,
-          // Backend status values are 'active' / 'inactive' (never 'up'/'down').
-          status: status || undefined,
-          os_name: osName || undefined,
-          vendor: vendor || undefined,
-          subnet: subnet || undefined,
-          device_type: deviceType || undefined,
-          asset_class: assetClass || undefined,
-          tag: tagFilter || undefined,
-          // Rogue alerts: trusted=false lists unknown devices only.
-          trusted: unknownOnly ? false : undefined,
-          sort,
-          archived: tab === 'archived' ? true : undefined,
-          // Server-side group filter: when a group is open, the list
-          // shows only that group's rows (paged, same as ungrouped).
-          group_by: selectedGroup && groupBy ? groupBy : undefined,
-          group: selectedGroup && groupBy ? selectedGroup : undefined,
-          // A6 second level: a subgroup view shows only its rows.
-          subgroup_by: selectedSubgroup && subgroupBy ? subgroupBy : undefined,
-          subgroup: selectedSubgroup && subgroupBy ? selectedSubgroup : undefined,
+          ...filterParams(),
           skip: (page - 1) * pageSize,
           limit: pageSize,
         })}`,
@@ -326,7 +402,7 @@ export default function Inventory() {
       setGroupsTotal(0)
       setGroupsError('')
     }
-  }, [search, status, osName, vendor, subnet, deviceType, assetClass, tagFilter, page, pageSize, sort, tab, unknownOnly, groupBy, subgroupBy, selectedGroup, selectedSubgroup])
+  }, [filterParams, search, status, osName, vendor, subnet, deviceType, assetClass, tagFilter, page, pageSize, sort, tab, unknownOnly, groupBy, subgroupBy, selectedGroup, selectedSubgroup])
 
   // A10: asset classes + tags for the filters / edit modal / bulk
   // classify (one call each; a failure leaves the selects empty,
@@ -334,6 +410,7 @@ export default function Inventory() {
   useEffect(() => {
     api.getAssetClasses().then(setAssetClasses).catch(() => undefined)
     api.getTags().then(setAllTags).catch(() => undefined)
+    loadSuggestions()
   }, [])
 
   // Saved views: loaded once (per-user list from the API).
@@ -341,14 +418,94 @@ export default function Inventory() {
     listInventoryViews().then(setSavedViews).catch(() => undefined)
   }, [])
 
-  // Persist display preferences locally (a saved view restores them
-  // too — see applyView).
+  // 1.17.12 (§3): load the column registry + the user's saved
+  // choice on mount. Server row wins; otherwise a stale local value
+  // is imported once into the server row and the local key is
+  // deleted; otherwise the registry default applies. The table never
+  // waits on the preference call — it paints with the default first.
   useEffect(() => {
-    try { localStorage.setItem(COLUMNS_KEY, JSON.stringify(visibleColumns)) } catch { /* private mode */ }
-  }, [visibleColumns])
+    let cancelled = false
+    Promise.all([
+      getInventoryColumns().catch(() => null),
+      api.get<Record<string, unknown>>('/my-settings').catch(() => null),
+    ]).then(([colsRes, settings]) => {
+      if (cancelled) return
+      const defs = colsRes?.columns || []
+      const serverDefault = (colsRes?.default_columns?.length
+        ? colsRes.default_columns
+        : FALLBACK_DEFAULT_COLUMNS) as InventoryColumnKey[]
+      setColumnDefs(defs)
+      setDefaultColumns(serverDefault)
+      const offered = new Set(defs.map((d) => d.key))
+      const stored = parseColumnsSetting(settings?.inventory_columns)
+      let next: InventoryColumnKey[] | null = null
+      if (stored) {
+        next = importColumns(stored, offered)
+        try { localStorage.removeItem(COLUMNS_KEY) } catch { /* private mode */ }
+      } else {
+        const local = loadLegacyLocalColumns()
+        if (local && local.length) {
+          next = importColumns(local, offered)
+          // Import once (§3.2): persist the imported choice so it
+          // follows the user between devices, then drop the key.
+          if (canCustomise) {
+            api.put('/my-settings', { inventory_columns: { columns: next } }).catch(() => undefined)
+          }
+          try { localStorage.removeItem(COLUMNS_KEY) } catch { /* private mode */ }
+        }
+      }
+      if (!next || next.length === 0) next = serverDefault
+      setVisibleColumns(next)
+      setColumnsReady(true)
+    })
+    return () => { cancelled = true }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // 1.17.12 (§3.1): picker changes save to the server, debounced
+  // like the dashboard range picker. No separate Save button — the
+  // choice applies immediately. Views set columnsDirty=false (a view
+  // overrides for this session only, §3.3), so applying one never
+  // overwrites the base choice.
+  useEffect(() => {
+    if (!columnsReady || !columnsDirty || !canCustomise) return
+    if (columnsTimer.current !== null) window.clearTimeout(columnsTimer.current)
+    columnsTimer.current = window.setTimeout(() => {
+      columnsTimer.current = null
+      api.put('/my-settings', { inventory_columns: { columns: visibleColumns } })
+        .then(() => setColumnsDirty(false))
+        .catch((e) => push('error', getErrorMessage(e)))
+    }, 500)
+    return () => {
+      if (columnsTimer.current !== null) window.clearTimeout(columnsTimer.current)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visibleColumns, columnsDirty, columnsReady, canCustomise])
+
+  // Persist density locally (unchanged by this build — density is
+  // still a local preference, not a server one).
   useEffect(() => {
     try { localStorage.setItem(DENSITY_KEY, density) } catch { /* private mode */ }
   }, [density])
+
+  // 1.17.12 (§6.2): batched aggregates for the Findings / Resolved
+  // names / Subdomains columns — one call per page, only when at
+  // least one aggregate column is visible. A failure leaves those
+  // cells "—" and never blocks the list.
+  useEffect(() => {
+    const needAgg = visibleColumns.some((c) => c === 'findings' || c === 'resolved_names' || c === 'subdomains')
+    if (!needAgg || devices.length === 0) return
+    let cancelled = false
+    getDeviceAggregates(devices.map((d) => d.id))
+      .then((rows) => {
+        if (cancelled) return
+        const map: Record<string, DeviceAggregate> = {}
+        for (const r of asArray<DeviceAggregate>(rows)) map[String(r.device_id)] = r
+        setAggregates(map)
+      })
+      .catch(() => { if (!cancelled) setAggregates({}) })
+    return () => { cancelled = true }
+  }, [devices, visibleColumns])
 
   useEffect(() => {
     const t = setTimeout(load, 300)
@@ -471,6 +628,52 @@ export default function Inventory() {
       push('error', getErrorMessage(e))
     } finally {
       setBulkBusy(false)
+    }
+  }
+
+  /** 1.10.5: load the suggestions review list (unclassified devices
+   *  with a suggested class). Checked defaults to the agreeing rows
+   *  only. A failure (older backend / no permission) leaves the
+   *  panel hidden, never blocks the list. */
+  async function loadSuggestions() {
+    try {
+      const rows = await api.getSuggestionReview()
+      setSuggestions(rows)
+      setCheckedSuggestions(new Set(rows.filter((r) => r.agrees).map((r) => r.device_id)))
+    } catch {
+      setSuggestions([])
+    }
+  }
+
+  /** 1.10.5: apply the checked suggestions through the existing
+   *  bulk-classify endpoint (one call per suggested class — the
+   *  endpoint takes a single class). Only agreeing rows can be
+   *  checked, so a disagreeing suggestion is never applied here. */
+  async function applyCheckedSuggestions() {
+    const chosen = suggestions.filter((r) => checkedSuggestions.has(r.device_id) && r.agrees)
+    if (chosen.length === 0) {
+      push('error', 'Nothing to apply — only agreeing suggestions can be applied')
+      return
+    }
+    setSuggestionsBusy(true)
+    try {
+      const byClass = new Map<string, string[]>()
+      for (const r of chosen) {
+        const cls = r.suggested_asset_class || ''
+        byClass.set(cls, [...(byClass.get(cls) || []), r.device_id])
+      }
+      let done = 0
+      for (const [cls, ids] of byClass) {
+        const res = await api.bulkClassifyDevices({ ids, asset_class: cls })
+        done += res.classified
+      }
+      push('success', `Applied ${done} suggested class${done === 1 ? '' : 'es'}`)
+      loadSuggestions()
+      load()
+    } catch (e) {
+      push('error', getErrorMessage(e))
+    } finally {
+      setSuggestionsBusy(false)
     }
   }
 
@@ -933,6 +1136,42 @@ export default function Inventory() {
     }
   }
 
+  /** 1.17.12 (§4): picker helpers — toggle a column (a newly ticked
+   *  column lands in registry order), move it up/down (the stored
+   *  list order IS the display order), reset to the standard columns.
+   *  Every change marks the choice dirty so the debounced save
+   *  persists it; a column whose engine is off cannot be ticked. */
+  function toggleColumn(key: InventoryColumnKey) {
+    if (!canCustomise) return
+    const def = columnDefs.find((d) => d.key === key)
+    if (def && !def.available && !visibleColumns.includes(key)) return
+    setVisibleColumns((prev) => {
+      if (prev.includes(key)) return prev.filter((x) => x !== key)
+      const next = [...prev, key]
+      const order = columnDefs.map((d) => d.key)
+      next.sort((a, b) => order.indexOf(a) - order.indexOf(b))
+      return next
+    })
+    setColumnsDirty(true)
+  }
+  function moveColumn(key: InventoryColumnKey, dir: -1 | 1) {
+    if (!canCustomise) return
+    setVisibleColumns((prev) => {
+      const i = prev.indexOf(key)
+      const j = i + dir
+      if (i < 0 || j < 0 || j >= prev.length) return prev
+      const next = [...prev]
+      ;[next[i], next[j]] = [next[j], next[i]]
+      return next
+    })
+    setColumnsDirty(true)
+  }
+  function resetColumns() {
+    if (!canCustomise) return
+    setVisibleColumns(defaultColumns)
+    setColumnsDirty(true)
+  }
+
   function applyView(v: InventoryView) {
     const f = (v.filters || {}) as Record<string, unknown>
     setSearch(typeof f.search === 'string' ? f.search : '')
@@ -951,7 +1190,17 @@ export default function Inventory() {
     setSubgroupBy(typeof f.subgroup_by === 'string' ? (f.subgroup_by as '' | InventoryGroupBy) : '')
     setSelectedSubgroup(typeof f.subgroup === 'string' ? f.subgroup : null)
     if (Array.isArray(v.columns) && v.columns.length) {
-      setVisibleColumns(v.columns.filter((c): c is InventoryColumnKey => ALL_COLUMNS.some((a) => a.key === c)))
+      // 1.17.12 (§3.3): a view's columns are filtered to registry
+      // keys the caller can see (a retired `mac` expands to its two
+      // halves); applying a view overrides the columns for this
+      // session only — the base choice is untouched, so the pending
+      // save is cancelled and the choice is not marked dirty.
+      const imported = importColumns(v.columns.map(String), new Set(columnDefs.map((d) => d.key)))
+      if (imported.length) {
+        if (columnsTimer.current !== null) window.clearTimeout(columnsTimer.current)
+        setColumnsDirty(false)
+        setVisibleColumns(imported)
+      }
     }
     if (v.density === 'compact' || v.density === 'comfortable') setDensity(v.density)
     if (PAGE_SIZES.includes(v.page_size)) setPageSize(v.page_size)
@@ -1030,18 +1279,151 @@ export default function Inventory() {
   const groupByLabel = GROUP_BY_OPTIONS.find((o) => o.value === groupBy)?.label.replace('Group by ', '') || ''
   // A6: density + column chooser state for the table below.
   const cellPad = density === 'compact' ? 'px-3 py-1.5' : 'px-4 py-3'
-  const hasCol = (c: InventoryColumnKey) => visibleColumns.includes(c)
+  // 1.17.12: the table renders from `visibleColumns` in stored
+  // order — no hardcoded column list anywhere on this page. The
+  // registry supplies the labels; FALLBACK_LABELS covers only the
+  // first paint before the registry loads.
+  const columnLabel = (key: InventoryColumnKey) =>
+    columnDefs.find((d) => d.key === key)?.label ?? FALLBACK_LABELS[key]
+  function renderCell(d: Device, key: InventoryColumnKey) {
+    const id = String(d.id)
+    const agg = aggregates[id]
+    switch (key) {
+      case 'ip':
+        return (
+          <td key={key} className={`${cellPad} font-mono text-xs`}>
+            <span className="inline-flex items-center gap-1">
+              <Link to={`/devices/${d.id}`} className="font-medium hover:text-teal-600" onClick={(e) => e.stopPropagation()}>{d.ip}</Link>
+              <IntelButton target={d.ip} kind="ip" />
+            </span>
+          </td>
+        )
+      case 'hostname':
+        return <td key={key} className={cellPad}>{d.hostname || '—'}</td>
+      case 'first_seen':
+        return <td key={key} className={`${cellPad} text-xs text-slate-500`}>{formatDateTime(d.first_seen)}</td>
+      case 'notes':
+        return (
+          <td key={key} className={cellPad}>
+            {d.notes ? <span className="block max-w-56 truncate" title={d.notes}>{d.notes}</span> : '—'}
+          </td>
+        )
+      case 'os':
+        return <td key={key} className={cellPad}>{d.os_name || 'Unknown'}</td>
+      case 'mac_address':
+        return (
+          <td key={key} className={`${cellPad} font-mono text-xs`}>
+            <span title={d.mac_address ? undefined : 'no MAC seen yet'}>{d.mac_address || '—'}</span>
+          </td>
+        )
+      case 'mac_vendor':
+        return <td key={key} className={`${cellPad} text-xs`}>{d.mac_address ? (d.mac_vendor || 'Unknown vendor') : '—'}</td>
+      case 'mac_source':
+        return <td key={key} className={cellPad}>{d.arp_source || '—'}</td>
+      case 'arp_last_seen':
+        return <td key={key} className={`${cellPad} text-xs text-slate-500`}>{formatDateTime(d.arp_last_seen)}</td>
+      case 'arp_interface':
+        return <td key={key} className={cellPad}>{d.arp_interface || '—'}</td>
+      case 'snmp': {
+        const text = [d.snmp_sysname, d.snmp_sysdescr].filter(Boolean).join(' — ')
+        return (
+          <td key={key} className={cellPad}>
+            {text ? <span className="block max-w-56 truncate" title={text}>{text}</span> : '—'}
+          </td>
+        )
+      }
+      case 'wmi': {
+        const text = [d.wmi_hostname, d.wmi_os_name].filter(Boolean).join(' — ')
+        return (
+          <td key={key} className={cellPad}>
+            {text ? <span className="block max-w-56 truncate" title={text}>{text}</span> : '—'}
+          </td>
+        )
+      }
+      case 'findings':
+        return (
+          <td key={key} className={`${cellPad} tabular-nums`}>
+            {agg?.findings_total == null ? '—' : (
+              <span className="inline-flex items-center gap-1.5">
+                <Link to={`/devices/${d.id}`} className="font-medium hover:text-teal-600" onClick={(e) => e.stopPropagation()}>{agg.findings_total}</Link>
+                {agg.findings_worst && <SeverityBadge severity={agg.findings_worst} />}
+              </span>
+            )}
+          </td>
+        )
+      case 'resolved_names':
+        return <td key={key} className={`${cellPad} tabular-nums`}>{agg?.resolved_names == null ? '—' : agg.resolved_names}</td>
+      case 'subdomains':
+        return <td key={key} className={`${cellPad} tabular-nums`}>{agg?.subdomains == null ? '—' : agg.subdomains}</td>
+      case 'score':
+        return (
+          <td key={key} className={cellPad}>
+            {scores[id] ? <ScoreBadge score={scores[id].score} band={scores[id].band} /> : '—'}
+          </td>
+        )
+      case 'status':
+        return (
+          <td key={key} className={cellPad}>
+            <Badge color={statusColor(d.status)}>{d.status}</Badge>
+            {d.trusted === false && <span className="ml-1"><Badge color="amber">Unknown device</Badge></span>}
+          </td>
+        )
+      case 'trusted':
+        return (
+          <td key={key} className={cellPad}>
+            {d.trusted === true
+              ? <Badge color="teal">Trusted</Badge>
+              : d.trusted === false
+                ? <Badge color="amber">Unknown device</Badge>
+                : '—'}
+          </td>
+        )
+      case 'type':
+        return <td key={key} className={cellPad}>{d.device_type || 'Unclassified'}</td>
+      case 'class':
+        return (
+          <td key={key} className={cellPad}>
+            {d.asset_class || 'Unclassified'}
+            {d.classification_source === 'auto' && <span className="ml-1"><Badge color="slate">auto</Badge></span>}
+            {!d.asset_class && d.suggested_asset_class && (
+              <span className="block text-xs text-slate-500">Suggested: {d.suggested_asset_class}{d.suggested_confidence != null ? ` (${Math.round(d.suggested_confidence * 100)}%)` : ''}</span>
+            )}
+          </td>
+        )
+      case 'tags':
+        return (
+          <td key={key} className={cellPad}>
+            {(d.tags || []).map((t) => (
+              <Badge key={t} color="teal">{t}</Badge>
+            ))}
+          </td>
+        )
+      case 'open_ports':
+        return <td key={key} className={`${cellPad} tabular-nums`}>{d.open_ports ?? '—'}</td>
+      case 'last_seen':
+        return <td key={key} className={`${cellPad} text-xs text-slate-500`}>{formatDateTime(d.last_seen)}</td>
+    }
+  }
 
   return (
     <div>
-      <PageHeader title="Inventory" sub="Discovered hosts and devices — click a row to open its host detail" />
-      {(!canEdit || !canRescan || !canArchive || !canDelete || !canPurge) && (
+      <PageHeader
+        title="Inventory"
+        sub="Discovered hosts and devices — click a row to open its host detail"
+        actions={
+          <Button variant="secondary" disabled={exportBusy} onClick={() => void exportCsv()}>
+            {exportBusy ? 'Exporting…' : 'Export CSV'}
+          </Button>
+        }
+      />
+      {(!canEdit || !canRescan || !canArchive || !canDelete || !canPurge || !canCustomise) && (
         <div className="mb-4 space-y-1">
           {!canEdit && <PermissionNote permission="inventory.edit" action="editing devices (notes and tags)" />}
           {!canRescan && <PermissionNote permission="inventory.rescan" action="rescanning devices" />}
           {!canArchive && <PermissionNote permission="inventory.archive" action="archiving devices" />}
           {!canDelete && <PermissionNote permission="inventory.delete" action="deleting devices" />}
           {!canPurge && <PermissionNote permission="purge.run" action="purging devices" />}
+          {!canCustomise && <PermissionNote permission="inventory.customise" action="changing your Inventory columns" />}
         </div>
       )}
       <div className="mb-4 flex flex-wrap gap-2">
@@ -1141,25 +1523,55 @@ export default function Inventory() {
         </select>
         <div className="relative">
           <Button variant="secondary" onClick={() => setShowColumns((v) => !v)} aria-expanded={showColumns}>
-            Columns ({visibleColumns.length}/{ALL_COLUMNS.length})
+            {columnsReady ? `Columns (${visibleColumns.length}/${columnDefs.length})` : `Columns (${visibleColumns.length})`}
           </Button>
           {showColumns && (
-            <div className="absolute z-20 mt-1 w-56 rounded-lg border border-slate-200 bg-white p-3 shadow-lg dark:border-slate-700 dark:bg-slate-900">
+            <div className="absolute z-20 mt-1 max-h-[70vh] w-72 overflow-y-auto rounded-lg border border-slate-200 bg-white p-3 shadow-lg dark:border-slate-700 dark:bg-slate-900">
               <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">Show columns</p>
-              {ALL_COLUMNS.map((c) => (
-                <label key={c.key} className="flex items-center gap-2 py-1 text-sm">
-                  <input
-                    type="checkbox"
-                    className="h-4 w-4 accent-teal-600"
-                    checked={visibleColumns.includes(c.key)}
-                    disabled={c.key === 'ip'}
-                    onChange={() => setVisibleColumns((prev) => (prev.includes(c.key) ? prev.filter((x) => x !== c.key) : [...ALL_COLUMNS.filter((a) => [...prev, c.key].includes(a.key)).map((a) => a.key)]))}
-                  />
-                  {c.label}{c.key === 'ip' && ' (always shown)'}
-                </label>
-              ))}
+              {!columnsReady && <p className="py-2 text-sm text-slate-500">Loading columns…</p>}
+              {columnDefs.length > 0 && (() => {
+                const groups: { name: string; defs: ColumnDefinition[] }[] = []
+                for (const d of columnDefs) {
+                  const g = groups.find((x) => x.name === d.group)
+                  if (g) g.defs.push(d)
+                  else groups.push({ name: d.group, defs: [d] })
+                }
+                return groups.map((g) => (
+                  <div key={g.name} className="mb-2">
+                    <p className="mb-1 text-xs font-semibold uppercase tracking-wide text-slate-400">{g.name}</p>
+                    {g.defs.map((c) => {
+                      const ticked = visibleColumns.includes(c.key)
+                      const disabled = !canCustomise || c.key === 'ip' || (!c.available && !ticked)
+                      return (
+                        <div key={c.key} className={`flex items-center gap-2 py-1 text-sm ${c.available ? '' : 'text-slate-400 dark:text-slate-500'}`}>
+                          <input
+                            type="checkbox"
+                            className="h-4 w-4 accent-teal-600"
+                            checked={ticked}
+                            disabled={disabled}
+                            onChange={() => toggleColumn(c.key)}
+                            aria-label={`Show column ${c.label}`}
+                          />
+                          <span className="min-w-0 flex-1">
+                            {c.label}{c.key === 'ip' && ' (always shown)'}
+                            {!c.available && c.unavailable_reason && (
+                              <span className="block text-xs text-slate-400">{c.unavailable_reason}</span>
+                            )}
+                          </span>
+                          {ticked && c.key !== 'ip' && (
+                            <span className="flex shrink-0 gap-0.5">
+                              <button type="button" aria-label={`Move ${c.label} up`} disabled={!canCustomise || visibleColumns.indexOf(c.key) <= 1} onClick={() => moveColumn(c.key, -1)} className="rounded px-1 text-slate-500 hover:bg-slate-100 disabled:opacity-30 dark:hover:bg-slate-800">↑</button>
+                              <button type="button" aria-label={`Move ${c.label} down`} disabled={!canCustomise || visibleColumns.indexOf(c.key) >= visibleColumns.length - 1} onClick={() => moveColumn(c.key, 1)} className="rounded px-1 text-slate-500 hover:bg-slate-100 disabled:opacity-30 dark:hover:bg-slate-800">↓</button>
+                            </span>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                ))
+              })()}
               <div className="mt-2 flex justify-end gap-2">
-                <Button variant="secondary" onClick={() => setVisibleColumns(DEFAULT_COLUMNS)}>Reset</Button>
+                <Button variant="secondary" disabled={!canCustomise} onClick={resetColumns}>Reset to the standard columns</Button>
                 <Button onClick={() => setShowColumns(false)}>Done</Button>
               </div>
             </div>
@@ -1336,6 +1748,66 @@ export default function Inventory() {
           </span>
         </div>
       )}
+      {canEdit && suggestions.length > 0 && (
+        <div className="mb-4 rounded-lg border border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
+          <button
+            type="button"
+            onClick={() => setShowSuggestions((v) => !v)}
+            className="flex w-full items-center justify-between text-left"
+            aria-expanded={showSuggestions}
+          >
+            <span className="text-sm font-semibold">
+              Review suggested classes ({suggestions.filter((s) => s.agrees).length} of {suggestions.length} agree with the device type)
+            </span>
+            <span className="text-sm text-slate-500">{showSuggestions ? 'Hide' : 'Review'}</span>
+          </button>
+          {showSuggestions && (
+            <>
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                The scanner suggested a class for these unclassified devices. Only rows where the device type agrees with the suggestion can be applied — the rest stay unclassified for you to decide. Nothing is applied until you press the button below.
+              </p>
+              <ul className="mt-2 space-y-1">
+                {suggestions.map((s) => (
+                  <li key={s.device_id} className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
+                    <input
+                      type="checkbox"
+                      className="h-4 w-4 accent-teal-600"
+                      disabled={!s.agrees || suggestionsBusy}
+                      checked={checkedSuggestions.has(s.device_id)}
+                      onChange={(e) => {
+                        setCheckedSuggestions((prev) => {
+                          const next = new Set(prev)
+                          if (e.target.checked) next.add(s.device_id)
+                          else next.delete(s.device_id)
+                          return next
+                        })
+                      }}
+                      aria-label={`Apply suggested class ${s.suggested_asset_class} to ${s.ip}`}
+                    />
+                    <span className="font-mono">{s.ip}</span>
+                    {s.hostname && <span className="text-slate-500">{s.hostname}</span>}
+                    <span>
+                      Suggested: <strong>{s.suggested_asset_class}</strong>
+                      {s.suggested_confidence != null ? ` (${Math.round(s.suggested_confidence * 100)}%)` : ''}
+                    </span>
+                    <span className="text-slate-500">Type: {s.device_type || 'unknown'}</span>
+                    {s.agrees ? (
+                      <span className="rounded bg-teal-100 px-1.5 py-0.5 text-xs text-teal-800 dark:bg-teal-900 dark:text-teal-200">Agrees with device type</span>
+                    ) : (
+                      <span className="rounded bg-amber-100 px-1.5 py-0.5 text-xs text-amber-800 dark:bg-amber-900 dark:text-amber-200">Does not agree — left unclassified</span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+              <div className="mt-3">
+                <Button onClick={applyCheckedSuggestions} disabled={suggestionsBusy || checkedSuggestions.size === 0}>
+                  {suggestionsBusy ? 'Applying…' : `Apply ${checkedSuggestions.size} selected`}
+                </Button>
+              </div>
+            </>
+          )}
+        </div>
+      )}
       {selectedIds.size > 0 && canSelect && (
         <LifecycleBar
           count={selectedIds.size}
@@ -1419,17 +1891,9 @@ export default function Inventory() {
                       />
                     </th>
                   )}
-                  {hasCol('ip') && <th className={cellPad}>IP Address</th>}
-                  {hasCol('hostname') && <th className={cellPad}>Hostname</th>}
-                  {hasCol('type') && <th className={cellPad}>Type</th>}
-                  {hasCol('class') && <th className={cellPad}>Class</th>}
-                  {hasCol('os') && <th className={cellPad}>OS</th>}
-                  {hasCol('mac') && <th className={cellPad}>MAC / Vendor</th>}
-                  {hasCol('status') && <th className={cellPad}>Status</th>}
-                  {hasCol('open_ports') && <th className={cellPad}>Open Ports</th>}
-                  {hasCol('score') && <th className={cellPad}>Score</th>}
-                  {hasCol('last_seen') && <th className={cellPad}>Last Seen</th>}
-                  {hasCol('tags') && <th className={cellPad}>Tags</th>}
+                  {visibleColumns.map((c) => (
+                    <th key={c} className={cellPad}>{columnLabel(c)}</th>
+                  ))}
                   <th className={cellPad}>Actions</th>
                 </tr>
               </thead>
@@ -1454,39 +1918,7 @@ export default function Inventory() {
                             />
                           </td>
                         )}
-                        {hasCol('ip') && (
-                          <td className={`${cellPad} font-mono text-xs`}>
-                            <Link to={`/devices/${d.id}`} className="font-medium hover:text-teal-600" onClick={(e) => e.stopPropagation()}>{d.ip}</Link>
-                          </td>
-                        )}
-                        {hasCol('hostname') && <td className={cellPad}>{d.hostname || '—'}</td>}
-                        {hasCol('type') && <td className={cellPad}>{d.device_type || 'Unclassified'}</td>}
-                        {hasCol('class') && (
-                          <td className={cellPad}>
-                            {d.asset_class || 'Unclassified'}
-                            {d.classification_source === 'auto' && <span className="ml-1"><Badge color="slate">auto</Badge></span>}
-                            {!d.asset_class && d.suggested_asset_class && (
-                              <span className="block text-xs text-slate-500">Suggested: {d.suggested_asset_class}{d.suggested_confidence != null ? ` (${Math.round(d.suggested_confidence * 100)}%)` : ''}</span>
-                            )}
-                          </td>
-                        )}
-                        {hasCol('os') && <td className={cellPad}>{d.os_name || 'Unknown'}</td>}
-                        {hasCol('mac') && <td className={`${cellPad} text-xs`}>{d.mac_address || '—'}{d.mac_address ? <span className="block text-slate-500">{d.mac_vendor || 'Unknown vendor'}</span> : null}</td>}
-                        {hasCol('status') && <td className={cellPad}><Badge color={statusColor(d.status)}>{d.status}</Badge>{d.trusted === false && <span className="ml-1"><Badge color="amber">Unknown device</Badge></span>}</td>}
-                        {hasCol('open_ports') && <td className={`${cellPad} tabular-nums`}>{d.open_ports ?? '—'}</td>}
-                        {hasCol('score') && (
-                          <td className={cellPad}>
-                            {scores[id] ? <ScoreBadge score={scores[id].score} band={scores[id].band} /> : '—'}
-                          </td>
-                        )}
-                        {hasCol('last_seen') && <td className={`${cellPad} text-xs text-slate-500`}>{formatDateTime(d.last_seen)}</td>}
-                        {hasCol('tags') && (
-                          <td className={cellPad}>
-                            {(d.tags || []).map((t) => (
-                              <Badge key={t} color="teal">{t}</Badge>
-                            ))}
-                          </td>
-                        )}
+                        {visibleColumns.map((c) => renderCell(d, c))}
                         <td className={cellPad} onClick={(e) => e.stopPropagation()}>
                           <div className="flex flex-wrap gap-1">
                             <Button variant="secondary" onClick={() => toggleExpand(d)} aria-expanded={isExpanded}>

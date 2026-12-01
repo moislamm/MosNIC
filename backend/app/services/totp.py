@@ -48,12 +48,13 @@ from datetime import datetime, timedelta
 
 import pyotp
 import qrcode
-from cryptography.fernet import Fernet, InvalidToken
 from jose import JWTError, jwt
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
 from ..models import Setting, User
+from .secrets import decrypt_secret as _decrypt_secret
+from .secrets import encrypt_secret as _encrypt_secret
 
 ISSUER = "MosNIC"
 
@@ -70,26 +71,22 @@ _totp_failures: dict[str, int] = {}  # jti -> failed attempts so far
 _BACKUP_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O/1/I
 
 
-def _fernet() -> Fernet:
-    """Fernet keyed by SHA-256(SECRET_KEY) — see module docstring."""
-    digest = hashlib.sha256(get_settings().SECRET_KEY.encode("utf-8")).digest()
-    return Fernet(base64.urlsafe_b64encode(digest))
+def _fernet():
+    """Kept for backwards compatibility: the single key derivation
+    now lives in services/secrets.py (1.10.7 ARP sync vault)."""
+    from .secrets import _fernet as _shared_fernet
+    return _shared_fernet()
 
 
 def encrypt_totp_secret(secret: str) -> str:
-    return _fernet().encrypt(secret.encode("utf-8")).decode("utf-8")
+    return _encrypt_secret(secret)
 
 
 def decrypt_totp_secret(encrypted: str | None) -> str | None:
     """Returns the plaintext secret, or None when there is nothing stored
     or the stored value cannot be decrypted (e.g. SECRET_KEY rotated —
     caller treats that as 'TOTP unusable, needs superadmin reset')."""
-    if not encrypted:
-        return None
-    try:
-        return _fernet().decrypt(encrypted.encode("utf-8")).decode("utf-8")
-    except (InvalidToken, ValueError):
-        return None
+    return _decrypt_secret(encrypted)
 
 
 def generate_totp_secret() -> str:

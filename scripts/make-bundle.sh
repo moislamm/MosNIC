@@ -21,7 +21,7 @@ cd "${PROJECT_DIR}"
 
 # Ownership (found live 2026-11-28): this script may run as root (via the
 # upgrader sidecar), but the bundle file it writes must stay owned by the
-# project directory's owner (the project owner) so they can manage
+# project directory's owner (mosnic on the server) so mosnic can manage
 # and delete it. See the same block in snapshot.sh / rollback.sh /
 # upgrade.sh for the full story.
 PROJECT_OWNER="$(stat -c '%u:%g' "${PROJECT_DIR}" 2>/dev/null || echo "")"
@@ -87,6 +87,7 @@ mkdir -p "${STAGE}/tree"
 tar --exclude='.git' --exclude='snapshots' --exclude='backups' \
     --exclude='releases' --exclude='.env' --exclude='node_modules' \
     --exclude='dist' --exclude='__pycache__' --exclude='*.pyc' \
+    --exclude='.venv' \
     --exclude='./manifest.json' --exclude='manifest.json' \
     -cf - . | tar -xf - -C "${STAGE}/tree"
 printf '%s\n' "${VERSION}" > "${STAGE}/tree/VERSION"

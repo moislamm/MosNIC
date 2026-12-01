@@ -151,7 +151,7 @@ class _FakeDockerHandler(BaseHTTPRequestHandler):
                  "State": "running", "Status": "Up 2 hours"},
                 {"Id": "zap1", "Names": ["/nnic-zap"], "Image": "zaproxy/zap-bare",
                  "State": "running", "Status": "Up 1 hour"},
-                {"Id": "other1", "Names": ["/otherapp"], "Image": "otherapp:latest",
+                {"Id": "scope1", "Names": ["/otherapp"], "Image": "otherapp:latest",
                  "State": "running", "Status": "Up 5 days"},
                 {"Id": "box1", "Names": ["/netbox"], "Image": "netbox:latest",
                  "State": "running", "Status": "Up 5 days"},
@@ -219,7 +219,7 @@ def test_collect_against_fake_docker_only_gets_mosnic(fake_docker_sock):
     methods = {m for m, _ in _FakeDockerHandler.seen}
     assert methods == {"GET"}
     touched = " ".join(p for _, p in _FakeDockerHandler.seen)
-    assert "other1" not in touched and "box1" not in touched
+    assert "scope1" not in touched and "box1" not in touched
     assert "otherapp" not in touched and "netbox" not in touched
 
 
@@ -347,20 +347,20 @@ def test_devices_default_sort_pagination_stable_with_last_seen_ties(client, auth
 
 def test_devices_groups_api(client, auth_headers):
     _seed_devices(6, ip_prefix="192.168.1.")
-    _seed_devices(4, ip_prefix="192.168.2.", os_name="Windows", mac_vendor="HP")
+    _seed_devices(4, ip_prefix="192.168.13.", os_name="Windows", mac_vendor="HP")
     r = client.get("/api/v1/devices/groups?group_by=subnet", headers=auth_headers)
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["group_by"] == "subnet" and body["total"] == 10
     by_key = {g["key"]: g["count"] for g in body["groups"]}
-    assert by_key == {"192.168.1.0/24": 6, "192.168.2.0/24": 4}
+    assert by_key == {"192.168.1.0/24": 6, "192.168.13.0/24": 4}
     r = client.get("/api/v1/devices/groups?group_by=os", headers=auth_headers)
     assert {g["key"]: g["count"] for g in r.json()["groups"]} == {"Linux": 6, "Windows": 4}
     r = client.get("/api/v1/devices/groups?group_by=vendor", headers=auth_headers)
     assert {g["key"]: g["count"] for g in r.json()["groups"]} == {"Cisco": 6, "HP": 4}
     # Group counts respect the list filters.
     r = client.get("/api/v1/devices/groups?group_by=subnet&os_name=Windows", headers=auth_headers)
-    assert r.json()["groups"] == [{"key": "192.168.2.0/24", "label": "192.168.2.0/24", "count": 4}]
+    assert r.json()["groups"] == [{"key": "192.168.13.0/24", "label": "192.168.13.0/24", "count": 4}]
     assert client.get("/api/v1/devices/groups?group_by=nope", headers=auth_headers).status_code == 400
     assert client.get("/api/v1/devices/groups", headers=auth_headers).status_code == 422
     assert client.get("/api/v1/devices/groups?group_by=os").status_code == 401
@@ -368,7 +368,7 @@ def test_devices_groups_api(client, auth_headers):
 
 def test_devices_list_group_filter_sort_and_total(client, auth_headers):
     _seed_devices(30, ip_prefix="192.168.1.")
-    _seed_devices(30, ip_prefix="192.168.2.", os_name="Windows", mac_vendor="HP")
+    _seed_devices(30, ip_prefix="192.168.13.", os_name="Windows", mac_vendor="HP")
     # Exact total via X-Total-Count (the UI's Pagination now uses it).
     r = client.get("/api/v1/devices?limit=25", headers=auth_headers)
     assert r.status_code == 200, r.text
@@ -377,10 +377,10 @@ def test_devices_list_group_filter_sort_and_total(client, auth_headers):
     r = client.get("/api/v1/devices?limit=25&skip=25", headers=auth_headers)
     assert len(r.json()) == 25
     # Server-side group filter.
-    r = client.get("/api/v1/devices?group_by=subnet&group=192.168.2.0/24&limit=500",
+    r = client.get("/api/v1/devices?group_by=subnet&group=192.168.13.0/24&limit=500",
                    headers=auth_headers)
     assert r.headers["x-total-count"] == "30"
-    assert all(d["ip"].startswith("192.168.2.") for d in r.json())
+    assert all(d["ip"].startswith("192.168.13.") for d in r.json())
     r = client.get("/api/v1/devices?group_by=vendor&group=HP&limit=500", headers=auth_headers)
     assert r.headers["x-total-count"] == "30"
     # Vendor + subnet substring filters, new sort keys.

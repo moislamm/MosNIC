@@ -1,16 +1,18 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
-import { Link } from 'react-router-dom'
-import { api, asArray, buildQuery, getBranding, getBrandingLogoUrl, getErrorMessage, saveBlob } from '../api/client'
+import { Link, useLocation, useSearchParams } from 'react-router-dom'
+import { api, asArray, buildQuery, getBranding, getBrandingLogoUrl, getErrorMessage, listArpSources, saveBlob } from '../api/client'
 import { BULK_MAX, bulkDeleteByIds, fetchAllMatching, skippedCount } from '../api/bulk'
-import type { AssetClass, Finding, Device, ReportBranding, ReportItem, Scan, TagInfo } from '../api/types'
+import type { ArpSource, AssetClass, Finding, Device, ReportBranding, ReportChart, ReportItem, Scan, TagInfo } from '../api/types'
 import { SEVERITY_ORDER } from '../api/types'
 import { FindingDetail, SeverityBadge, SourceBadge, findingCves, findingCvssScore, findingSource, nvdUrl, sourceLabel } from '../components/Findings'
 import { Badge, Button, Card, EmptyState, ErrorBox, Field, Skeleton, Spinner, formatDateTime, inputCls, statusColor, useToast } from '../components/ui'
 import { ConfirmDialog } from '../components/ConfirmDialog'
+import { ReportChartView } from '../components/Charts'
 import { LifecycleBar } from '../components/LifecycleBar'
 import { PermissionNote } from '../components/Access'
 import { usePermissions } from '../context/AuthContext'
 import { PageHeader } from '../components/Layout'
+import { effectiveRange, isoToLocalDate, parseRange, rangePresetLabel } from '../api/dashboard'
 
 /** PDF and CSV only. The backend used to offer xlsx/json/xml; those
  *  formats are gone — never render a button for them, even for legacy
@@ -18,14 +20,22 @@ import { PageHeader } from '../components/Layout'
  *  the requested format on demand via ?format=). */
 const FORMATS = ['pdf', 'csv'] as const
 
-type ReportType = 'inventory' | 'scan' | 'vulnerability' | 'executive' | 'port-changes'
+type ReportType = 'inventory' | 'scan' | 'vulnerability' | 'executive' | 'ports' | 'port-changes'
+  | 'arp-inventory' | 'arp-changes' | 'arp-conflicts' | 'arp-sources'
+
+const ARP_TYPES: ReportType[] = ['arp-inventory', 'arp-changes', 'arp-conflicts', 'arp-sources']
 
 const REPORT_TYPES: { value: ReportType; label: string; desc: string }[] = [
   { value: 'inventory', label: 'Inventory', desc: 'Every device on the network, with its open ports and services.' },
   { value: 'scan', label: 'Scan results', desc: 'Everything one scan found — hosts, ports, services and findings.' },
   { value: 'vulnerability', label: 'Vulnerability report', desc: 'Security findings from vulnerability scans, worst first.' },
   { value: 'executive', label: 'Executive summary', desc: 'The big picture for leadership — what matters, and what needs doing.' },
+  { value: 'ports', label: 'Ports', desc: 'Every open port, by service and by number.' },
   { value: 'port-changes', label: 'Port changes', desc: 'Which ports opened or closed over a date range, and on which devices.' },
+  { value: 'arp-inventory', label: 'ARP inventory', desc: 'What hosts and MACs the ARP sync knows about right now, with vendors and coverage.' },
+  { value: 'arp-changes', label: 'ARP changes', desc: 'What changed in the ARP data over a date range — new hosts, MAC changes, entries gone stale.' },
+  { value: 'arp-conflicts', label: 'ARP conflicts', desc: 'MAC disagreements waiting for your decision, plus what was already decided.' },
+  { value: 'arp-sources', label: 'ARP sources', desc: 'Is the ARP sync itself healthy, and does it cover the network?' },
 ]
 
 const TYPE_LABELS: Record<string, string> = Object.fromEntries(REPORT_TYPES.map((t) => [t.value, t.label]))
@@ -53,22 +63,126 @@ const ALL_SECTIONS = [
   { key: 'vulnerabilities', label: 'Vulnerabilities' },
   { key: 'port_changes', label: 'Port changes' },
   { key: 'recommendations', label: 'Recommendations' },
+  { key: 'engine_results', label: 'Engine results' },
+  { key: 'arp_entries', label: 'ARP entries' },
+  { key: 'arp_changes', label: 'MAC changes' },
+  { key: 'arp_conflicts', label: 'Conflicts' },
+  { key: 'arp_sources', label: 'Sync sources' },
+  { key: 'arp_vendors', label: 'Vendors' },
+  // Report charts (1.17.16, report-charts-brief.md §5.4): one label
+  // per chart key. A chart is one section — ticking it off removes it
+  // from the PDF, the on-screen view and the CSV table.
+  { key: 'chart_severity', label: 'Findings by severity' },
+  { key: 'chart_posture', label: 'Posture over time' },
+  { key: 'chart_services', label: 'Top services' },
+  { key: 'chart_outcome', label: 'Scan outcome' },
+  { key: 'chart_os', label: 'Devices by OS' },
+  { key: 'chart_class', label: 'Devices by class' },
+  { key: 'chart_cvss', label: 'Findings by CVSS band' },
+  { key: 'chart_source', label: 'Findings by source' },
+  { key: 'chart_hosts', label: 'Top hosts' },
+  { key: 'chart_ports', label: 'Top ports' },
+  { key: 'chart_changes', label: 'Opened vs closed' },
+  { key: 'chart_trend', label: 'Changes per day' },
+  { key: 'chart_vendors', label: 'Top vendors' },
+  { key: 'chart_interfaces', label: 'Entries per interface' },
+  { key: 'chart_arp_changes', label: 'Changes per day (ARP)' },
+  { key: 'chart_arp_sources', label: 'Entries per source' },
+  { key: 'chart_arp_change_sources', label: 'Changes per source' },
+  { key: 'chart_conflicts', label: 'Conflicts by source' },
+  { key: 'chart_age', label: 'Conflicts by age' },
+  { key: 'chart_runs', label: 'Runs by outcome' },
 ] as const
+
+/** ARP grouping / sorting options (1.16.0, arp-reports-brief.md §4.4).
+ *  The backend defaults match the first option of each list. */
+const ARP_GROUP_OPTIONS: Record<string, { value: string; label: string }[]> = {
+  'arp-inventory': [
+    { value: 'source', label: 'Source' },
+    { value: 'interface', label: 'Interface / VLAN' },
+    { value: 'vendor', label: 'Vendor' },
+  ],
+  'arp-changes': [
+    { value: 'day', label: 'Day' },
+    { value: 'source', label: 'Source' },
+  ],
+  'arp-conflicts': [{ value: 'source', label: 'Source' }],
+  'arp-sources': [],
+}
+const ARP_SORT_OPTIONS: Record<string, { value: string; label: string }[]> = {
+  'arp-inventory': [
+    { value: 'ip', label: 'IP address' },
+    { value: 'first_seen', label: 'First seen' },
+    { value: 'vendor', label: 'Vendor' },
+  ],
+  'arp-changes': [
+    { value: 'seen_at', label: 'When (newest first)' },
+    { value: 'ip', label: 'IP address' },
+  ],
+  'arp-conflicts': [{ value: 'first_seen', label: 'First seen (oldest first)' }],
+  'arp-sources': [
+    { value: 'last_sync', label: 'Last sync (most recent first)' },
+    { value: 'name', label: 'Name (A–Z)' },
+  ],
+}
+const ARP_GROUP_DEFAULT: Record<string, string> = {
+  'arp-inventory': 'source',
+  'arp-changes': 'day',
+  'arp-conflicts': 'source',
+  'arp-sources': '',
+}
+const ARP_SORT_DEFAULT: Record<string, string> = {
+  'arp-inventory': 'ip',
+  'arp-changes': 'seen_at',
+  'arp-conflicts': 'first_seen',
+  'arp-sources': 'last_sync',
+}
+
+/** The nine 1.10.0 engines (backend/app/engines.py ENGINE_SPECS).
+ *  masscan/zmap runs live on the scans table (GET /scans?scan_type=),
+ *  the other seven have their own run lists (GET /{slug}/runs). */
+const ENGINES = [
+  { value: 'harvester', label: 'theHarvester' },
+  { value: 'masscan', label: 'Masscan' },
+  { value: 'amass', label: 'Amass' },
+  { value: 'whatweb', label: 'WhatWeb' },
+  { value: 'nikto', label: 'Nikto' },
+  { value: 'gobuster', label: 'Gobuster' },
+  { value: 'ffuf', label: 'ffuf' },
+  { value: 'snmp', label: 'SNMP' },
+  { value: 'zmap', label: 'ZMap' },
+] as const
+
+const SCAN_ENGINES = ['masscan', 'zmap']
+
+interface EngineRun {
+  id: string | number
+  target: string
+  status: string
+  created_at?: string | null
+  results_count?: number | null
+}
 
 /** Which sections are relevant to each report type. Only these are
  *  offered as checkboxes, and only these are sent as `sections`. */
 const SECTIONS_BY_TYPE: Record<ReportType, string[]> = {
-  inventory: ['summary', 'devices', 'ports', 'services', 'recommendations'],
-  scan: ['summary', 'devices', 'ports', 'services', 'vulnerabilities', 'recommendations'],
-  vulnerability: ['summary', 'vulnerabilities', 'recommendations'],
-  executive: ['summary', 'devices', 'vulnerabilities', 'recommendations'],
-  'port-changes': ['summary', 'port_changes', 'devices'],
+  inventory: ['summary', 'devices', 'engine_results', 'ports', 'services', 'recommendations', 'chart_os', 'chart_class', 'chart_services'],
+  scan: ['summary', 'devices', 'ports', 'services', 'vulnerabilities', 'engine_results', 'recommendations', 'chart_severity', 'chart_posture', 'chart_services', 'chart_outcome'],
+  vulnerability: ['summary', 'vulnerabilities', 'engine_results', 'recommendations', 'chart_severity', 'chart_cvss', 'chart_source', 'chart_hosts'],
+  executive: ['summary', 'devices', 'vulnerabilities', 'recommendations', 'chart_severity', 'chart_posture', 'chart_changes'],
+  ports: ['summary', 'devices', 'ports', 'services', 'recommendations', 'chart_services', 'chart_ports', 'chart_os'],
+  'port-changes': ['summary', 'port_changes', 'devices', 'chart_changes', 'chart_trend'],
+  'arp-inventory': ['summary', 'arp_entries', 'arp_vendors', 'recommendations', 'chart_vendors', 'chart_arp_sources', 'chart_interfaces'],
+  'arp-changes': ['summary', 'arp_changes', 'recommendations', 'chart_arp_changes', 'chart_arp_change_sources'],
+  'arp-conflicts': ['summary', 'arp_conflicts', 'recommendations', 'chart_conflicts', 'chart_age'],
+  'arp-sources': ['summary', 'arp_sources', 'recommendations', 'chart_arp_sources', 'chart_runs'],
 }
 
 const SCOPES = [
   { value: 'all', label: 'All inventory' },
   { value: 'scan', label: 'One scan' },
   { value: 'device', label: 'One device' },
+  { value: 'engine', label: 'One engine run' },
   { value: 'date', label: 'Date range' },
 ] as const
 
@@ -87,6 +201,19 @@ function shortDate(v?: string | null): string {
   if (!v) return ''
   const d = new Date(v)
   return Number.isNaN(d.getTime()) ? v : d.toLocaleDateString()
+}
+
+function localDate(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
+/** Default date range for the ARP change/conflict reports: the last
+ *  7 days (arp-reports-brief.md §4.2). */
+function last7Days(): { from: string; to: string } {
+  const to = new Date()
+  const from = new Date()
+  from.setDate(from.getDate() - 7)
+  return { from: localDate(from), to: localDate(to) }
 }
 
 /* ---------- Interactive report detail (vulnerability findings) ----------
@@ -149,25 +276,63 @@ function sortReportFindings(rows: Finding[], sort: ReportSortKey): Finding[] {
 }
 
 export default function Reports() {
+  const location = useLocation()
+  // A caller (the ARP sync page's "Generate report" button) may
+  // navigate here with { report_type } in location state — read it
+  // once, up front, so the form starts on that type with that type's
+  // own defaults (arp-reports-brief.md §4.6, D10). A stored
+  // preference never overwrites a caller-chosen type.
+  const callerReportType: ReportType | null = (() => {
+    const st = (location.state as { report_type?: unknown } | null)?.report_type
+    if (typeof st === 'string' && (REPORT_TYPES.map((t) => t.value) as string[]).includes(st)) {
+      return st as ReportType
+    }
+    return null
+  })()
+  const callerRange =
+    callerReportType === 'arp-changes' || callerReportType === 'arp-conflicts' ? last7Days() : null
   const [reports, setReports] = useState<ReportItem[]>([])
   const [scans, setScans] = useState<Scan[]>([])
   const [devices, setDevices] = useState<Device[]>([])
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
   const [title, setTitle] = useState('')
-  const [type, setType] = useState<ReportType>('inventory')
+  const [type, setType] = useState<ReportType>(callerReportType ?? 'inventory')
   const [format, setFormat] = useState<(typeof FORMATS)[number]>('pdf')
   const [tier, setTier] = useState<'executive' | 'senior' | 'junior'>('senior')
-  const [scope, setScope] = useState<Scope>('all')
+  const [scope, setScope] = useState<Scope>(callerRange ? 'date' : 'all')
   const [scanId, setScanId] = useState('')
   const [deviceId, setDeviceId] = useState('')
-  const [dateFrom, setDateFrom] = useState('')
-  const [dateTo, setDateTo] = useState('')
-  const [sections, setSections] = useState<string[]>(SECTIONS_BY_TYPE.inventory)
+  // Engine scope (1.10.1): one engine run — engine slug + run id.
+  // masscan/zmap runs are scans (scan_type filter); the other seven
+  // have their own run lists.
+  const [engine, setEngine] = useState('')
+  const [engineRunId, setEngineRunId] = useState('')
+  const [engineRuns, setEngineRuns] = useState<EngineRun[]>([])
+  const [engineRunsLoading, setEngineRunsLoading] = useState(false)
+  const [dateFrom, setDateFrom] = useState(callerRange ? callerRange.from : '')
+  const [dateTo, setDateTo] = useState(callerRange ? callerRange.to : '')
+  // 1.13.0 (§8): the user's current dashboard range, for the
+  // "Use dashboard range" button — copied into the date fields as an
+  // explicit action, then ordinary editable form values.
+  const [dashRangeLabel, setDashRangeLabel] = useState('')
+  const [dashRange, setDashRange] = useState<ReturnType<typeof parseRange> | null>(null)
+  const [sections, setSections] = useState<string[]>(SECTIONS_BY_TYPE[callerReportType ?? 'inventory'])
   const [minSeverity, setMinSeverity] = useState<'critical' | 'high' | 'medium' | 'all'>('high')
   // A10: limit an inventory-wide report to one asset class and/or tag.
   const [reportClass, setReportClass] = useState('')
   const [reportTag, setReportTag] = useState('')
+  // ARP scope (1.16.0): sources + interfaces load when an ARP type
+  // is selected. An empty source list means "all enabled sources".
+  const [arpSources, setArpSources] = useState<ArpSource[]>([])
+  const [arpInterfaces, setArpInterfaces] = useState<string[]>([])
+  const [arpSourceIds, setArpSourceIds] = useState<string[]>([])
+  const [arpInterface, setArpInterface] = useState('')
+  const [arpStaleDays, setArpStaleDays] = useState(7)
+  const [arpNoMacOnly, setArpNoMacOnly] = useState(false)
+  const [arpUnknownVendorOnly, setArpUnknownVendorOnly] = useState(false)
+  const [arpGroupBy, setArpGroupBy] = useState(ARP_GROUP_DEFAULT[callerReportType ?? 'inventory'] ?? '')
+  const [arpSortBy, setArpSortBy] = useState(ARP_SORT_DEFAULT[callerReportType ?? 'inventory'] ?? '')
   const [assetClasses, setAssetClasses] = useState<AssetClass[]>([])
   const [allTags, setAllTags] = useState<TagInfo[]>([])
   const [formError, setFormError] = useState('')
@@ -190,6 +355,11 @@ export default function Reports() {
   // Active / Archived tab. `archived=true` lists archived rows only;
   // the default (no param) lists active rows only.
   const [tab, setTab] = useState<'active' | 'archived'>('active')
+  // 1.17.0 global search: /reports?search=<q> (from a search result or
+  // a "Show all" link) lands with the list pre-filtered by title or
+  // report type. Same pattern as Inventory / Scan History.
+  const [searchParams] = useSearchParams()
+  const [listSearch, setListSearch] = useState(searchParams.get('search') || '')
   const [counts, setCounts] = useState<{ active: number | null; archived: number | null }>({ active: null, archived: null })
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const [deleting, setDeleting] = useState<ReportItem | null>(null)
@@ -213,6 +383,10 @@ export default function Reports() {
   const [viewError, setViewError] = useState('')
   const [viewScopeNote, setViewScopeNote] = useState('')
   const [vfSeverity, setVfSeverity] = useState('')
+  // Report charts (1.17.16): datasets for the report being viewed,
+  // from GET /reports/{id}/charts. Null = not loaded yet; [] = none
+  // (or the endpoint refused — the block then stays hidden).
+  const [viewCharts, setViewCharts] = useState<ReportChart[] | null>(null)
   const [vfCve, setVfCve] = useState<'all' | 'has' | 'no'>('all')
   const [vfHost, setVfHost] = useState('')
   const [vfSource, setVfSource] = useState('')
@@ -231,17 +405,17 @@ export default function Reports() {
   const refreshCounts = useCallback(() => {
     for (const archived of [false, true]) {
       api
-        .getPage<ReportItem>(`/reports${buildQuery({ archived: archived ? true : undefined, limit: 1 })}`)
+        .getPage<ReportItem>(`/reports${buildQuery({ search: listSearch.trim() || undefined, archived: archived ? true : undefined, limit: 1 })}`)
         .then(({ total }) => setCounts((prev) => ({ ...prev, [archived ? 'archived' : 'active']: total })))
         .catch(() => undefined)
     }
-  }, [])
+  }, [listSearch])
 
   const load = useCallback(
     (quiet = false) => {
       if (!quiet) setLoading(true)
       api
-        .get(`/reports${buildQuery({ archived: tab === 'archived' ? true : undefined })}`)
+        .get(`/reports${buildQuery({ search: listSearch.trim() || undefined, archived: tab === 'archived' ? true : undefined })}`)
         .then((d) => setReports(asArray<ReportItem>(d)))
         .catch((e) => setError(getErrorMessage(e)))
         .finally(() => {
@@ -251,7 +425,7 @@ export default function Reports() {
       // refreshCounts() explicitly instead.
       if (!quiet) refreshCounts()
     },
-    [tab, refreshCounts],
+    [tab, refreshCounts, listSearch],
   )
   useEffect(() => {
     load()
@@ -272,12 +446,19 @@ export default function Reports() {
         }
         try {
           const preferred = JSON.parse(s.report_default_sections ?? '[]')
-          if (Array.isArray(preferred) && preferred.length > 0) {
+          // A caller-chosen type keeps its own defaults (brief §4.6):
+          // the settings prefill then applies the tier only.
+          if (!callerReportType && Array.isArray(preferred) && preferred.length > 0) {
             setSections(preferred.map(String))
           }
         } catch {
           // Corrupt stored value: keep the type defaults.
         }
+        // 1.13.0 (§8): remember the user's dashboard range so the
+        // "Use dashboard range" button can copy it into the form.
+        const dr = parseRange(s.dashboard_range)
+        setDashRange(dr)
+        setDashRangeLabel(rangePresetLabel(dr))
       })
       .catch(() => undefined)
     api
@@ -300,6 +481,51 @@ export default function Reports() {
     api.getTags().then(setAllTags).catch(() => undefined)
   }, [load])
 
+  // ARP sources + interfaces for the ARP scope controls (1.16.0).
+  // A disabled source is listed greyed-out and excluded unless
+  // explicitly picked — the list call itself never 403s for a user
+  // who can see the ARP sync page.
+  const isArpType = ARP_TYPES.includes(type)
+  useEffect(() => {
+    if (!isArpType) return
+    listArpSources()
+      .then((d) => setArpSources(asArray<ArpSource>(d)))
+      .catch(() => setArpSources([]))
+    api
+      .get<{ interfaces: string[] }>('/arp-sources/interfaces')
+      .then((d) => setArpInterfaces(Array.isArray(d.interfaces) ? d.interfaces : []))
+      .catch(() => setArpInterfaces([]))
+  }, [isArpType])
+
+  // Engine run list for the chosen engine (1.10.1). Scan-engines
+  // are read from the scans list (already loaded); table engines
+  // from their own run list. A disabled engine 403s the list — the
+  // picker then shows "no runs", never a crash.
+  useEffect(() => {
+    if (scope !== 'engine' || !engine) {
+      setEngineRuns([])
+      return
+    }
+    if (SCAN_ENGINES.includes(engine)) {
+      setEngineRuns(
+        scans
+          .filter((s) => (s.scan_type || '').toLowerCase() === engine)
+          .map((s) => ({ id: s.id, target: targetsText(s), status: s.status, created_at: s.created_at })),
+      )
+      return
+    }
+    setEngineRunsLoading(true)
+    api
+      .get(`/${engine}/runs?skip=0&limit=500`)
+      .then((d) => {
+        const list = asArray<EngineRun>(d)
+        list.sort((a, b) => String(b.created_at ?? '').localeCompare(String(a.created_at ?? '')))
+        setEngineRuns(list)
+      })
+      .catch(() => setEngineRuns([]))
+      .finally(() => setEngineRunsLoading(false))
+  }, [scope, engine, scans])
+
   // --- Interactive report detail ---
   const loadViewFindings = useCallback(async (r: ReportItem) => {
     setViewLoading(true)
@@ -308,7 +534,16 @@ export default function Reports() {
     setExpandedFindingId(null)
     try {
       let rows: Finding[] = []
-      if (r.scan_id) {
+      if (r.engine && !r.scan_id) {
+        // Engine-scoped report for a table engine: findings are
+        // attributed by source == engine (the runners store no
+        // per-run id on findings — see backend services/reports.py).
+        rows = asArray<Finding>(await api.get(`/findings?source=${r.engine}&skip=0&limit=500`))
+        const label = ENGINES.find((e) => e.value === r.engine)?.label ?? r.engine
+        setViewScopeNote(
+          `Findings from ${label} runs (attributed by engine and host — findings from other ${label} runs against the same host are included).`,
+        )
+      } else if (r.scan_id) {
         rows = asArray<Finding>(await api.get(`/scans/${r.scan_id}/findings?limit=500`))
         const s = scans.find((x) => String(x.id) === String(r.scan_id))
         setViewScopeNote(
@@ -348,6 +583,28 @@ export default function Reports() {
     if (viewing && reportHasFindings(viewing)) loadViewFindings(viewing)
   }, [viewing, loadViewFindings])
 
+  // Charts for the report being viewed (1.17.16): every type, not
+  // just findings reports. A 403 (ARP dual gate) or any other error
+  // leaves the block hidden rather than failing the whole view.
+  useEffect(() => {
+    if (!viewing) {
+      setViewCharts(null)
+      return
+    }
+    let alive = true
+    api
+      .get<{ charts: ReportChart[] }>(`/reports/${viewing.id}/charts`)
+      .then((d) => {
+        if (alive) setViewCharts(asArray<ReportChart>(d.charts))
+      })
+      .catch(() => {
+        if (alive) setViewCharts([])
+      })
+    return () => {
+      alive = false
+    }
+  }, [viewing])
+
   function openReport(r: ReportItem) {
     setVfSeverity('')
     setVfCve('all')
@@ -364,6 +621,7 @@ export default function Reports() {
     setViewing(null)
     setViewFindings([])
     setViewError('')
+    setViewCharts(null)
     setExpandedFindingId(null)
   }
 
@@ -447,19 +705,43 @@ export default function Reports() {
   }, [anyGenerating, load])
 
   // A scan report is always about one scan; a port-changes report is
-  // about a date range by default. Changing type resets the scope and
-  // the section selection to that type's sensible defaults.
+  // about a date range by default, and so are the ARP change/conflict
+  // reports (last 7 days). Changing type resets the scope and the
+  // section selection to that type's sensible defaults.
   function changeType(next: ReportType) {
     setType(next)
     setSections(SECTIONS_BY_TYPE[next])
     setFormError('')
     if (next === 'scan') setScope('scan')
     else if (next === 'port-changes') setScope('date')
-    else setScope('all')
+    else if (next === 'arp-changes' || next === 'arp-conflicts') {
+      setScope('date')
+      const range = last7Days()
+      setDateFrom(range.from)
+      setDateTo(range.to)
+    } else setScope('all')
+    if (ARP_TYPES.includes(next)) {
+      setArpGroupBy(ARP_GROUP_DEFAULT[next] ?? '')
+      setArpSortBy(ARP_SORT_DEFAULT[next] ?? '')
+      setArpSourceIds([])
+      setArpInterface('')
+      setArpNoMacOnly(false)
+      setArpUnknownVendorOnly(false)
+    }
   }
 
   // Scan reports are always scoped to one scan — there is no "all" for them.
-  const effectiveScope: Scope = type === 'scan' ? 'scan' : scope
+  // An engine scope is the one exception: a scan-type report may cover
+  // one engine run instead (e.g. a masscan run's ports + findings).
+  const effectiveScope: Scope = type === 'scan' && scope !== 'engine' ? 'scan' : scope
+  // Scope options on offer: a scan-type report offers only scan/engine;
+  // an ARP report never offers engine scope (the backend 400s it).
+  const scopeOptions =
+    type === 'scan'
+      ? SCOPES.filter((s) => s.value === 'scan' || s.value === 'engine')
+      : isArpType
+        ? SCOPES.filter((s) => s.value !== 'engine')
+        : SCOPES
   const showSeverity = type === 'vulnerability' || type === 'executive' || type === 'scan'
   const relevantSections = ALL_SECTIONS.filter((s) => SECTIONS_BY_TYPE[type].includes(s.key))
 
@@ -475,6 +757,10 @@ export default function Reports() {
   function validate(): string | null {
     if (effectiveScope === 'scan' && !scanId) return 'Pick the scan this report should cover.'
     if (effectiveScope === 'device' && !deviceId) return 'Pick the device this report should cover.'
+    if (effectiveScope === 'engine') {
+      if (!engine) return 'Pick the engine this report should cover.'
+      if (!engineRunId) return 'Pick the engine run this report should cover.'
+    }
     if (effectiveScope === 'date') {
       if (!dateFrom || !dateTo) return 'Pick both a start and an end date for the date range.'
       if (dateTo < dateFrom) return 'The end date is before the start date — pick an end date on or after the start date.'
@@ -510,6 +796,11 @@ export default function Reports() {
       }
       if (effectiveScope === 'scan') payload.scan_id = scanId
       if (effectiveScope === 'device') payload.device_id = deviceId
+      if (effectiveScope === 'engine') {
+        payload.scope = 'engine'
+        payload.engine = engine
+        payload.engine_run_id = engineRunId
+      }
       if (effectiveScope === 'date') {
         payload.date_from = dateFrom
         payload.date_to = dateTo
@@ -519,6 +810,19 @@ export default function Reports() {
       if (effectiveScope === 'all') {
         if (reportClass) payload.asset_class = reportClass
         if (reportTag) payload.tag = reportTag
+      }
+      // ARP scope (1.16.0): only sent for ARP types. An empty source
+      // list means "all enabled sources" and is omitted.
+      if (isArpType) {
+        if (arpSourceIds.length > 0) payload.arp_source_ids = arpSourceIds
+        if (arpInterface) payload.arp_interface = arpInterface
+        payload.arp_stale_days = arpStaleDays
+        if (type === 'arp-inventory') {
+          if (arpNoMacOnly) payload.arp_no_mac_only = true
+          if (arpUnknownVendorOnly) payload.arp_unknown_vendor_only = true
+        }
+        if (arpGroupBy) payload.arp_group_by = arpGroupBy
+        if (arpSortBy) payload.arp_sort_by = arpSortBy
       }
       if (showSeverity && minSeverity !== 'all') payload.min_severity = minSeverity
       await api.post('/reports', payload)
@@ -730,6 +1034,10 @@ export default function Reports() {
   }
 
   function scopeSummary(r: ReportItem): string {
+    if (r.engine) {
+      const label = ENGINES.find((e) => e.value === r.engine)?.label ?? r.engine
+      return `${label} run`
+    }
     if (r.scan_id) {
       const s = scans.find((x) => String(x.id) === String(r.scan_id))
       return s ? `Scan: ${targetsText(s)}` : 'One scan'
@@ -821,6 +1129,20 @@ export default function Reports() {
               </Button>
             </div>
           </div>
+
+          {/* Charts for this report (1.17.16): the same datasets the
+              PDF draws, rendered on screen above the findings table
+              (finding reports) or above the summary (other types). */}
+          {viewCharts && viewCharts.length > 0 && (
+            <div className="mt-4">
+              <h3 className="mb-2 text-sm font-semibold">Charts</h3>
+              <div className="grid gap-4 md:grid-cols-2">
+                {viewCharts.map((c) => (
+                  <ReportChartView key={c.key} chart={c} />
+                ))}
+              </div>
+            </div>
+          )}
 
           {!reportHasFindings(viewing) ? (
             <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-4 text-sm text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
@@ -1056,7 +1378,7 @@ export default function Reports() {
           )}
         </Card>
       )}
-      <div className="grid gap-4 lg:grid-cols-3">
+      <div className="grid gap-4 lg:grid-cols-3 [&>*]:min-w-0">
         <Card className="p-6">
           <h2 className="mb-4 text-base font-semibold">Generate report</h2>
           {!canGenerate && (
@@ -1088,14 +1410,142 @@ export default function Reports() {
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">{tierDesc}</p>
             </Field>
 
-            {type !== 'scan' && (
-              <Field label="Scope" htmlFor="rep-scope">
-                <select id="rep-scope" className={inputCls} value={scope} onChange={(e) => setScope(e.target.value as Scope)}>
-                  {SCOPES.map((s) => (
-                    <option key={s.value} value={s.value}>{s.label}</option>
-                  ))}
-                </select>
-              </Field>
+            <Field label="Scope" htmlFor="rep-scope">
+              <select id="rep-scope" className={inputCls} value={scope} onChange={(e) => setScope(e.target.value as Scope)}>
+                {scopeOptions.map((s) => (
+                  <option key={s.value} value={s.value}>{s.label}</option>
+                ))}
+              </select>
+            </Field>
+
+            {isArpType && (
+              <>
+                <Field label="ARP sources" htmlFor="rep-arp-sources" hint="Leave all unticked for every enabled source. A disabled source is only included when you tick it.">
+                  <div className="flex flex-col gap-1.5">
+                    {arpSources.length === 0 ? (
+                      <p className="text-sm text-slate-500 dark:text-slate-400">
+                        No ARP sources yet — add one in System settings → ARP sources.
+                      </p>
+                    ) : (
+                      arpSources.map((s) => {
+                        const checked = arpSourceIds.includes(String(s.id))
+                        return (
+                          <label key={String(s.id)} className="flex items-center gap-2 text-sm">
+                            <input
+                              type="checkbox"
+                              className="h-4 w-4 accent-teal-600"
+                              checked={checked}
+                              onChange={(e) =>
+                                setArpSourceIds((prev) =>
+                                  e.target.checked
+                                    ? [...prev, String(s.id)]
+                                    : prev.filter((id) => id !== String(s.id)),
+                                )
+                              }
+                            />
+                            <span className={s.enabled ? '' : 'text-slate-400 dark:text-slate-500'}>
+                              {s.name}
+                              {!s.enabled ? ' (disabled)' : ''}
+                            </span>
+                          </label>
+                        )
+                      })
+                    )}
+                  </div>
+                </Field>
+                <Field label="Interface / VLAN (optional)" htmlFor="rep-arp-interface" hint="Only entries from this interface.">
+                  <select id="rep-arp-interface" className={inputCls} value={arpInterface} onChange={(e) => setArpInterface(e.target.value)}>
+                    <option value="">All interfaces</option>
+                    {arpInterfaces.map((i) => (
+                      <option key={i} value={i}>{i}</option>
+                    ))}
+                  </select>
+                </Field>
+                <Field label="Stale after (days)" htmlFor="rep-arp-stale" hint="An entry counts as stale when it has not been seen for this long.">
+                  <input
+                    id="rep-arp-stale"
+                    type="number"
+                    min={1}
+                    max={365}
+                    className={inputCls}
+                    value={arpStaleDays}
+                    onChange={(e) => setArpStaleDays(Math.max(1, Math.min(365, Number(e.target.value) || 7)))}
+                  />
+                </Field>
+                {type === 'arp-inventory' && (
+                  <div className="mb-4 flex flex-col gap-1.5">
+                    <label className="flex items-center gap-2 text-sm">
+                      <input type="checkbox" className="h-4 w-4 accent-teal-600" checked={arpNoMacOnly} onChange={(e) => setArpNoMacOnly(e.target.checked)} />
+                      Devices without a MAC only
+                    </label>
+                    <label className="flex items-center gap-2 text-sm">
+                      <input type="checkbox" className="h-4 w-4 accent-teal-600" checked={arpUnknownVendorOnly} onChange={(e) => setArpUnknownVendorOnly(e.target.checked)} />
+                      Unknown vendor only
+                    </label>
+                  </div>
+                )}
+                {ARP_GROUP_OPTIONS[type].length > 0 && (
+                  <Field label="Group by" htmlFor="rep-arp-group">
+                    <select id="rep-arp-group" className={inputCls} value={arpGroupBy} onChange={(e) => setArpGroupBy(e.target.value)}>
+                      {ARP_GROUP_OPTIONS[type].map((o) => (
+                        <option key={o.value} value={o.value}>{o.label}</option>
+                      ))}
+                    </select>
+                  </Field>
+                )}
+                <Field label="Sort by" htmlFor="rep-arp-sort">
+                  <select id="rep-arp-sort" className={inputCls} value={arpSortBy} onChange={(e) => setArpSortBy(e.target.value)}>
+                    {ARP_SORT_OPTIONS[type].map((o) => (
+                      <option key={o.value} value={o.value}>{o.label}</option>
+                    ))}
+                  </select>
+                </Field>
+              </>
+            )}
+
+            {effectiveScope === 'engine' && (
+              <>
+                <Field label="Engine" htmlFor="rep-engine">
+                  <select
+                    id="rep-engine"
+                    className={inputCls}
+                    value={engine}
+                    onChange={(e) => {
+                      setEngine(e.target.value)
+                      setEngineRunId('')
+                    }}
+                  >
+                    <option value="">Choose an engine…</option>
+                    {ENGINES.map((en) => (
+                      <option key={en.value} value={en.value}>{en.label}</option>
+                    ))}
+                  </select>
+                </Field>
+                {engine && (
+                  <Field
+                    label="Engine run"
+                    htmlFor="rep-engine-run"
+                    hint={
+                      engineRunsLoading
+                        ? 'Loading runs…'
+                        : engineRuns.length === 0
+                          ? 'No runs found yet — run this engine first (or enable it in Settings).'
+                          : undefined
+                    }
+                  >
+                    <select id="rep-engine-run" className={inputCls} value={engineRunId} onChange={(e) => setEngineRunId(e.target.value)}>
+                      <option value="">Choose a run…</option>
+                      {engineRuns.map((run) => (
+                        <option key={String(run.id)} value={String(run.id)}>
+                          {run.target}
+                          {run.created_at ? ` — ${new Date(run.created_at).toLocaleDateString()}` : ''} ({run.status}
+                          {run.results_count !== null && run.results_count !== undefined ? `, ${run.results_count} results` : ''})
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                )}
+              </>
             )}
 
             {effectiveScope === 'scan' && (
@@ -1149,6 +1599,23 @@ export default function Reports() {
                 <Field label="To" htmlFor="rep-date-to">
                   <input id="rep-date-to" type="date" className={inputCls} value={dateTo} onChange={(e) => setDateTo(e.target.value)} />
                 </Field>
+                <div className="col-span-2 -mt-2">
+                  <Button
+                    variant="secondary"
+                    type="button"
+                    disabled={!dashRange}
+                    title={dashRange ? `Copy your dashboard range (${dashRangeLabel}) into these date fields` : 'Your dashboard range could not be loaded'}
+                    onClick={() => {
+                      if (!dashRange) return
+                      const { from, to } = effectiveRange(dashRange)
+                      setDateFrom(isoToLocalDate(from))
+                      setDateTo(isoToLocalDate(to))
+                      push('success', `Dashboard range (${dashRangeLabel}) copied — you can still change the dates.`)
+                    }}
+                  >
+                    Use dashboard range{dashRangeLabel ? ` (${dashRangeLabel})` : ''}
+                  </Button>
+                </div>
               </div>
             )}
 
@@ -1185,6 +1652,12 @@ export default function Reports() {
                 })}
               </div>
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">Only sections that make sense for this report type are offered.</p>
+              {tier === 'executive' && (
+                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  At the leadership detail level, detail sections are left out — the report is counts and plain words only. Only up to
+                  two charts are included, and a chart the leadership level does not allow is left out even if you tick it.
+                </p>
+              )}
             </div>
 
             <Field label="Format" htmlFor="rep-format">
@@ -1231,6 +1704,14 @@ export default function Reports() {
                 </button>
               ))}
             </div>
+            <input
+              type="text"
+              value={listSearch}
+              onChange={(e) => setListSearch(e.target.value)}
+              placeholder="Search title or type…"
+              aria-label="Search reports by title or type"
+              className="w-64 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-600 dark:bg-slate-800"
+            />
           </div>
           {canPurge && (
             <div className="mb-4 flex flex-wrap items-end gap-2 rounded-lg border border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">

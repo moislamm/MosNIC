@@ -229,7 +229,7 @@ export default function Integrations() {
   if (loading) {
     return (
       <div>
-        <PageHeader title="Integrations" sub="API keys and outbound webhooks" />
+        <PageHeader title="API" sub="API keys and outbound webhooks" />
         <Skeleton className="h-80" />
       </div>
     )
@@ -238,7 +238,7 @@ export default function Integrations() {
 
   return (
     <div>
-      <PageHeader title="Integrations" sub="API keys and outbound webhooks" />
+      <PageHeader title="API" sub="API keys and outbound webhooks" />
 
       {createdKey && (
         <Card className="mb-4 border-amber-300 bg-amber-50 p-6 dark:border-amber-800 dark:bg-amber-950">

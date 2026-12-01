@@ -72,6 +72,8 @@ class ScanType(str, enum.Enum):
     VULN = "vuln"
     VULNERABILITY = "vulnerability"  # alias the frontend sometimes sends; normalised to "vuln" on create
     CUSTOM = "custom"
+    MASSCAN = "masscan"  # 1.10.0: masscan reuses the scans table (see masscan brief §5)
+    ZMAP = "zmap"  # 1.10.0: zmap reuses the scans table (same pattern)
 
 
 class ScheduleType(str, enum.Enum):
@@ -123,6 +125,12 @@ class User(Base):
     totp_secret_encrypted = Column(Text, nullable=True)
     totp_backup_codes = Column(JSON, nullable=True)
     totp_enabled_at = Column(DateTime, nullable=True)
+    # Dashboard widgets + profile (Alembic 0033, 1.13.0): display name
+    # shown in the header in place of the username when set (not
+    # unique, not an identity); avatar_path is the stored filename
+    # only (e.g. avatar-<user-uuid>.png) — never a full path.
+    display_name = Column(String(100), nullable=True)
+    avatar_path = Column(String(255), nullable=True)
 
 
 class Scan(Base):
@@ -185,6 +193,16 @@ class Scan(Base):
     # on pre-0026 rows and on scheduled-scan rows (re-expanded from
     # the stored NAME form on every run).
     expanded_targets = Column(JSON, nullable=True)
+    # Masscan / ZMap (Alembic 0027, 1.10.0): both reuse the scans
+    # table. masscan_rate is the --rate actually used (NULL = stock
+    # default omitted); masscan_banners is the --banners flag;
+    # masscan_output holds the -oJ / -O json file contents (NULL when
+    # the file is large — the file at raw_output_path is the source
+    # of truth then). zmap rows reuse masscan_rate for -r and
+    # masscan_banners stays False.
+    masscan_rate = Column(Float, nullable=True)
+    masscan_banners = Column(Boolean, default=False, nullable=False)
+    masscan_output = Column(Text, nullable=True)
     start_time = Column(DateTime, nullable=True)
     end_time = Column(DateTime, nullable=True)
     elapsed_seconds = Column(Float, nullable=True)
@@ -225,7 +243,7 @@ class Device(Base):
     os_name = Column(String(255), nullable=True)
     os_confidence = Column(Integer, nullable=True)
     status = Column(String(20), default="active", nullable=False)  # active | inactive | unknown
-    first_seen = Column(DateTime, default=datetime.utcnow, nullable=False)
+    first_seen = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
     last_seen = Column(DateTime, default=datetime.utcnow, nullable=False)
     notes = Column(Text, nullable=True)
     tags = Column(JSON, nullable=True, default=list)
@@ -355,7 +373,7 @@ class Port(Base):
     service_product = Column(String(255), nullable=True)
     service_version = Column(String(255), nullable=True)
     banner = Column(Text, nullable=True)
-    first_seen = Column(DateTime, default=datetime.utcnow, nullable=False)
+    first_seen = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
     last_seen = Column(DateTime, default=datetime.utcnow, nullable=False)
     device = relationship("Device", back_populates="ports")
 
@@ -472,6 +490,18 @@ class Report(Base):
     title = Column(String(255), nullable=False)
     report_type = Column(String(100), nullable=False, default="scan_summary")
     scan_id = Column(UUID(as_uuid=True), ForeignKey("scans.id"), nullable=True)
+    # Engine scope (Alembic 0028, 1.10.1): which engine run this
+    # report covers, when it is an engine report. `engine` is the
+    # engine slug (harvester/amass/whatweb/nikto/gobuster/ffuf/snmp/
+    # masscan/zmap); `engine_run_id` is the run row's id — for the
+    # masscan/zmap scan-engines it IS the scans-table row id (and
+    # scan_id is set to the same value so the existing scan linkage
+    # works). There is deliberately NO FK on engine_run_id: the id
+    # lives in one of eight different tables, so no single FK can
+    # point at it; existence is validated at creation time (API +
+    # scheduled reports) and re-checked at generation time.
+    engine = Column(String(50), nullable=True)
+    engine_run_id = Column(UUID(as_uuid=True), nullable=True)
     format = Column(String(20), nullable=False, default="pdf")  # pdf|csv only (xlsx/json/xml removed 2026-11-28)
     status = Column(String(20), default="pending", nullable=False)  # pending|generating|completed|failed
     file_path = Column(String(500), nullable=True)
@@ -532,7 +562,8 @@ class UserSetting(Base):
     Keys (see services/user_settings.py USER_SETTING_KEYS):
       telegram_chat_id, telegram_enabled, notifications_enabled,
       report_email, report_default_tier, report_default_sections,
-      netbox_url, netbox_token.
+      netbox_url, netbox_token, dashboard_layout,
+      dashboard_custom_widgets, dashboard_range.
     """
     __tablename__ = "user_settings"
     user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"),
@@ -555,7 +586,8 @@ SEVERITIES = ("critical", "high", "medium", "low", "info")
 # Metasploit worker via the shared _store_findings() helper. 'nse' rows
 # are written by the Nmap stage itself (scanner/nmap_runner.py parses
 # --script vuln <script> output into findings — added 2026-11-28).
-FINDING_SOURCES = ("nuclei", "zap", "metasploit", "nse", "default-creds")
+FINDING_SOURCES = ("nuclei", "zap", "metasploit", "nse", "default-creds",
+                   "whatweb", "nikto", "gobuster", "ffuf", "snmp")
 
 
 class VulnerabilityFinding(Base):
@@ -673,6 +705,12 @@ class ScheduledReport(Base):
     # the owner set none. Passed into the report options sidecar at
     # run time (services/scheduled_reports.run_scheduled_report).
     sections = Column(JSON, nullable=True, default=None)
+    # Engine scope (Alembic 0028, 1.10.1): same meaning as on Report
+    # (see there) — a scheduled report may cover one engine run, and
+    # every run of the schedule generates the same engine content.
+    # No FK on engine_run_id, for the same polymorphic reason.
+    engine = Column(String(50), nullable=True)
+    engine_run_id = Column(UUID(as_uuid=True), nullable=True)
     enabled = Column(Boolean, default=True, nullable=False)
     last_run = Column(DateTime, nullable=True)
     last_status = Column(String(50), nullable=True)
@@ -749,6 +787,95 @@ class WebhookDelivery(Base):
 
 
 WEBHOOK_EVENTS = ("scan_completed", "rogue_device", "critical_finding", "pentest_finding")
+
+
+# --- 1.12.0 syslog / SIEM streaming (Alembic 0032). Destinations are
+# rows (like webhooks): one row per SIEM/receiver, each with its own
+# host, port, protocol, format and facility. Plain VARCHAR/Integer/
+# Boolean/JSON/DateTime only — NEVER a Postgres ENUM.
+
+SYSLOG_PROTOCOLS = ("udp", "tcp", "tls")
+SYSLOG_FORMATS = ("rfc3164", "rfc5424", "cef", "json")
+SYSLOG_CHANNELS = ("events", "audit")
+# Categories a destination can subscribe to (§1.2 of the brief):
+# event categories are the event catalogue's own names; audit rows
+# are bucketed by action prefix at format time (auth/config/scans/
+# inventory/users/system). An empty categories list = all.
+SYSLOG_CATEGORIES = ("event", "audit", "auth", "config", "scans",
+                     "inventory", "users", "system")
+SYSLOG_TLS_MODES = ("verify", "verify_custom_ca", "insecure")
+SYSLOG_EVENT_TYPES = (
+    "scan_completed", "scan_failed", "scheduled_scan_failed",
+    "engine_run_completed", "engine_run_failed",
+    "vulnerability_found", "critical_finding", "pentest_finding",
+    "rogue_device", "syslog_test",
+)
+
+
+class SyslogDestination(Base):
+    """One SIEM/syslog receiver (Alembic 0032). `host` is a hostname or
+    IP — never a URL (syslog has no scheme). `tls_ca_cert` is a PEM CA
+    bundle for `verify_custom_ca`, stored like other secrets: masked
+    on read, never returned in full. `channels` is ["events",
+    "audit"] (either or both); `categories` is a list drawn from
+    SYSLOG_CATEGORIES, empty = all. Syslog has no authentication —
+    trust comes from the network (TLS + a private receiver), not a
+    password, so there is no credential column at all."""
+    __tablename__ = "syslog_destinations"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    name = Column(String(255), nullable=False)
+    host = Column(String(255), nullable=False)
+    port = Column(Integer, nullable=False, default=514)
+    protocol = Column(String(10), nullable=False, default="tcp")
+    format = Column(String(10), nullable=False, default="rfc5424")
+    facility = Column(Integer, nullable=False, default=16)
+    tls_verify = Column(String(20), nullable=False, default="verify")
+    tls_ca_cert = Column(Text, nullable=True)
+    channels = Column(JSON, nullable=False, default=list)
+    categories = Column(JSON, nullable=False, default=list)
+    enabled = Column(Boolean, default=True, nullable=False)
+    created_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class SyslogDelivery(Base):
+    """One syslog delivery (Alembic 0032), mirroring WebhookDelivery
+    plus a `queued` state: dispatch writes the row as queued (that is
+    what the 10,000-message queue cap counts), and the Celery task
+    updates it to sent/failed with the attempt count and error
+    snippet. `status` is queued|sent|failed. `error` is a short
+    snippet (first 500 chars) — never a full message, never a
+    secret. A row whose destination was deleted keeps its
+    destination_id (no FK) so history survives the destination."""
+    __tablename__ = "syslog_deliveries"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    destination_id = Column(UUID(as_uuid=True), nullable=False, index=True)
+    event = Column(String(100), nullable=False)
+    format = Column(String(10), nullable=True)
+    transport = Column(String(10), nullable=True)
+    status = Column(String(20), nullable=False, default="queued", index=True)
+    attempts = Column(Integer, nullable=False, default=0)
+    error = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+# --- 1.13.0 dashboard widgets (Alembic 0033): RSS feed cache.
+# One row per feed widget: the last fetched items, so the widget can
+# serve a stale cache with an error badge when the feed is unreachable.
+# widget_id is the custom widget's server-generated id (TEXT, no FK —
+# the widget lives in a user_settings JSON row, not a table). The row
+# is deleted with its widget; orphaned rows are ignored by the feed
+# endpoint. Plain VARCHAR/JSON/DateTime only — NEVER a Postgres ENUM.
+
+class DashboardFeedCache(Base):
+    """Cached RSS items for one feed widget (Alembic 0033)."""
+    __tablename__ = "dashboard_feed_cache"
+    widget_id = Column(String(100), primary_key=True)
+    fetched_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    status = Column(String(20), nullable=False, default="ok")  # ok | error
+    items_json = Column(JSON, nullable=True, default=list)
+    error = Column(Text, nullable=True)
 
 
 # --- WS-D (Alembic 0014): external exposure checks. Plain
@@ -845,3 +972,235 @@ class TargetPreset(Base):
     description = Column(Text, nullable=True)
     created_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+# --- 1.10.0 engines (Alembic 0027). One run+result table pair per
+# table-engine (harvester, amass, whatweb, nikto, gobuster, ffuf,
+# snmp), following the harvester brief §1 schema pattern. Masscan and
+# ZMap reuse the scans table instead (see Scan.masscan_* columns).
+#
+# The pairs are generated by one factory so the seven engines share
+# exactly the same shape: plain VARCHAR/JSON/Boolean/DateTime only —
+# NEVER a Postgres ENUM (the 0002 trap). Status reuses the ScanStatus
+# VALUES (pending/running/completed/failed/cancelled) as a plain
+# String(20), not the Enum type, so engine tables never inherit
+# scan-table enum coupling. Results carry a (run_id, kind, value,
+# source) unique constraint; engine-specific detail lives in the
+# `extra` JSON column (port, status, size, ip, url, ...).
+#
+# Run columns: target (the queried domain / URL / host, verbatim),
+# options (the run's settings as JSON), stage/progress_note (mirrors
+# Scan), celery_task_id (same cancel pattern as Scan), raw_output_path
+# (file under SCAN_OUTPUT_DIR), error, counts denormalised for list
+# views (emails/hosts/ips found + results_count), created_by,
+# created_at/started_at/ended_at/elapsed_seconds, archived/archived_at.
+
+ENGINE_RUN_MODELS: dict[str, type] = {}
+ENGINE_RESULT_MODELS: dict[str, type] = {}
+
+
+def _make_engine_models(slug: str, run_table: str, result_table: str):
+    run_name = f"{slug.capitalize()}Run"
+    result_name = f"{slug.capitalize()}Result"
+    run_cls = type(run_name, (Base,), {
+        "__tablename__": run_table,
+        "__module__": __name__,
+        "id": Column(UUID(as_uuid=True), primary_key=True, default=_uuid),
+        # Text, not String(500) (1.14.1): the subfinder→massdns handoff
+        # joins all subdomains into one target (~5,000 chars for 246
+        # hosts) and direct massdns runs take up to 10,000 names — a
+        # 500-char cap truncated both with StringDataRightTruncation.
+        "target": Column(Text, nullable=False),
+        "options": Column(JSON, nullable=False, default=dict),
+        "status": Column(String(20), default="pending", nullable=False, index=True),
+        "stage": Column(String(100), nullable=True),
+        "progress_note": Column(Text, nullable=True),
+        "celery_task_id": Column(String(255), nullable=True),
+        "raw_output_path": Column(String(500), nullable=True),
+        "error": Column(Text, nullable=True),
+        "emails_found": Column(Integer, default=0, nullable=False),
+        "hosts_found": Column(Integer, default=0, nullable=False),
+        "ips_found": Column(Integer, default=0, nullable=False),
+        "results_count": Column(Integer, default=0, nullable=False),
+        "created_by": Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True),
+        "started_at": Column(DateTime, nullable=True),
+        "ended_at": Column(DateTime, nullable=True),
+        "elapsed_seconds": Column(Float, nullable=True),
+        "created_at": Column(DateTime, default=datetime.utcnow, nullable=False, index=True),
+        "archived": Column(Boolean, default=False, nullable=False),
+        "archived_at": Column(DateTime, nullable=True),
+    })
+    result_cls = type(result_name, (Base,), {
+        "__tablename__": result_table,
+        "__module__": __name__,
+        "__table_args__": (UniqueConstraint(
+            "run_id", "kind", "value", "source",
+            name=f"uq_{result_table}_run_kind_value_source"),),
+        "id": Column(UUID(as_uuid=True), primary_key=True, default=_uuid),
+        "run_id": Column(UUID(as_uuid=True),
+                         ForeignKey(f"{run_table}.id", ondelete="CASCADE"),
+                         nullable=False, index=True),
+        "kind": Column(String(20), nullable=False, index=True),
+        "value": Column(String(500), nullable=False, index=True),
+        "source": Column(String(100), nullable=True, index=True),
+        "extra": Column(JSON, nullable=True, default=dict),
+        "created_at": Column(DateTime, default=datetime.utcnow, nullable=False),
+    })
+    ENGINE_RUN_MODELS[slug] = run_cls
+    ENGINE_RESULT_MODELS[slug] = result_cls
+    globals()[run_name] = run_cls
+    globals()[result_name] = result_cls
+    return run_cls, result_cls
+
+
+for _slug, _run_table, _result_table in (
+    ("harvester", "harvester_runs", "harvester_results"),
+    ("amass", "amass_runs", "amass_subdomains"),
+    ("whatweb", "whatweb_runs", "whatweb_results"),
+    ("nikto", "nikto_runs", "nikto_results"),
+    ("gobuster", "gobuster_runs", "gobuster_results"),
+    ("ffuf", "ffuf_runs", "ffuf_results"),
+    ("snmp", "snmp_runs", "snmp_results"),
+    # 1.14.0 engine pack (Alembic 0034): Prowler, massdns, subfinder.
+    ("prowler", "prowler_runs", "prowler_results"),
+    ("massdns", "massdns_runs", "massdns_results"),
+    ("subfinder", "subfinder_runs", "subfinder_results"),
+):
+    _make_engine_models(_slug, _run_table, _result_table)
+del _slug, _run_table, _result_table
+
+
+def engine_run_model(slug: str):
+    """The run-table model class for a table engine (KeyError if unknown)."""
+    return ENGINE_RUN_MODELS[slug]
+
+
+def engine_result_model(slug: str):
+    """The result-table model class for a table engine (KeyError if unknown)."""
+    return ENGINE_RESULT_MODELS[slug]
+
+
+# --- 1.14.0 engine pack (Alembic 0034): engine credentials vault.
+# One row = one credential set for Prowler (AWS/Azure/GCP) or one
+# provider API key for subfinder. Secrets live ONLY in
+# secret_encrypted, Fernet-encrypted via services/secrets.py (the
+# single app-wide key derivation, ex-totp — see services/secrets.py);
+# they are NEVER returned by any GET (responses carry the masked
+# placeholder "********" instead, the UserSetting pattern).
+#   * identifiers (access key id, tenant/client/subscription ids,
+#     provider name) are plaintext — they identify the credential,
+#     they do not authenticate with it.
+#   * the secret itself (AWS secret key / Azure client secret / the
+#     whole GCP service-account JSON / a subfinder provider key) is
+#     ONE encrypted blob in secret_encrypted, whatever its shape.
+#   * fingerprint is sha256[:12] of the secret, for display/dedup.
+# Runs reference a credential by id only (options.credential_set_id);
+# the runner decrypts inside the scanner container from the DB row.
+# Deleting a credential never cascades into runs — a run that
+# references a deleted credential fails loudly at creation (400
+# naming the missing credential). Plain VARCHAR/JSON/Boolean/
+# DateTime only — NEVER a Postgres ENUM (the 0002 trap).
+class EngineCredential(Base):
+    """One engine credential set (Prowler cloud identity or one
+    subfinder provider API key)."""
+    __tablename__ = "engine_credentials"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    name = Column(String(255), unique=True, nullable=False, index=True)
+    kind = Column(String(50), nullable=False)  # prowler_aws | prowler_azure | prowler_gcp | subfinder
+    provider = Column(String(50), nullable=False)  # aws | azure | gcp | <subfinder source>
+    identifiers = Column(JSON, nullable=False, default=dict)  # plaintext identifiers (see above)
+    secret_encrypted = Column(Text, nullable=True)
+    fingerprint = Column(String(12), nullable=True)
+    last_used_at = Column(DateTime, nullable=True)
+    last_used_ok = Column(Boolean, nullable=True)
+    created_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+# --- 1.10.7 ARP sync (Alembic 0031). Multi-VLAN MAC acquisition from
+# router/firewall ARP tables (OPNsense + Cisco). Plain VARCHAR/JSON/
+# Boolean/DateTime only — NEVER a Postgres ENUM (the 0002 trap).
+#
+# One source row = one device + one method. Secrets live ONLY on the
+# source row, Fernet-encrypted via services/secrets.py (the single
+# app-wide key derivation, ex-totp); they are NEVER returned by any
+# GET — responses carry the masked placeholder "********" instead.
+#   * secret_encrypted — the primary credential: OPNsense API secret,
+#     SSH password, SNMP v2c community, or SNMPv3 auth password.
+#   * ssh_key_encrypted — the second credential: the SSH private key
+#     (method ssh, key auth) or the SNMPv3 priv password (method
+#     snmp, security_level authPriv). One column, one credential at a
+#     time — the two passwords of an SNMPv3 pair never share a field.
+#   * api_key (OPNsense) is a username, not a secret, but is treated
+#     as sensitive anyway: masked in API responses, never in logs.
+# Run/result linkage follows the 0028 no-FK pattern: source_id is a
+# UUID with no foreign key, so deleting a source never cascades into
+# the inventory — devices.mac_address/mac_vendor values that came
+# from a sync STAY (they are inventory now, not the source's
+# property). arp_entries.conflict_status is the conflict record
+# (brief §4.2 rule 3): pending = awaiting review, accepted = the
+# user took the new MAC, kept = the user kept the stored MAC.
+# NO changes to the devices table.
+
+class ArpSource(Base):
+    """One ARP source: a router/firewall + one access method."""
+    __tablename__ = "arp_sources"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    name = Column(String(255), unique=True, nullable=False, index=True)
+    kind = Column(String(50), nullable=False)  # opnsense | cisco-ios | cisco-asa | cisco-nxos | cisco-catalyst
+    method = Column(String(20), nullable=False)  # api | ssh | snmp
+    host = Column(String(255), nullable=False)
+    port = Column(Integer, nullable=True)
+    username = Column(String(255), nullable=True)
+    api_key = Column(String(255), nullable=True)
+    secret_encrypted = Column(Text, nullable=True)
+    auth_protocol = Column(String(20), nullable=True)  # SNMPv3: MD5/SHA/SHA-224/256/384/512
+    priv_protocol = Column(String(20), nullable=True)  # SNMPv3: DES/3DES/AES-128/192/256
+    security_level = Column(String(20), nullable=True)  # SNMPv3: noAuthNoPriv/authNoPriv/authPriv
+    context = Column(String(255), nullable=True)  # SNMPv3 context
+    engine_id = Column(String(255), nullable=True)  # SNMPv3 engine id
+    ssh_key_encrypted = Column(Text, nullable=True)
+    tls_fingerprint = Column(String(255), nullable=True)  # OPNsense API cert pin
+    enabled = Column(Boolean, default=True, nullable=False)
+    priority = Column(Integer, default=0, nullable=False)
+    interval_minutes = Column(Integer, nullable=True)  # override the global default; min 5
+    last_sync_at = Column(DateTime, nullable=True)
+    last_sync_status = Column(String(20), default="never", nullable=False)  # ok | failed | never
+    last_sync_rows = Column(Integer, default=0, nullable=False)
+    last_error = Column(Text, nullable=True)  # plain language, never a secret
+    created_by = Column(String(100), nullable=True)  # username
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class ArpSyncRun(Base):
+    """One sync attempt for one source (source_id has NO FK — the
+    0028 pattern; a deleted source's run rows are removed by the API,
+    never by cascade)."""
+    __tablename__ = "arp_sync_runs"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    source_id = Column(UUID(as_uuid=True), nullable=False, index=True)
+    status = Column(String(20), default="running", nullable=False, index=True)  # running | completed | failed
+    started_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    ended_at = Column(DateTime, nullable=True)
+    rows_seen = Column(Integer, default=0, nullable=False)
+    rows_new_mac = Column(Integer, default=0, nullable=False)
+    rows_updated = Column(Integer, default=0, nullable=False)
+    rows_conflicted = Column(Integer, default=0, nullable=False)
+    rows_skipped = Column(Integer, default=0, nullable=False)
+    error = Column(Text, nullable=True)  # plain language, never a secret
+
+
+class ArpEntry(Base):
+    """One synced ARP row: one IP per source (source_id has NO FK —
+    the 0028 pattern). A row going stale is not a deletion — only
+    last_seen_at stops advancing (brief §4.2 rule 6)."""
+    __tablename__ = "arp_entries"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    ip = Column(String(45), nullable=False, index=True)
+    mac = Column(String(17), nullable=False, index=True)  # normalised uppercase colon form
+    source_id = Column(UUID(as_uuid=True), nullable=False, index=True)
+    interface = Column(String(255), nullable=True)  # VLAN/interface name as reported
+    hostname = Column(String(255), nullable=True)  # DHCP enrichment only
+    first_seen_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    last_seen_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    conflict_status = Column(String(20), nullable=True)  # pending | accepted | kept (NULL = no conflict)

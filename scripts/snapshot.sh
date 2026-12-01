@@ -21,7 +21,7 @@
 #
 # Safety: pg_dump of the RUNNING postgres + file copies only. Nothing
 # is stopped, no volume is removed — safe to run while the app is live.
-# Never `docker compose down -v` on real data.
+# Never `docker compose down -v` on real data (otherapp lesson).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -30,13 +30,13 @@ cd "${PROJECT_DIR}"
 
 # Ownership (found live 2026-11-28): this script may run as root (via the
 # upgrader sidecar), but every file it writes into the project tree must
-# stay owned by the project directory's owner (the project owner).
-# Root-owned .env (640) makes `docker compose` as the project owner fail with
+# stay owned by the project directory's owner (mosnic on the server).
+# Root-owned .env (640) makes `docker compose` as mosnic fail with
 # "permission denied" — exactly what the 05:02 auto-rollback did when
 # restore_tree copied root-owned files back into the tree.
 # fix_owner chowns to the project owner when it can be determined;
-# failures are swallowed (when run as the project owner the files are already
-# owned by the project owner, so the chown is a no-op).
+# failures are swallowed (when run as mosnic the files are already
+# mosnic-owned, so the chown is a no-op).
 PROJECT_OWNER="$(stat -c '%u:%g' "${PROJECT_DIR}" 2>/dev/null || echo "")"
 fix_owner() { [[ -n "${PROJECT_OWNER}" ]] && chown "${PROJECT_OWNER}" "$@" 2>/dev/null || true; }
 

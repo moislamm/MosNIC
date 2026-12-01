@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import { api, asArray, buildQuery, getErrorMessage } from '../api/client'
+import { api, asArray, buildQuery, getErrorMessage, saveBlob } from '../api/client'
 import type { AssetClass, Device, PortGroup, PortGroupsResponse, PortSummaryRow, TagInfo } from '../api/types'
-import { Badge, Button, Card, EmptyState, ErrorBox, Skeleton, statusColor } from '../components/ui'
+import { Badge, Button, Card, EmptyState, ErrorBox, Skeleton, statusColor, useToast } from '../components/ui'
+import { IntelButton } from '../components/IntelLookup'
 import { PageHeader } from '../components/Layout'
 
 // Grouped by port: one row per (port, protocol, service_name), hosts
@@ -11,6 +12,10 @@ import { PageHeader } from '../components/Layout'
 // is no longer used here (ServiceDiscovery still uses it).
 const GROUP_LIMIT = 20
 const HOSTS_PREVIEW = 20
+
+// 1.10.6: the right-side detail panel is collapsible and starts
+// collapsed; the choice persists per browser like the nav groups.
+const PORT_DETAIL_KEY = 'mosnic.portDetailOpen'
 
 type SortKey = 'port-asc' | 'port-desc' | 'service-asc' | 'hosts-desc'
 type ViewMode = 'table' | 'summary'
@@ -48,6 +53,24 @@ export default function PortExplorer() {
   const [summaryLoading, setSummaryLoading] = useState(false)
   const [devices, setDevices] = useState<Device[]>([])
   const [selected, setSelected] = useState<PortGroup | null>(null)
+  const { push } = useToast()
+  const [exportBusy, setExportBusy] = useState(false)
+  // 1.10.6: detail panel starts COLLAPSED. Opening a port row expands
+  // it (the click is an explicit request for that port's detail).
+  const [detailsOpen, setDetailsOpen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(PORT_DETAIL_KEY) === 'true'
+    } catch {
+      return false
+    }
+  })
+  useEffect(() => {
+    try {
+      localStorage.setItem(PORT_DETAIL_KEY, detailsOpen ? 'true' : 'false')
+    } catch {
+      // Storage unavailable: the panel still works for the session.
+    }
+  }, [detailsOpen])
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
 
@@ -68,6 +91,23 @@ export default function PortExplorer() {
     },
     [portFilter, serviceFilter, deviceFilter, stateFilter, search, protocolFilter, assetClass, tagFilter],
   )
+
+  // 1.10.6: CSV export — the same filter query the list uses, so the
+  // file holds exactly the rows the filters match (not just the
+  // visible page). GET /ports/export takes the same params as
+  // GET /ports, minus pagination.
+  async function exportCsv() {
+    setExportBusy(true)
+    try {
+      const { blob, filename } = await api.download(`/ports/export${groupQuery()}`)
+      saveBlob(blob, filename)
+      push('success', `Exported ports to ${filename}`)
+    } catch (e) {
+      push('error', getErrorMessage(e))
+    } finally {
+      setExportBusy(false)
+    }
+  }
 
   const load = useCallback(() => {
     setLoading(true)
@@ -106,12 +146,14 @@ export default function PortExplorer() {
 
   // Summary by port reads the SAME endpoint as the grouped table
   // (/ports/by-port, state=open, all groups) — the two views cannot
-  // disagree because they share one source.
+  // disagree because they share one source. limit must stay within
+  // the endpoint's cap (le=100): limit=500 422s and the summary
+  // never renders (1.17.10). hosts_limit caps at 500, so 500 is fine.
   const loadSummary = useCallback(() => {
     setSummaryLoading(true)
     setSummaryError('')
     api
-      .get<PortGroupsResponse>('/ports/by-port?state=open&sort=hosts-desc&limit=500&hosts_limit=500')
+      .get<PortGroupsResponse>('/ports/by-port?state=open&sort=hosts-desc&limit=100&hosts_limit=500')
       .then((d) => {
         const gs = asArray<PortGroup>((d as unknown as PortGroupsResponse).groups)
         setSummary(
@@ -161,6 +203,8 @@ export default function PortExplorer() {
   function toggleGroup(g: PortGroup) {
     const key = groupKey(g)
     setSelected(g)
+    // Selecting a port is a request for its detail — open the panel.
+    setDetailsOpen(true)
     setExpanded((prev) => {
       const next = new Set(prev)
       if (next.has(key)) next.delete(key)
@@ -241,7 +285,15 @@ export default function PortExplorer() {
 
   return (
     <div>
-      <PageHeader title="Port Explorer" sub="Hosts grouped by discovered port — expand a port to see its hosts" />
+      <PageHeader
+        title="Port Explorer"
+        sub="Hosts grouped by discovered port — expand a port to see its hosts"
+        actions={
+          <Button variant="secondary" disabled={exportBusy} onClick={() => void exportCsv()}>
+            {exportBusy ? 'Exporting…' : 'Export CSV'}
+          </Button>
+        }
+      />
       <div className="mb-4 flex flex-wrap gap-2">
         <input
           aria-label="Search ports or services"
@@ -359,17 +411,21 @@ export default function PortExplorer() {
                       <td className="px-4 py-3 font-mono text-xs">
                         {row.hosts.map((ip) => {
                           const host = deviceByIp.get(ip)
-                          return host ? (
-                            <Link
-                              key={ip}
-                              to={`/devices/${host.id}`}
-                              onClick={(e) => e.stopPropagation()}
-                              className="mr-2 hover:text-teal-600"
-                            >
-                              {host.hostname || ip}
-                            </Link>
-                          ) : (
-                            <span key={ip} className="mr-2">{ip}</span>
+                          return (
+                            <span key={ip} className="mr-2 inline-flex items-center gap-1">
+                              {host ? (
+                                <Link
+                                  to={`/devices/${host.id}`}
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="hover:text-teal-600"
+                                >
+                                  {host.hostname || ip}
+                                </Link>
+                              ) : (
+                                <span>{ip}</span>
+                              )}
+                              <IntelButton target={ip} kind="ip" />
+                            </span>
                           )
                         })}
                       </td>
@@ -382,7 +438,7 @@ export default function PortExplorer() {
         </Card>
       ) : (
         <div className="grid gap-4 lg:grid-cols-5">
-          <div className="lg:col-span-3">
+          <div className={detailsOpen ? 'lg:col-span-3' : 'lg:col-span-5'}>
             {error ? (
               <ErrorBox message={error} onRetry={load} />
             ) : loading ? (
@@ -448,8 +504,14 @@ export default function PortExplorer() {
               </Card>
             )}
           </div>
-          <Card className="p-5 lg:col-span-2">
-            <h2 className="text-base font-semibold">Port detail</h2>
+          {detailsOpen ? (
+            <Card className="p-5 lg:col-span-2">
+              <div className="flex items-start justify-between gap-2">
+                <h2 className="text-base font-semibold">Port detail</h2>
+                <Button variant="secondary" onClick={() => setDetailsOpen(false)} aria-label="Collapse port detail">
+                  Hide
+                </Button>
+              </div>
             {selected ? (
               <div className="mt-3 text-sm">
                 <p className="font-mono text-2xl font-bold">{selected.port}/{selected.protocol}</p>
@@ -484,7 +546,23 @@ export default function PortExplorer() {
             ) : (
               <p className="mt-3 text-sm text-slate-500 dark:text-slate-400">Select a port group to see its service, product, version and hosts.</p>
             )}
-          </Card>
+            </Card>
+          ) : (
+            <Card className="p-3 lg:col-span-5">
+              <button
+                type="button"
+                onClick={() => setDetailsOpen(true)}
+                aria-label="Expand port detail"
+                className="flex w-full items-center justify-between gap-2 text-left text-sm text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white"
+              >
+                <span>
+                  <span className="font-semibold">Port detail</span>
+                  <span className="text-slate-500 dark:text-slate-400"> — collapsed. Expand to see the selected port&apos;s service, product, version and hosts.</span>
+                </span>
+                <span aria-hidden="true">▸</span>
+              </button>
+            </Card>
+          )}
         </div>
       )}
     </div>

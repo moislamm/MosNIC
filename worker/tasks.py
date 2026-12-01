@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .celery_app import celery_app
@@ -58,6 +58,20 @@ def run_scan(self, scan_id: str):
                 # targets + queued status — compared in Python, never in
                 # SQL (Postgres has no json = json operator).
                 _notify_scheduled_scan_failed(db, scan, str(e))
+                # 1.12.0 syslog / SIEM: a real scan_failed producer
+                # (brief §1.2). Today only scheduled failures notify;
+                # a plain failed scan notifies nobody — this also
+                # fixes the dead scan_failed email path (the email
+                # copy already exists in build_event_email).
+                try:
+                    send_notification.delay("scan_failed", {
+                        "scan_id": str(scan.id),
+                        "scan_url": f"/scans/{scan.id}",
+                        "targets": scan.targets or [],
+                        "status": "failed", "error": str(e)})
+                except Exception as _e:
+                    logger.warning("Could not notify scan failure for %s: %s",
+                                   scan_id, _e)
         finally:
             db.close()
         raise
@@ -125,6 +139,22 @@ def _notify_scan_completed(scan_id: str, result: dict) -> None:
                 "host": f.host, "port": f.port, "name": f.name,
                 "severity": f.severity, "template_id": f.template_id,
                 "reference": f.reference, "description": f.description})
+            # 1.12.0 syslog / SIEM: pentest_finding (brief §1.2) —
+            # the same call site as the vulnerability_found fan-out,
+            # for ZAP / Metasploit findings only. Webhooks already
+            # list pentest_finding as a subscribable event; this is
+            # its first producer.
+            if getattr(f, "source", None) in ("zap", "metasploit"):
+                try:
+                    send_notification.delay("pentest_finding", {
+                        "scan_id": str(scan.id), "scan_url": f"/scans/{scan.id}",
+                        "host": f.host, "port": f.port, "name": f.name,
+                        "severity": f.severity, "template_id": f.template_id,
+                        "reference": f.reference, "description": f.description,
+                        "source": f.source, "module": getattr(f, "module", None)})
+                except Exception as _e:
+                    logger.warning("Could not notify pentest finding for %s: %s",
+                                   scan_id, _e)
     finally:
         db.close()
 
@@ -372,6 +402,60 @@ def send_scheduled_report(self, scheduled_report_id: str):
         if not sched.enabled:
             return {"status": "skipped", "reason": "disabled"}
         return run_scheduled_report(db, sched)
+    finally:
+        db.close()
+
+
+@celery_app.task(name="worker.celery_app.deliver_syslog", bind=True, max_retries=3)
+def deliver_syslog(self, destination_id: str, delivery_id: str, event: str,
+                   payload: dict, channel: str = "events",
+                   category: str | None = None, user: str | None = None,
+                   src_ip: str | None = None, audit_severity: str | None = None):
+    """Send one syslog message to one destination, retrying up to 3
+    times with backoff (30s, 60s, 120s) on failure — mirroring
+    deliver_webhook. Every attempt updates the SyslogDelivery row
+    (written as `queued` by dispatch); a final failure is logged,
+    not raised, so a dead SIEM never poisons the queue. A TLS
+    certificate failure is recorded distinctly (tls_verify_failed)
+    and is never retried with verification off — the task never
+    silently downgrades to plaintext."""
+    _ensure_project_root()
+    import uuid as _uuid_mod
+    from backend.app.database import SessionLocal
+    from backend.app.models import SyslogDelivery, SyslogDestination
+    from backend.app.services.syslog import deliver_to_destination
+    db = SessionLocal()
+    try:
+        try:
+            dest_uuid = _uuid_mod.UUID(str(destination_id))
+            deliv_uuid = _uuid_mod.UUID(str(delivery_id))
+        except (ValueError, TypeError, AttributeError):
+            return {"status": "skipped", "reason": "invalid ids"}
+        dest = db.query(SyslogDestination).filter(
+            SyslogDestination.id == dest_uuid).first()
+        delivery = db.query(SyslogDelivery).filter(
+            SyslogDelivery.id == deliv_uuid).first()
+        if delivery is None:
+            return {"status": "skipped", "reason": "delivery row missing"}
+        if dest is None or not dest.enabled:
+            delivery.status = "failed"
+            delivery.error = "destination deleted or disabled"
+            delivery.updated_at = datetime.now(timezone.utc)
+            db.commit()
+            return {"status": "skipped",
+                    "reason": "destination deleted or disabled"}
+        attempt = (self.request.retries or 0) + 1
+        result = deliver_to_destination(
+            db, dest, event, payload or {}, channel=channel,
+            category=category, user=user, src_ip=src_ip,
+            audit_severity=audit_severity, delivery=delivery,
+            attempt=attempt)
+        if result["status"] != "sent":
+            from backend.app.services.syslog import MAX_ATTEMPTS
+            if attempt < MAX_ATTEMPTS:
+                raise self.retry(countdown=30 * (2 ** (attempt - 1)),
+                                 max_retries=MAX_ATTEMPTS - 1)
+        return result
     finally:
         db.close()
 
@@ -809,3 +893,255 @@ def check_msf_image_update(self, *, token: str, trigger: str = "manual-msf-check
                                       username=username)
     finally:
         db.close()
+
+
+# ---------------------------------------------------------------------
+# 1.10.0 engine tasks (backend/app/engines.py registry).
+#
+# Table-engines (harvester/amass/whatweb/nikto/gobuster/ffuf/snmp)
+# run on their own run+results tables; masscan/zmap run on scans
+# rows. All runners return a dict on success; a failure result is
+# returned as a dict too — but the row is already FAILED by the
+# runner, so the task raises RuntimeError (mirroring run_scan's
+# exception handling) to keep the Celery outcome honest.
+# A cancelled run returns {"cancelled": True}: the task returns
+# as-is — no notifications.
+# ---------------------------------------------------------------------
+import importlib as _importlib  # noqa: E402
+
+_ENGINE_RUNNER_FN = {
+    "harvester": ("scanner.harvester_runner", "run_harvester_run"),
+    "amass": ("scanner.amass_runner", "run_amass_run"),
+    "whatweb": ("scanner.whatweb_runner", "run_whatweb_run"),
+    "nikto": ("scanner.nikto_runner", "run_nikto_run"),
+    "gobuster": ("scanner.gobuster_runner", "run_gobuster_run"),
+    "ffuf": ("scanner.ffuf_runner", "run_ffuf_run"),
+    "snmp": ("scanner.snmp_runner", "run_snmp_run"),
+    # 1.14.0 engine pack.
+    "prowler": ("scanner.prowler_runner", "run_prowler_run"),
+    "massdns": ("scanner.massdns_runner", "run_massdns_run"),
+    "subfinder": ("scanner.subfinder_runner", "run_subfinder_run"),
+}
+
+_ENGINE_SCAN_RUNNER_FN = {
+    "masscan": ("scanner.masscan_runner", "run_masscan_scan"),
+    "zmap": ("scanner.zmap_runner", "run_zmap_scan"),
+}
+
+
+def _notify_engine_run(engine: str, run_id: str, *, status: str,
+                       result: dict | None = None, error: str | None = None) -> None:
+    """Enqueue engine_run_completed / engine_run_failed (1.12.0 syslog
+    / SIEM, brief §1.2). Best-effort: a notification failure is logged
+    by the caller, never raised into the engine run. The payload
+    carries what the run row already has (target, counts, duration)
+    — nothing is invented."""
+    try:
+        from backend.app.database import SessionLocal
+        from backend.app.models import engine_run_model
+        db = SessionLocal()
+        try:
+            payload: dict = {
+                "engine": engine, "run_id": str(run_id), "status": status,
+            }
+            run = None
+            try:
+                model = engine_run_model(engine)
+                import uuid as _uuid_mod
+                run = db.query(model).filter(
+                    model.id == _uuid_mod.UUID(str(run_id))).first()
+            except Exception:
+                run = None
+            if run is None:
+                # Scan-table engines (masscan/zmap): the "run" is a
+                # scans row, and run_id IS the scan id.
+                try:
+                    from backend.app.models import Scan
+                    import uuid as _uuid_mod
+                    scan = db.query(Scan).filter(
+                        Scan.id == _uuid_mod.UUID(str(run_id))).first()
+                    if scan is not None:
+                        if scan.targets:
+                            payload_targets = list(scan.targets)
+                            payload["targets"] = payload_targets
+                            payload["target"] = payload_targets[0]
+                        if getattr(scan, "elapsed_seconds", None) is not None:
+                            payload["duration_s"] = scan.elapsed_seconds
+                        if scan.hosts_discovered is not None:
+                            payload["hosts"] = scan.hosts_discovered
+                        if scan.ports_found is not None:
+                            payload["ports"] = scan.ports_found
+                        payload["scan_id"] = str(scan.id)
+                        payload["scan_url"] = f"/scans/{scan.id}"
+                except Exception:
+                    pass
+            if run is not None:
+                if getattr(run, "target", None):
+                    payload["target"] = run.target
+                    payload["targets"] = [run.target]
+                if getattr(run, "elapsed_seconds", None) is not None:
+                    payload["duration_s"] = run.elapsed_seconds
+                for key in ("hosts_found", "results_count", "emails_found",
+                            "ips_found"):
+                    value = getattr(run, key, None)
+                    if value is not None:
+                        payload[key] = value
+            if isinstance(result, dict):
+                for key in ("hosts", "ports", "results", "emails", "ips"):
+                    if key in result:
+                        payload[key] = result[key]
+            if error:
+                payload["error"] = str(error)
+            event = ("engine_run_completed" if status == "completed"
+                     else "engine_run_failed")
+            send_notification.delay(event, payload)
+        finally:
+            db.close()
+    except Exception as e:
+        logger.warning("Could not notify engine run %s %s: %s", engine, run_id, e)
+
+
+def run_engine_run(engine: str, run_id: str, secrets: dict | None = None) -> dict:
+    """Generic table-engine task body: import the engine's runner
+    module and run it. `secrets` (e.g. SNMP communities, Amass API
+    keys) travel only as a transient Celery task argument — they are
+    never stored on the run row or logged."""
+    _ensure_project_root()
+    module_name, fn_name = _ENGINE_RUNNER_FN[engine]
+    module = _importlib.import_module(module_name)
+    fn = getattr(module, fn_name)
+    try:
+        result = fn(run_id, secrets=secrets or {})
+    except Exception as e:
+        logger.exception("%s run %s failed: %s", engine, run_id, e)
+        _notify_engine_run(engine, run_id, status="failed", error=str(e))
+        raise
+    if isinstance(result, dict) and result.get("cancelled"):
+        return result
+    if isinstance(result, dict) and result.get("status") in ("failed", "FAILED"):
+        _notify_engine_run(engine, run_id, status="failed",
+                           error=result.get("error") or f"{engine} run failed")
+        raise RuntimeError(result.get("error") or f"{engine} run failed")
+    _notify_engine_run(engine, run_id, status="completed", result=result or {})
+    return result or {}
+
+
+def run_scan_engine(engine: str, scan_id: str) -> dict:
+    """Generic scan-table-engine task body (masscan/zmap): run the
+    engine's scan runner on the scans row."""
+    _ensure_project_root()
+    module_name, fn_name = _ENGINE_SCAN_RUNNER_FN[engine]
+    module = _importlib.import_module(module_name)
+    fn = getattr(module, fn_name)
+    try:
+        result = fn(scan_id)
+    except Exception as e:
+        logger.exception("%s scan %s failed: %s", engine, scan_id, e)
+        _notify_engine_run(engine, scan_id, status="failed", error=str(e))
+        raise
+    if isinstance(result, dict) and result.get("cancelled"):
+        return result
+    if isinstance(result, dict) and result.get("status") in ("failed", "FAILED"):
+        _notify_engine_run(engine, scan_id, status="failed",
+                           error=result.get("error") or f"{engine} scan failed")
+        raise RuntimeError(result.get("error") or f"{engine} scan failed")
+    _notify_engine_run(engine, scan_id, status="completed", result=result or {})
+    return result or {}
+
+
+@celery_app.task(name="worker.celery_app.run_harvester", bind=True, max_retries=0)
+def run_harvester(self, run_id: str, secrets: dict | None = None):
+    return run_engine_run("harvester", run_id, secrets=secrets)
+
+
+@celery_app.task(name="worker.celery_app.run_amass", bind=True, max_retries=0)
+def run_amass(self, run_id: str, secrets: dict | None = None):
+    return run_engine_run("amass", run_id, secrets=secrets)
+
+
+@celery_app.task(name="worker.celery_app.run_whatweb", bind=True, max_retries=0)
+def run_whatweb(self, run_id: str):
+    return run_engine_run("whatweb", run_id)
+
+
+@celery_app.task(name="worker.celery_app.run_nikto", bind=True, max_retries=0)
+def run_nikto(self, run_id: str):
+    return run_engine_run("nikto", run_id)
+
+
+@celery_app.task(name="worker.celery_app.run_gobuster", bind=True, max_retries=0)
+def run_gobuster(self, run_id: str):
+    return run_engine_run("gobuster", run_id)
+
+
+@celery_app.task(name="worker.celery_app.run_ffuf", bind=True, max_retries=0)
+def run_ffuf(self, run_id: str):
+    return run_engine_run("ffuf", run_id)
+
+
+@celery_app.task(name="worker.celery_app.run_snmp", bind=True, max_retries=0)
+def run_snmp(self, run_id: str, secrets: dict | None = None):
+    return run_engine_run("snmp", run_id, secrets=secrets)
+
+
+@celery_app.task(name="worker.celery_app.run_prowler", bind=True, max_retries=0)
+def run_prowler(self, run_id: str, secrets: dict | None = None):
+    return run_engine_run("prowler", run_id, secrets=secrets)
+
+
+@celery_app.task(name="worker.celery_app.run_massdns", bind=True, max_retries=0)
+def run_massdns(self, run_id: str, secrets: dict | None = None):
+    return run_engine_run("massdns", run_id, secrets=secrets)
+
+
+@celery_app.task(name="worker.celery_app.run_subfinder", bind=True, max_retries=0)
+def run_subfinder(self, run_id: str, secrets: dict | None = None):
+    return run_engine_run("subfinder", run_id, secrets=secrets)
+
+
+@celery_app.task(name="worker.celery_app.test_engine_credential",
+                 bind=True, max_retries=0)
+def test_engine_credential(self, credential_id: str):
+    """Probe one engine credential (1.14.0): Prowler runs
+    `prowler <provider> --list-checks` with the credential (it
+    authenticates and lists — no checks run); subfinder makes a
+    single known-good source call for that provider. The result is
+    pass/fail only, recorded on the credential row as
+    last_used_at/last_used_ok. Runs on the scans queue — only the
+    scanner container holds the binaries."""
+    _ensure_project_root()
+    import uuid as _uuid
+    from datetime import datetime
+    from backend.app.database import SessionLocal
+    from backend.app.models import EngineCredential
+    db = SessionLocal()
+    try:
+        cred = db.query(EngineCredential).filter(
+            EngineCredential.id == _uuid.UUID(str(credential_id))).first()
+        if cred is None:
+            raise RuntimeError(f"credential {credential_id} not found")
+        if cred.kind.startswith("prowler_"):
+            from scanner.prowler_runner import test_prowler_credential
+            ok, error = test_prowler_credential(db, cred)
+        elif cred.kind == "subfinder":
+            from scanner.subfinder_runner import test_subfinder_credential
+            ok, error = test_subfinder_credential(db, cred)
+        else:
+            raise RuntimeError(f"no test for credential kind {cred.kind!r}")
+        cred.last_used_at = datetime.utcnow()
+        cred.last_used_ok = bool(ok)
+        db.commit()
+        return {"status": "ok" if ok else "failed",
+                "credential_id": str(cred.id), "error": error}
+    finally:
+        db.close()
+
+
+@celery_app.task(name="worker.celery_app.run_masscan", bind=True, max_retries=0)
+def run_masscan(self, scan_id: str):
+    return run_scan_engine("masscan", scan_id)
+
+
+@celery_app.task(name="worker.celery_app.run_zmap", bind=True, max_retries=0)
+def run_zmap(self, scan_id: str):
+    return run_scan_engine("zmap", scan_id)

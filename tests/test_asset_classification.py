@@ -94,7 +94,7 @@ def test_suggest_printer_by_service():
 
 
 def test_suggest_server_web_ports_linux():
-    # A Linux host serving HTTP(S) is a server (a server case:
+    # A Linux host serving HTTP(S) is a server (the server-01 case:
     # ports 8080/8443 + "Linux 5.4 - 5.10", no server-only service).
     name, conf, _ = suggest_class(
         [{"port": 8080, "service": "http-proxy"},

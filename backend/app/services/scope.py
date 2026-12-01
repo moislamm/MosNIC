@@ -229,8 +229,8 @@ class DNSConfig:
     (getaddrinfo, which already honours resolv.conf). A configured
     server is queried directly over UDP (stdlib only, 2 s timeout)
     — it exists for networks whose LAN domain the container's
-    resolver cannot see. The backend container's
-    resolv.conf already has `search corp.example` and
+    resolver cannot see. LIVE 2026-11-28: the backend container's
+    resolv.conf already has `search vpn.example corp.example` and
     resolves webserver.corp.example (and bare webserver) to 192.168.1.19,
     so both settings default to empty (system) and normally need no
     configuration at all."""
@@ -265,6 +265,38 @@ def system_search_domains() -> list[str]:
     except OSError:
         pass
     return []
+
+
+def system_nameservers() -> list[str]:
+    """Nameservers from /etc/resolv.conf (`nameserver` lines, in
+    order, de-duplicated). Never raises — no file / no line means [].
+    Added 1.17.9 (WHOIS/DNS info): the DNS-info path always uses the
+    UDP client, so it needs the system servers explicitly — scope.py
+    previously read only the search/domain lines."""
+    servers: list[str] = []
+    try:
+        with open("/etc/resolv.conf", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] == "nameserver":
+                    candidate = parts[1].strip()
+                    try:
+                        ipaddress.ip_address(candidate)
+                    except ValueError:
+                        continue
+                    if candidate not in servers:
+                        servers.append(candidate)
+    except OSError:
+        pass
+    return servers
+
+
+def effective_nameservers(cfg: DNSConfig) -> list[str]:
+    """The DNS servers to query, in order: the configured `dns_server`
+    when set, else the system nameservers from /etc/resolv.conf."""
+    if cfg.dns_server:
+        return [cfg.dns_server]
+    return system_nameservers()
 
 
 def effective_search_domains(cfg: DNSConfig) -> list[str]:
@@ -369,6 +401,235 @@ def _dns_query_udp(server: str, name: str, qtype: int,
         elif rtype == 28 and len(rdata) == 16:  # AAAA
             out.append(socket.inet_ntop(socket.AF_INET6, rdata))
     return out
+
+
+# --- Typed DNS records (1.17.9 WHOIS/DNS info) ------------------------
+# _dns_query_udp above answers only "which IPs" (A/AAAA). The intel
+# endpoints need every record type with its TTL, so this section
+# parses rdata per type. The two functions share the query builder
+# and the name reader; _dns_query_udp keeps its exact contract (its
+# callers resolve scan targets and must not change).
+
+# DNS type codes the intel endpoints ask about.
+DNS_QTYPES: dict[str, int] = {
+    "A": 1, "AAAA": 28, "MX": 15, "NS": 2, "TXT": 16, "CNAME": 5,
+    "SOA": 6, "PTR": 12,
+}
+DNS_RECORD_TYPES: tuple[str, ...] = ("A", "AAAA", "MX", "NS", "TXT",
+                                     "CNAME", "SOA")
+
+
+def _dns_parse_rdata(msg: bytes, rdata_off: int, rtype: int,
+                     rdata: bytes) -> dict | None:
+    """One answer's rdata as a record dict, or None when the rdata is
+    malformed for its type. A/AAAA/NS/CNAME/PTR/TXT records are
+    {"value": str, "ttl": int} (ttl filled in by the caller); MX adds
+    preference/exchange; SOA carries its seven fields. A multi-string
+    TXT record is joined into one value (RFC 1035: the character
+    strings of one TXT record concatenate)."""
+    try:
+        if rtype == 1 and len(rdata) == 4:  # A
+            return {"value": socket.inet_ntoa(rdata)}
+        if rtype == 28 and len(rdata) == 16:  # AAAA
+            return {"value": socket.inet_ntop(socket.AF_INET6, rdata)}
+        if rtype in (2, 5, 12):  # NS / CNAME / PTR: a domain name
+            name, _end = _dns_read_name(msg, rdata_off)
+            return {"value": name} if name else None
+        if rtype == 15 and len(rdata) >= 3:  # MX: preference + exchange
+            preference = struct.unpack(">H", rdata[:2])[0]
+            exchange, _end = _dns_read_name(msg, rdata_off + 2)
+            if not exchange:
+                return None
+            return {"value": f"{preference} {exchange}",
+                    "preference": preference, "exchange": exchange}
+        if rtype == 16:  # TXT: length-prefixed strings, joined
+            parts: list[str] = []
+            pos = 0
+            while pos < len(rdata):
+                n = rdata[pos]
+                pos += 1
+                parts.append(rdata[pos:pos + n].decode("utf-8", "replace"))
+                pos += n
+            return {"value": "".join(parts)}
+        if rtype == 6 and len(rdata) >= 22:  # SOA
+            mname, off = _dns_read_name(msg, rdata_off)
+            rname, off = _dns_read_name(msg, off)
+            serial, refresh, retry, expire, minimum = struct.unpack(
+                ">IIIII", msg[off:off + 20])
+            return {"mname": mname, "rname": rname, "serial": serial,
+                    "refresh": refresh, "retry": retry, "expire": expire,
+                    "minimum": minimum}
+    except Exception:
+        return None
+    return None
+
+
+def _dns_parse_records_response(msg: bytes, txid: int,
+                                qtype: int) -> tuple[list[dict], int]:
+    """Parse one DNS response message into (records, rcode): records
+    are the answer-section records whose type matches the question,
+    each with its TTL; rcode is the response code (0 = NOERROR,
+    3 = NXDOMAIN). Raises ValueError on a short response, a
+    transaction-id mismatch, or a truncated (TC) reply — a TC reply
+    is a failure here, not a partial answer; the caller retries it
+    over TCP (RFC 7766)."""
+    if len(msg) < 12:
+        raise ValueError("short DNS response")
+    _rxid, flags, qdcount, ancount, _ns, _ar = struct.unpack(
+        ">HHHHHH", msg[:12])
+    if _rxid != txid:
+        raise ValueError("DNS transaction id mismatch")
+    if flags & 0x0200:  # TC — truncated, the answer may be incomplete
+        raise ValueError("truncated DNS response")
+    rcode = flags & 0x000F
+    off = 12
+    for _ in range(qdcount):  # skip the question section
+        _qname, off = _dns_read_name(msg, off)
+        off += 4
+    out: list[dict] = []
+    for _ in range(ancount):
+        _rname, off = _dns_read_name(msg, off)
+        if off + 10 > len(msg):
+            break
+        rtype, _rclass, ttl, rdlen = struct.unpack(">HHIH", msg[off:off + 10])
+        off += 10
+        rdata_off = off
+        rdata = msg[off:off + rdlen]
+        off += rdlen
+        if rtype != qtype:
+            continue
+        record = _dns_parse_rdata(msg, rdata_off, rtype, rdata)
+        if record is not None:
+            record["ttl"] = ttl
+            out.append(record)
+    return out, rcode
+
+
+def _recv_exact(sock, n: int) -> bytes:
+    """Read exactly n bytes from a stream socket, or raise ValueError
+    if the peer closes early. recv() may return short reads."""
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ValueError("DNS TCP connection closed early")
+        buf += chunk
+    return buf
+
+
+def _dns_query_tcp_records(server: str, name: str, qtype: int,
+                           timeout: float = 2.0) -> tuple[list[dict], int]:
+    """One DNS question over TCP (RFC 7766: 2-byte length prefix,
+    then the message). Same return and failure contract as the UDP
+    path; a truncated TCP reply raises ValueError like the UDP one."""
+    import random
+    txid = random.randint(0, 0xFFFF)
+    query = _dns_build_query(name, qtype, txid)
+    sock = socket.create_connection((server, 53), timeout=timeout)
+    try:
+        sock.sendall(struct.pack(">H", len(query)) + query)
+        (length,) = struct.unpack(">H", _recv_exact(sock, 2))
+        msg = _recv_exact(sock, length)
+    finally:
+        sock.close()
+    return _dns_parse_records_response(msg, txid, qtype)
+
+
+def _dns_query_records(server: str, name: str, qtype: int,
+                       timeout: float = 2.0) -> tuple[list[dict], int]:
+    """One DNS question over UDP, typed answers. Returns
+    (records, rcode): records are the answer-section records whose
+    type matches the question, each with its TTL; rcode is the
+    response code (0 = NOERROR, 3 = NXDOMAIN). Raises socket.gaierror
+    / OSError / ValueError on any failure (timeout, short response,
+    transaction-id mismatch) — the caller marks that type
+    "unavailable", never "no records". A truncated (TC) UDP reply is
+    retried over TCP (RFC 7766) instead of failing: some names (e.g.
+    google.com TXT, 17 records) do not fit in a 512-byte UDP answer.
+    Only if the TCP reply also fails or truncates is the type a
+    failure."""
+    import random
+    txid = random.randint(0, 0xFFFF)
+    query = _dns_build_query(name, qtype, txid)
+    sock = socket.socket(socket.AF_INET6 if ":" in server else socket.AF_INET,
+                         socket.SOCK_DGRAM)
+    sock.settimeout(timeout)
+    try:
+        sock.sendto(query, (server, 53))
+        msg, _addr = sock.recvfrom(4096)
+    finally:
+        sock.close()
+    try:
+        return _dns_parse_records_response(msg, txid, qtype)
+    except ValueError as e:
+        if str(e) != "truncated DNS response":
+            raise
+    return _dns_query_tcp_records(server, name, qtype, timeout=timeout)
+
+
+def lookup_dns_records(name: str, cfg: DNSConfig,
+                       *, query_fn=None) -> dict:
+    """All DNS record types for one name (1.17.9 intel endpoint).
+    Returns {"records": {type: list[dict] | None}, "unavailable_types":
+    [...], "nxdomain": bool, "dns_server": str | None}. One UDP query
+    per type, 2 s each, in parallel (bounded pool, max 4). A type that
+    times out is None + listed in unavailable_types — "looked up, no
+    answer" is never confused with "no records". NXDOMAIN (rcode 3)
+    means the name does not exist: every list is empty. Servers are
+    tried in order (configured dns_server, else system nameservers);
+    the first server that answers any type wins. Raises
+    socket.gaierror when no server answers at all, and ValueError
+    when the name is not a valid hostname. `query_fn` is the test hook:
+    (server, name, qtype) -> (records, rcode)."""
+    if not isinstance(name, str) or not _HOSTNAME_RE.match(name.strip()):
+        raise ValueError(f"Invalid hostname: {name!r}")
+    target = name.strip().rstrip(".")
+    servers = effective_nameservers(cfg)
+    if not servers:
+        raise socket.gaierror("No DNS server configured — set one in "
+                               "Settings or check /etc/resolv.conf")
+    ask = query_fn or _dns_query_records
+    from concurrent.futures import ThreadPoolExecutor
+
+    for server in servers:
+        results: dict[str, list[dict] | None] = {}
+        unavailable: list[str] = []
+        nxdomain = False
+        answered = False
+
+        def _ask_one(rtype_name: str):
+            qtype = DNS_QTYPES[rtype_name]
+            try:
+                records, rcode = ask(server, target, qtype)
+            except Exception:
+                return rtype_name, None, None
+            return rtype_name, records, rcode
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for rtype_name, records, rcode in pool.map(
+                    _ask_one, DNS_RECORD_TYPES):
+                if records is None:
+                    unavailable.append(rtype_name)
+                    continue
+                answered = True
+                if rcode == 3:
+                    nxdomain = True
+                results[rtype_name] = list(records)
+        if not answered:
+            continue  # this server answered nothing — try the next
+        if nxdomain:
+            return {"records": {t: [] for t in DNS_RECORD_TYPES},
+                    "unavailable_types": [],
+                    "nxdomain": True, "dns_server": server}
+        for t in DNS_RECORD_TYPES:
+            if t not in results:
+                results[t] = None
+        return {"records": results,
+                "unavailable_types": unavailable,
+                "nxdomain": False, "dns_server": server}
+    raise socket.gaierror(
+        "DNS servers did not answer: "
+        + ", ".join(servers))
 
 
 def _resolve_via_server(server: str, name: str) -> list[str]:

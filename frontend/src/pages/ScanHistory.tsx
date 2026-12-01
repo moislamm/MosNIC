@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { api, asArray, buildQuery, getErrorMessage } from '../api/client'
 import { BULK_MAX, bulkDeleteByIds, fetchAllMatching, skippedCount } from '../api/bulk'
 import type { AssetClass, Scan, TagInfo } from '../api/types'
@@ -23,7 +23,10 @@ function targetsText(s: Scan): string {
 export default function ScanHistory() {
   const [scans, setScans] = useState<Scan[]>([])
   const [status, setStatus] = useState('')
-  const [search, setSearch] = useState('')
+  // 1.17.0 global search: /history?search=<q> (from a search result
+  // or a "Show all" link) lands with the list pre-filtered.
+  const [searchParams] = useSearchParams()
+  const [search, setSearch] = useState(searchParams.get('search') || '')
   // A10: scans whose targets include a device in this class / tag.
   const [assetClass, setAssetClass] = useState('')
   const [tagFilter, setTagFilter] = useState('')

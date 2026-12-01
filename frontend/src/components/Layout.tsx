@@ -1,8 +1,10 @@
-import { useEffect, useState, type ReactNode } from 'react'
-import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
+import { Fragment, useEffect, useState, type ReactNode } from 'react'
+import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
-import { api } from '../api/client'
+import { api, listEngines, type EngineInfo } from '../api/client'
+import { fetchMyAvatarUrl } from '../api/dashboard'
 import type { AppVersionInfo } from '../api/types'
+import GlobalSearch from './GlobalSearch'
 
 const iconPaths: Record<string, string> = {
   dashboard: 'M3 12l9-9 9 9M5 10v10h5v-6h4v6h5V10',
@@ -34,7 +36,7 @@ function Icon({ name, className = 'h-5 w-5' }: { name: string; className?: strin
   )
 }
 
-export const NAV_ITEMS: { to: string; label: string; icon: string; perm: string; adminOnly?: boolean }[] = [
+export const NAV_ITEMS: { to: string; label: string; icon: string; perm: string; adminOnly?: boolean; hideWhenOff?: string; desc?: string; subgroup?: string }[] = [
   { to: '/', label: 'Dashboard', icon: 'dashboard', perm: 'dashboard.view' },
   { to: '/scans/new', label: 'New Scan', icon: 'scan', perm: 'scans.create' },
   { to: '/scans', label: 'Live Scans', icon: 'live', perm: 'scans.view' },
@@ -47,11 +49,44 @@ export const NAV_ITEMS: { to: string; label: string; icon: string; perm: string;
   { to: '/topology', label: 'Topology', icon: 'topology', perm: 'inventory.view' },
   { to: '/vulnerabilities', label: 'Vulnerabilities', icon: 'shield', perm: 'findings.view' },
   { to: '/exposure', label: 'External Exposure', icon: 'shield', perm: 'findings.view' },
+  // 1.10.0 engines (Discovery group): one page per engine, each
+  // guarded by its own <engine>.view permission.
+  // 1.17.3: Nmap has no engine page of its own — it IS the New Scan
+  // flow, so /nmap renders the same NewScan component (see App.tsx).
+  // The thirteen engine rows carry a one-line desc + a subgroup
+  // heading (five subgroups, brief §3.5); desc/subgroup sit AFTER
+  // perm/hideWhenOff on the same line so the parity test's
+  // to/label regex keeps parsing the row.
+  { to: '/nmap', label: 'Nmap', icon: 'scan', perm: 'scans.create', desc: 'Port and service scan — the thorough one, host by host', subgroup: 'Port scanning' },
+  { to: '/harvester', label: 'theHarvester', icon: 'scan', perm: 'harvester.view', desc: 'Gathers emails, names and hosts about a domain from public sources', subgroup: 'DNS & domains' },
+  { to: '/masscan', label: 'Masscan', icon: 'ports', perm: 'masscan.view', desc: 'Very fast port scan — whole subnets in seconds', subgroup: 'Port scanning' },
+  { to: '/amass', label: 'Amass', icon: 'topology', perm: 'amass.view', desc: 'Finds subdomains and maps the attack surface of an organisation', subgroup: 'DNS & domains' },
+  { to: '/whatweb', label: 'WhatWeb', icon: 'services', perm: 'whatweb.view', desc: 'Identifies what a website is built with', subgroup: 'Web' },
+  { to: '/nikto', label: 'Nikto', icon: 'shield', perm: 'nikto.view', desc: 'Checks a web server for known problems', subgroup: 'Web' },
+  { to: '/gobuster', label: 'Gobuster', icon: 'scan', perm: 'gobuster.view', desc: 'Finds hidden files, folders and subdomains on a website', subgroup: 'Web' },
+  { to: '/ffuf', label: 'ffuf', icon: 'scan', perm: 'ffuf.view', desc: 'Fast web fuzzer — finds hidden pages and parameters', subgroup: 'Web' },
+  { to: '/snmp', label: 'SNMP', icon: 'health', perm: 'snmp.view', desc: 'Reads device details over SNMP', subgroup: 'Network' },
+  { to: '/zmap', label: 'ZMap', icon: 'ports', perm: 'zmap.view', desc: 'One port across whole networks, very fast', subgroup: 'Port scanning' },
+  // 1.14.0 engine pack: the nav entry HIDES when the engine is off
+  // (the Master Scan pattern, brief §1) — deliberately different
+  // from the nine 1.10.0 engines above, whose entries stay visible
+  // with a disabled banner (the user has not decided those yet).
+  // `hideWhenOff` names the engine slug; Layout reads GET /engines.
+  { to: '/prowler', label: 'Prowler', icon: 'shield', perm: 'prowler.view', hideWhenOff: 'prowler', desc: 'Checks cloud accounts for misconfiguration — AWS, Azure and GCP, read-only', subgroup: 'Cloud' },
+  { to: '/massdns', label: 'massdns', icon: 'services', perm: 'massdns.view', hideWhenOff: 'massdns', desc: 'Resolves thousands of names to IP addresses at once', subgroup: 'DNS & domains' },
+  { to: '/subfinder', label: 'subfinder', icon: 'topology', perm: 'subfinder.view', hideWhenOff: 'subfinder', desc: 'Finds subdomains from public sources, without touching the target', subgroup: 'DNS & domains' },
   { to: '/reports', label: 'Reports', icon: 'reports', perm: 'reports.view' },
   { to: '/reports/branding', label: 'Report Branding', icon: 'reports', perm: 'reports.view' },
   { to: '/reports/scheduled', label: 'Scheduled Reports', icon: 'reports', perm: 'reports.view' },
-  { to: '/integrations', label: 'Integrations', icon: 'settings', perm: 'dashboard.view' },
+  { to: '/integrations', label: 'API', icon: 'settings', perm: 'dashboard.view' },
   { to: '/netbox', label: 'NetBox', icon: 'inventory', perm: 'inventory.view' },
+  // 1.10.7 ARP sync: hidden when the user lacks arpsync.view (the
+  // nav follows the permission, unlike the 1.10.0 engine toggle
+  // deviation — the toggle-off question is still open for engines
+  // and is not decided here).
+  { to: '/arp-sync', label: 'ARP sync', icon: 'health', perm: 'arpsync.view' },
+  // 1.12.0 syslog / SIEM: same pattern — hidden without syslog.view.
+  { to: '/syslog', label: 'Syslog / SIEM', icon: 'logs', perm: 'syslog.view' },
   { to: '/schedules', label: 'Scheduled Scans', icon: 'schedules', perm: 'schedules.manage' },
   { to: '/profiles', label: 'Scan Profiles', icon: 'profiles', perm: 'profiles.manage' },
   { to: '/notifications', label: 'Notifications', icon: 'bell', perm: 'notifications.manage' },
@@ -66,8 +101,8 @@ export const NAV_ITEMS: { to: string; label: string; icon: string; perm: string;
 
 // Sidebar groups. Dashboard stays top-level and ungrouped; every other
 // NAV_ITEMS entry belongs to exactly one group, except "My settings",
-// which is top-level with the Dashboard (27 items total: 2 top-level +
-// 5 + 8 + 3 + 7 + 2 — the groups below cover 25 of them). Routes,
+// which is top-level with the Dashboard (42 items total: 2 top-level +
+// 5 + 23 + 3 + 7 + 2 — the groups below cover 40 of them). Routes,
 // labels, icons and permissions all come from NAV_ITEMS — groups only
 // decide ordering and grouping, so no page can be orphaned by a
 // grouping change. Judgement calls:
@@ -77,16 +112,21 @@ export const NAV_ITEMS: { to: string; label: string; icon: string; perm: string;
 //   rather than a tiny two-item group of their own.
 // - Vulnerabilities / External Exposure are discovery outputs, so they
 //   live in Discovery, not Reports.
-// - Integrations needs only dashboard.view, so it sits in Administration
-//   with the other admin pages rather than System.
+// - API (was Integrations) needs only dashboard.view, so it sits in
+//   Administration with the other admin pages rather than System.
+// - 1.17.3: NetBox + ARP sync moved to Discovery (they are discovery
+//   outputs/sources, not admin); the engine paths below are ordered
+//   by subgroup — Port scanning, DNS & domains, Web, Network, Cloud —
+//   and the subgroup headings are produced by that order, not by a
+//   second data structure (see renderNav).
 // - "My settings" is top-level, not in Administration: it is every
 //   user's own page (dashboard.view), while "System settings" stays in
 //   Administration (settings.view, superadmin-only in practice).
 const NAV_GROUP_DEFS: { id: string; label: string; icon: string; paths: string[] }[] = [
   { id: 'scans', label: 'Scans', icon: 'scan', paths: ['/scans/new', '/scans', '/history', '/profiles', '/schedules'] },
-  { id: 'discovery', label: 'Discovery', icon: 'inventory', paths: ['/inventory', '/tags', '/topology', '/timeline', '/ports', '/services', '/vulnerabilities', '/exposure'] },
+  { id: 'discovery', label: 'Discovery', icon: 'inventory', paths: ['/inventory', '/tags', '/topology', '/timeline', '/ports', '/services', '/vulnerabilities', '/exposure', '/netbox', '/arp-sync', '/nmap', '/masscan', '/zmap', '/amass', '/subfinder', '/massdns', '/harvester', '/whatweb', '/nikto', '/gobuster', '/ffuf', '/snmp', '/prowler'] },
   { id: 'reports', label: 'Reports', icon: 'reports', paths: ['/reports', '/reports/branding', '/reports/scheduled'] },
-  { id: 'admin', label: 'Administration', icon: 'settings', paths: ['/updates', '/notifications', '/users', '/roles', '/settings', '/integrations', '/netbox'] },
+  { id: 'admin', label: 'Administration', icon: 'settings', paths: ['/updates', '/notifications', '/users', '/roles', '/settings', '/integrations', '/syslog'] },
   { id: 'system', label: 'System', icon: 'health', paths: ['/logs', '/health'] },
 ]
 
@@ -115,7 +155,11 @@ export function readNavCollapsed(): boolean {
 }
 
 // localStorage key for remembered group open/closed state.
-const NAV_GROUPS_KEY = 'mosnic_nav_groups'
+// 1.10.6: v2 key — the default flipped to CLOSED, so everyone
+// starts with all groups collapsed (the old v1 key may hold "open"
+// entries from before the change; they must not defeat the new
+// default). A group holding the active route still auto-expands.
+const NAV_GROUPS_KEY = 'mosnic_nav_groups_v2'
 
 // Does this nav item cover the current route? Matches NavLink's default
 // (non-`end`) prefix behaviour, so detail pages keep highlighting their
@@ -159,15 +203,17 @@ export default function Layout() {
       // simply not remembered; the toggle still works for the session.
     }
   }, [navCollapsed])
-  // Collapsed groups are remembered in localStorage; groups default to
-  // open (no stored entry = open). A group holding the active route is
-  // always expanded, even if the user previously collapsed it.
+  // Collapsed groups are remembered in localStorage; groups default
+  // to CLOSED (no stored entry = closed, 1.10.6 — the menu begins
+  // fully collapsed and the user opens what they need). A group
+  // holding the active route is always expanded, even if the user
+  // previously collapsed it.
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>(() => {
     try {
       const saved = localStorage.getItem(NAV_GROUPS_KEY)
       if (saved) return JSON.parse(saved) as Record<string, boolean>
     } catch {
-      // Corrupt/unavailable storage: fall back to all groups open.
+      // Corrupt/unavailable storage: fall back to all groups closed.
     }
     return {}
   })
@@ -180,6 +226,28 @@ export default function Layout() {
     }
   }, [openGroups])
   const [version, setVersion] = useState<AppVersionInfo | null>(null)
+  // 1.13.0: the signed-in user's avatar (blob URL, fetched with auth —
+  // a plain <img src> cannot send the Bearer token). Null = initials
+  // circle, as before. The sidebar / mobile top bar / login page keep
+  // the brand /mo-icon.png (D5) — only this header chip shows the avatar.
+  const [avatarUrl, setAvatarUrl] = useState<string | null>(null)
+  useEffect(() => {
+    let alive = true
+    if (!user) {
+      setAvatarUrl(null)
+      return
+    }
+    fetchMyAvatarUrl()
+      .then((url) => {
+        if (alive) setAvatarUrl(url)
+      })
+      .catch(() => {
+        if (alive) setAvatarUrl(null)
+      })
+    return () => {
+      alive = false
+    }
+  }, [user])
   // App version for the sidebar footer: read once at login from
   // GET /upgrades/version; falls back to 'dev' when the endpoint is
   // not deployed yet — a failed call must never break the layout.
@@ -207,8 +275,24 @@ export default function Layout() {
   // /auth/me is still loading, show the full nav rather than flashing
   // entries in and out (the route guards still enforce access). A group
   // is hidden entirely when all of its items are hidden.
-  const isVisible = (i: (typeof NAV_ITEMS)[number]) =>
-    !meLoaded || hasPermission(i.perm) || (i.adminOnly === true && isAdmin)
+  // 1.14.0: entries with hideWhenOff also hide while their engine is
+  // toggled off (GET /engines, loaded once at login). While that
+  // fetch is pending (null), show them — same no-flash principle.
+  const [engineStates, setEngineStates] = useState<EngineInfo[] | null>(null)
+  useEffect(() => {
+    let alive = true
+    listEngines()
+      .then((rows) => { if (alive) setEngineStates(rows) })
+      .catch(() => { if (alive) setEngineStates([]) })
+    return () => { alive = false }
+  }, [])
+  const isVisible = (i: (typeof NAV_ITEMS)[number]) => {
+    if (i.hideWhenOff && engineStates !== null) {
+      const row = engineStates.find((e) => e.slug === i.hideWhenOff)
+      if (row && !row.enabled) return false
+    }
+    return !meLoaded || hasPermission(i.perm) || (i.adminOnly === true && isAdmin)
+  }
   const dashboardItem = NAV_ITEMS.find((i) => i.to === '/')!
   const visibleGroups = NAV_GROUPS.map((g) => ({ ...g, items: g.items.filter(isVisible) })).filter((g) => g.items.length > 0)
   // Top-level items that belong to no group (currently just "My
@@ -219,10 +303,13 @@ export default function Layout() {
   const topLevelItems = NAV_ITEMS.filter((i) => i.to !== '/' && !groupedPaths.has(i.to)).filter(isVisible)
 
   function toggleGroup(id: string) {
-    setOpenGroups((prev) => ({ ...prev, [id]: !(prev[id] ?? true) }))
+    setOpenGroups((prev) => ({ ...prev, [id]: !(prev[id] ?? false) }))
   }
 
   function renderNavItem(item: (typeof NAV_ITEMS)[number], indented: boolean, collapsed: boolean) {
+    // 1.17.3: an engine's one-line desc rides in the collapsed
+    // tooltip so the item stays identifiable with icons only.
+    const fullLabel = item.desc ? `${item.label} — ${item.desc}` : item.label
     if (collapsed) {
       // Icons only: the label survives as a hover tooltip (title) and
       // as the accessible name (aria-label), so the item stays
@@ -234,8 +321,8 @@ export default function Layout() {
           to={item.to}
           end={item.to === '/'}
           onClick={() => setMobileOpen(false)}
-          title={item.label}
-          aria-label={item.label}
+          title={fullLabel}
+          aria-label={fullLabel}
           className={({ isActive }) =>
             `flex items-center justify-center rounded-lg p-2 transition-colors ${
               isActive
@@ -262,8 +349,13 @@ export default function Layout() {
           }`
         }
       >
-        <Icon name={item.icon} />
-        {item.label}
+        <Icon name={item.icon} className="h-5 w-5 shrink-0" />
+        <span className="min-w-0">
+          <span className="block truncate">{item.label}</span>
+          {item.desc && (
+            <span className="block truncate text-xs font-normal text-slate-500 dark:text-slate-400">{item.desc}</span>
+          )}
+        </span>
       </NavLink>
     )
   }
@@ -277,7 +369,11 @@ export default function Layout() {
         {isVisible(dashboardItem) && renderNavItem(dashboardItem, false, collapsed)}
         {topLevelItems.map((item) => renderNavItem(item, false, collapsed))}
         {visibleGroups.map((group) => {
-          const isOpen = openGroups[group.id] !== false || group.items.some((i) => itemMatchesRoute(i, location.pathname))
+          // 1.10.6: closed unless explicitly stored open — EXCEPT the
+          // group holding the active route, which always expands so
+          // the user can see where they are. On first load (Dashboard
+          // is top-level, in no group) every group starts collapsed.
+          const isOpen = openGroups[group.id] === true || group.items.some((i) => itemMatchesRoute(i, location.pathname))
           const groupHasActive = group.items.some((i) => itemMatchesRoute(i, location.pathname))
           return (
             <div key={group.id} className="mt-2 first:mt-0">
@@ -314,7 +410,29 @@ export default function Layout() {
                   </>
                 )}
               </button>
-              {isOpen && <div className="mt-1 flex flex-col gap-1">{group.items.map((item) => renderNavItem(item, true, collapsed))}</div>}
+              {isOpen && (
+                <div className="mt-1 flex flex-col gap-1">
+                  {group.items.map((item, idx) => {
+                    // 1.17.3: subgroup headings are visual only — a
+                    // heading is emitted whenever the subgroup changes
+                    // between consecutive (visible) items, so the
+                    // headings come from the NAV_GROUP_DEFS order.
+                    // Collapsed (icons only) hides them like labels.
+                    const prevSubgroup = idx > 0 ? group.items[idx - 1].subgroup : undefined
+                    const showSubgroup = !collapsed && item.subgroup && item.subgroup !== prevSubgroup
+                    return (
+                      <Fragment key={item.to}>
+                        {showSubgroup && (
+                          <div className="ml-4 mt-2 px-3 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                            {item.subgroup}
+                          </div>
+                        )}
+                        {renderNavItem(item, true, collapsed)}
+                      </Fragment>
+                    )
+                  })}
+                </div>
+              )}
             </div>
           )
         })}
@@ -328,10 +446,14 @@ export default function Layout() {
           back to full labels (w-64). The aside is shrink-0 in a flex
           row and the content column is min-w-0 flex-1, so the main
           area reflows when the width changes: no overlap and no
-          horizontal scroll is introduced at desktop widths. */}
+          horizontal scroll is introduced at desktop widths.
+          1.10.6: sticky top-0 h-screen — the sidebar is viewport
+          height and scrolls INDEPENDENTLY of the main screen (its
+          inner nav div is overflow-y-auto); before this the aside
+          grew with the page and the whole page scrolled as one. */}
       <aside
         id="mosnic-sidebar"
-        className={`hidden shrink-0 flex-col overflow-hidden border-r border-slate-200 bg-white transition-[width] duration-200 ease-in-out dark:border-slate-800 dark:bg-slate-900 lg:flex ${
+        className={`sticky top-0 hidden h-screen shrink-0 flex-col overflow-hidden border-r border-slate-200 bg-white transition-[width] duration-200 ease-in-out dark:border-slate-800 dark:bg-slate-900 lg:flex ${
           navCollapsed ? 'w-[4.25rem]' : 'w-64'
         }`}
       >
@@ -411,6 +533,8 @@ export default function Layout() {
             <img src="/mo-icon.png" alt="Mo" className="h-7 w-7 shrink-0 rounded-full object-cover lg:hidden" />
             <p className="truncate text-sm font-semibold">Network Operations Centre</p>
           </div>
+          {/* 1.17.0 global search: one field, top-right, on every page. */}
+          <GlobalSearch />
           <button
             onClick={toggle}
             className="rounded-lg p-2 text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
@@ -427,15 +551,26 @@ export default function Layout() {
               </svg>
             )}
           </button>
-          <div className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-1.5 dark:border-slate-700">
-            <span className="flex h-7 w-7 items-center justify-center rounded-full bg-teal-600 text-xs font-bold text-white">
-              {(user?.username || 'U').slice(0, 1).toUpperCase()}
-            </span>
+          {/* 1.13.0: the identity chip is a link to /profile (D5 — the
+              sidebar brand icon stays /mo-icon.png and is not a link). */}
+          <Link
+            to="/profile"
+            className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-1.5 hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+            aria-label="Your profile"
+            title="Your profile"
+          >
+            {avatarUrl ? (
+              <img src={avatarUrl} alt="" className="h-7 w-7 rounded-full object-cover" />
+            ) : (
+              <span className="flex h-7 w-7 items-center justify-center rounded-full bg-teal-600 text-xs font-bold text-white">
+                {(user?.username || 'U').slice(0, 1).toUpperCase()}
+              </span>
+            )}
             <span className="hidden text-sm sm:block">
-              <span className="block font-medium leading-tight">{user?.username || 'User'}</span>
+              <span className="block font-medium leading-tight">{user?.display_name || user?.username || 'User'}</span>
               <span className="block text-xs capitalize leading-tight text-slate-500 dark:text-slate-400">{roleName || 'user'}</span>
             </span>
-          </div>
+          </Link>
           <button onClick={onLogout} className="rounded-lg bg-slate-200 px-3 py-2 text-sm font-medium hover:bg-slate-300 dark:bg-slate-700 dark:hover:bg-slate-600">
             Logout
           </button>

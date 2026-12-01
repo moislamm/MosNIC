@@ -1,13 +1,17 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import func, tuple_
 from sqlalchemy.orm import Session
+import csv
+import io
 import uuid
+from datetime import date
 
 from ...database import get_db
 from ...permissions import require_permission
 from ...models import Device, Port, User
 from ...schemas import PortOut
 from ...services.classification import devices_matching
+from ...services.dashboard_widgets import parse_range_params
 
 router = APIRouter()
 
@@ -131,6 +135,8 @@ def list_ports(port: int | None = None, service: str | None = None,
                protocol: str | None = Query(None, description="Filter by protocol: tcp | udp"),
                asset_class: str | None = Query(None, description="Filter to ports on devices in this asset class (name or id)"),
                tag: str | None = Query(None, description="Filter to ports on devices carrying this tag"),
+               from_: str | None = Query(None, alias="from", description="Only ports first seen at or after this ISO 8601 UTC time"),
+               to: str | None = Query(None, description="Only ports first seen before this ISO 8601 UTC time"),
                skip: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=500),
                response: Response = None,
                db: Session = Depends(get_db), user: User = Depends(require_permission("inventory.view"))):
@@ -147,9 +153,57 @@ def list_ports(port: int | None = None, service: str | None = None,
     device_ids = _resolve_class_tag_ids(db, asset_class, tag)
     conds = _port_conditions(port, service, device_id, state, search, protocol,
                              device_ids=device_ids)
+    # Range (§6.2): GET /ports filters on first_seen ("ports opened
+    # in range").
+    try:
+        range_from, range_to = parse_range_params(from_, to)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if range_from is not None:
+        conds.append(Port.first_seen >= range_from)
+    if range_to is not None:
+        conds.append(Port.first_seen < range_to)
     if response is not None:
         response.headers["X-Total-Count"] = str(db.query(Port).filter(*conds).count())
     return db.query(Port).filter(*conds).order_by(Port.port).offset(skip).limit(limit).all()
+
+
+@router.get("/ports/export")
+def export_ports(port: int | None = None, service: str | None = None,
+                 device_id: uuid.UUID | None = None, state: str | None = None,
+                 search: str | None = Query(None, description="Match port number or service name (case-insensitive)"),
+                 protocol: str | None = Query(None, description="Filter by protocol: tcp | udp"),
+                 asset_class: str | None = Query(None, description="Filter to ports on devices in this asset class (name or id)"),
+                 tag: str | None = Query(None, description="Filter to ports on devices carrying this tag"),
+                 db: Session = Depends(get_db), user: User = Depends(require_permission("inventory.view"))):
+    """Export port rows as CSV — exactly the rows the caller's current
+    filters match (1.10.6). Same filter params as GET /ports, but NO
+    pagination: every matching row is in the file, ordered by port.
+    The Port Explorer and Service Discovery pages' Export buttons send
+    the same query they list with, minus skip/limit. One row per
+    (device, port) — the grouped by-port view is derived from these
+    rows, so the export and the view agree."""
+    device_ids = _resolve_class_tag_ids(db, asset_class, tag)
+    conds = _port_conditions(port, service, device_id, state, search, protocol,
+                             device_ids=device_ids)
+    rows = (db.query(Port, Device.ip, Device.hostname)
+            .outerjoin(Device, Port.device_id == Device.id)
+            .filter(*conds).order_by(Port.port, Port.protocol).all())
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=["ip", "hostname", "port", "protocol",
+                                             "service_name", "service_product",
+                                             "service_version", "state"])
+    writer.writeheader()
+    for p, ip, hostname in rows:
+        writer.writerow({
+            "ip": ip or "", "hostname": hostname or "", "port": p.port,
+            "protocol": p.protocol, "service_name": p.service_name or "",
+            "service_product": p.service_product or "",
+            "service_version": p.service_version or "", "state": p.state,
+        })
+    return Response(content=buf.getvalue(), media_type="text/csv",
+                    headers={"Content-Disposition":
+                             f"attachment; filename=mosnic-ports-{date.today().isoformat()}.csv"})
 
 
 def _resolve_class_tag_ids(db: Session, asset_class, tag):
@@ -219,3 +273,27 @@ def grouped_services(db: Session = Depends(get_db), user: User = Depends(require
             .filter(Port.service_name.isnot(None), Port.state == "open")
             .group_by(Port.service_name).order_by(func.count(Port.id).desc()).all())
     return [{"service": s or "unknown", "count": c} for s, c in rows]
+
+
+@router.get("/services/export")
+def export_services(search: str | None = Query(None, description="Only services whose name contains this (case-insensitive)"),
+                    db: Session = Depends(get_db), user: User = Depends(require_permission("inventory.view"))):
+    """Export the Service Discovery list as CSV — service + host count
+    (1.10.6). The page's search box filters client-side by substring,
+    so the endpoint takes the same substring and applies it
+    server-side; every matching service is in the file, most hosts
+    first. Host-level detail for one service is the Port Explorer
+    export with ?service=<name>&state=open."""
+    q = (db.query(Port.service_name, func.count(Port.id).label("count"))
+         .filter(Port.service_name.isnot(None), Port.state == "open"))
+    if search and search.strip():
+        q = q.filter(Port.service_name.ilike(f"%{search.strip()}%"))
+    rows = q.group_by(Port.service_name).order_by(func.count(Port.id).desc()).all()
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=["service", "hosts"])
+    writer.writeheader()
+    for s, c in rows:
+        writer.writerow({"service": s or "unknown", "hosts": c})
+    return Response(content=buf.getvalue(), media_type="text/csv",
+                    headers={"Content-Disposition":
+                             f"attachment; filename=mosnic-services-{date.today().isoformat()}.csv"})

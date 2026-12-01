@@ -32,12 +32,12 @@ from sqlalchemy.orm import Session
 from ...auth import get_current_user
 from ...database import get_db
 from ...models import ReportDelivery, ScheduledReport, User
-from ...permissions import require_permission
+from ...permissions import refresh_role_permissions, require_permission
 from ...schemas import (
     REPORT_TYPES, ScheduledReportIn, ScheduledReportOut, ScheduledReportUpdate,
 )
 from ...services.audit import write_audit
-from ...services.reports import ALL_SECTIONS
+from ...services.reports import ALL_SECTIONS, _is_arp_type, resolve_engine_run
 from ...services.scheduled_reports import run_scheduled_report
 from ...services.user_settings import get_user_setting, report_email_for
 
@@ -55,6 +55,16 @@ MANAGE = require_permission("reports.schedule", scope="reports.schedule")
 
 def _ip(request: Request) -> str | None:
     return request.client.host if request.client else None
+
+
+def _require_arp_report_access(db: Session, user: User) -> None:
+    """Dual gate (arp-reports-brief.md §6.4, D2): scheduling an ARP
+    report needs reports.schedule AND arpsync.view — the same rule
+    as on-demand generation, applied here so a schedule cannot be
+    created for ARP data its owner may not see."""
+    if "arpsync.view" not in refresh_role_permissions(db, user):
+        raise HTTPException(status_code=403,
+                            detail="Requires permission 'arpsync.view'")
 
 
 def _get_owned(sched_id: uuid.UUID, db: Session, user: User) -> ScheduledReport:
@@ -84,6 +94,21 @@ def create_scheduled_report(payload: ScheduledReportIn, request: Request,
     if payload.report_type not in REPORT_TYPES:
         raise HTTPException(status_code=400,
                             detail=f"report_type must be one of {sorted(REPORT_TYPES)}")
+    # ARP reports (1.16.0): dual gate, and no engine scope.
+    if _is_arp_type(payload.report_type):
+        _require_arp_report_access(db, user)
+        if payload.engine:
+            raise HTTPException(
+                status_code=400,
+                detail="ARP reports do not take an engine scope")
+    # Engine scope (1.10.1): the run must exist and belong to that
+    # engine — a 404 here, at creation time, not a silently broken
+    # schedule that fails on every run.
+    if payload.engine:
+        try:
+            resolve_engine_run(db, payload.engine, payload.engine_run_id)
+        except LookupError as e:
+            raise HTTPException(status_code=404, detail=str(e))
     data = payload.model_dump()
     # Owner defaults (Alembic 0025): an omitted tier takes the
     # owner's per-user report_default_tier; omitted/empty recipients
@@ -133,6 +158,12 @@ def update_scheduled_report(sched_id: uuid.UUID, payload: ScheduledReportUpdate,
     if "report_type" in changes and changes["report_type"] not in REPORT_TYPES:
         raise HTTPException(status_code=400,
                             detail=f"report_type must be one of {sorted(REPORT_TYPES)}")
+    # ARP reports (1.16.0): the merged type decides the gate — a
+    # schedule retargeted at an ARP type, or kept on one, needs
+    # arpsync.view, and can never carry an engine scope.
+    merged_type = changes.get("report_type", row.report_type)
+    if _is_arp_type(merged_type):
+        _require_arp_report_access(db, user)
     if "tier" in changes and changes["tier"] not in ("executive", "senior", "junior"):
         raise HTTPException(status_code=400, detail="tier must be executive, senior or junior")
     if "format" in changes and str(changes["format"]).lower() not in ("pdf", "csv"):
@@ -147,6 +178,24 @@ def update_scheduled_report(sched_id: uuid.UUID, payload: ScheduledReportUpdate,
             raise HTTPException(status_code=400,
                                 detail=f"sections: unknown section(s) {bad} "
                                        f"(valid: {', '.join(ALL_SECTIONS)})")
+    # Engine scope (1.10.1): validate the merged pair, not just the
+    # fields in this update — a partial update that sets only one
+    # half of the pair, or pairs an engine with another run, is a
+    # 400/404, never a schedule pointing at the wrong run.
+    merged_engine = changes.get("engine", row.engine)
+    merged_run = changes.get("engine_run_id", row.engine_run_id)
+    if (merged_engine is None) != (merged_run is None):
+        raise HTTPException(status_code=400,
+                            detail="engine and engine_run_id must be given together")
+    if merged_engine is not None:
+        if _is_arp_type(merged_type):
+            raise HTTPException(
+                status_code=400,
+                detail="ARP reports do not take an engine scope")
+        try:
+            resolve_engine_run(db, merged_engine, merged_run)
+        except LookupError as e:
+            raise HTTPException(status_code=404, detail=str(e))
     # Re-validate the day field against the (possibly new) schedule type.
     stype = changes.get("schedule_type", row.schedule_type)
     dow = changes.get("day_of_week", row.day_of_week)
@@ -188,6 +237,10 @@ def send_now(sched_id: uuid.UUID, request: Request, db: Session = Depends(get_db
     configured, generation error) is reported honestly as failed, with
     the delivery row visible under GET .../deliveries."""
     row = _get_owned(sched_id, db, user)
+    # ARP reports: send-now generates the report, so the dual gate
+    # applies here too (brief §6.4).
+    if _is_arp_type(row.report_type):
+        _require_arp_report_access(db, user)
     result = run_scheduled_report(db, row)
     write_audit(db, action="scheduled_report_sent", component="scheduled_reports",
                 description=f"Scheduled report {row.name} send-now: {result['status']}"

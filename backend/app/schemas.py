@@ -324,6 +324,10 @@ class ScanOut(BaseModel):
     # before 0026 (legacy) and on scheduled-scan rows, whose
     # expansion is computed at run time from the stored NAME form.
     expanded_targets: Optional[list[str]] = None
+    # Masscan / ZMap (Alembic 0027, 1.10.0).
+    masscan_rate: Optional[float] = None
+    masscan_banners: bool = False
+    masscan_output: Optional[str] = None
     start_time: Optional[datetime] = None
     end_time: Optional[datetime] = None
     elapsed_seconds: Optional[float] = None
@@ -339,7 +343,7 @@ class ScanOut(BaseModel):
 class FindingOut(BaseModel):
     """One Nuclei finding (see backend/app/models.py VulnerabilityFinding).
     Severity is a plain string (critical|high|medium|low|info) — NOT a
-    Postgres ENUM, by design (see migration 0002's enum-label trap)."""
+    Postgres ENUM, by design (see the 0002 enum-label trap in the project notes)."""
     id: uuid.UUID
     scan_id: Optional[uuid.UUID] = None
     device_id: Optional[uuid.UUID] = None
@@ -451,6 +455,12 @@ class DeviceOut(BaseModel):
     # Lifecycle (Alembic 0005).
     archived: bool = False
     archived_at: Optional[datetime] = None
+    # Inventory columns (1.17.12, §6.2): the latest ARP entry for the
+    # device's IP, bulk-joined in _to_device_out — null when no entry
+    # has ever synced for this IP.
+    arp_source: Optional[str] = None
+    arp_last_seen: Optional[datetime] = None
+    arp_interface: Optional[str] = None
 
     model_config = {"from_attributes": True}
 
@@ -825,10 +835,23 @@ class ScanValidateOut(BaseModel):
 
 
 REPORT_TYPES = {"inventory", "scan", "scan_summary", "vulnerability", "executive",
-                "ports", "port-changes", "port_changes"}
+                "ports", "port-changes", "port_changes",
+                "arp-inventory", "arp-changes", "arp-conflicts", "arp-sources"}
 REPORT_TIERS = {"executive", "senior", "junior"}
 REPORT_SECTIONS = {"summary", "devices", "ports", "services", "vulnerabilities",
-                   "port_changes", "recommendations", "risks", "changes", "trends"}
+                   "port_changes", "recommendations", "risks", "changes", "trends",
+                   "engine_results",
+                   "arp_entries", "arp_changes", "arp_conflicts", "arp_sources",
+                   "arp_vendors",
+                   # Report charts (1.17.16): chart keys are sections, so
+                   # an explicit sections list may name one.
+                   "chart_severity", "chart_posture", "chart_services",
+                   "chart_outcome", "chart_os", "chart_class", "chart_cvss",
+                   "chart_source", "chart_hosts", "chart_ports",
+                   "chart_changes", "chart_trend", "chart_vendors",
+                   "chart_interfaces", "chart_arp_changes",
+                   "chart_arp_sources", "chart_arp_change_sources",
+                   "chart_conflicts", "chart_age", "chart_runs"}
 REPORT_SEVERITIES = ("critical", "high", "medium", "low", "info")
 
 
@@ -850,6 +873,13 @@ class ReportIn(BaseModel):
     tier: str = "senior"
     scope: str = "all"
     device_id: Optional[uuid.UUID] = None
+    # Engine scope (1.10.1, Alembic 0028): scope "engine" covers one
+    # engine run — engine is the slug (see backend/app/engines.py
+    # ALL_ENGINES) and engine_run_id is that run's id. For masscan /
+    # zmap the run id IS the scans-table row id. Paired with scope
+    # "engine" only; see _validate_scope_ids.
+    engine: Optional[str] = None
+    engine_run_id: Optional[uuid.UUID] = None
     # Asset classification (A10, Alembic 0023): limit the report's
     # devices/findings to one class and/or tag (names; combined = AND).
     asset_class: Optional[str] = None
@@ -858,6 +888,18 @@ class ReportIn(BaseModel):
     date_to: Optional[datetime] = None
     sections: Optional[list[str]] = None
     min_severity: Optional[str] = None
+    # ARP scope (1.16.0, arp-reports-brief.md §5.3): source ids (None =
+    # all enabled sources), interface/VLAN filter, stale threshold in
+    # days, the two inventory-only checkboxes, and the grouping /
+    # sorting choices. Unknown values fall back to the defaults in
+    # services.reports.load_report_options — never fail the report.
+    arp_source_ids: Optional[list[str]] = None
+    arp_interface: Optional[str] = None
+    arp_stale_days: Optional[int] = None
+    arp_no_mac_only: Optional[bool] = None
+    arp_unknown_vendor_only: Optional[bool] = None
+    arp_group_by: Optional[str] = None
+    arp_sort_by: Optional[str] = None
 
     @field_validator("tier")
     @classmethod
@@ -869,8 +911,18 @@ class ReportIn(BaseModel):
     @field_validator("scope")
     @classmethod
     def _validate_scope(cls, v):
-        if v not in ("all", "scan", "device"):
-            raise ValueError("scope must be one of 'all', 'scan', 'device'")
+        if v not in ("all", "scan", "device", "engine"):
+            raise ValueError("scope must be one of 'all', 'scan', 'device', 'engine'")
+        return v
+
+    @field_validator("engine")
+    @classmethod
+    def _validate_engine(cls, v):
+        if v is None:
+            return v
+        from backend.app.engines import ALL_ENGINES
+        if v not in ALL_ENGINES:
+            raise ValueError(f"engine must be one of {sorted(ALL_ENGINES)}")
         return v
 
     @field_validator("sections")
@@ -896,6 +948,16 @@ class ReportIn(BaseModel):
             raise ValueError("scope 'scan' requires scan_id")
         if self.scope == "device" and not self.device_id:
             raise ValueError("scope 'device' requires device_id")
+        if self.scope == "engine":
+            if not self.engine or not self.engine_run_id:
+                raise ValueError("scope 'engine' requires engine and engine_run_id")
+            if self.scan_id is not None:
+                raise ValueError("scope 'engine' must not set scan_id — "
+                                 "the engine run id is the scan id for masscan/zmap")
+        if (self.engine is None) != (self.engine_run_id is None):
+            raise ValueError("engine and engine_run_id must be given together")
+        if self.engine is not None and self.scope != "engine":
+            raise ValueError("engine/engine_run_id require scope 'engine'")
         if self.date_from and self.date_to and self.date_from > self.date_to:
             raise ValueError("date_from must not be after date_to")
         return self
@@ -906,6 +968,10 @@ class ReportOut(BaseModel):
     title: str
     report_type: str
     scan_id: Optional[uuid.UUID] = None
+    # Engine scope (1.10.1): the engine slug + run id this report
+    # covers, or None for a non-engine report.
+    engine: Optional[str] = None
+    engine_run_id: Optional[uuid.UUID] = None
     format: str
     status: str
     created_at: Optional[datetime] = None
@@ -995,6 +1061,20 @@ class ScanPurgeIn(BaseModel):
     archived_only: bool = False
 
 
+class ArpPurgeIn(BaseModel):
+    """1.17.11 (arp-sync-controls-brief.md §4.1): one shared payload
+    for the two ARP purge endpoints. Fields that do not apply to an
+    endpoint are ignored by it. At least one scope must be present —
+    an unscoped purge is a 400 (brief §4.2), never a typed-confirm
+    delete-everything."""
+    source_id: Optional[str] = None
+    older_than_days: Optional[int] = Field(default=None, ge=0)
+    stale_only: bool = False
+    filter: Optional[dict] = None
+    run_ids: Optional[list[str]] = None
+    entry_ids: Optional[list[str]] = None
+
+
 class ReportPurgeIn(BaseModel):
     older_than_days: Optional[int] = Field(default=None, ge=0)
     archived_only: bool = False
@@ -1029,6 +1109,12 @@ SCHEDULED_REPORT_TIERS = {"executive", "senior", "junior"}
 SCHEDULED_REPORT_FORMATS = {"pdf", "csv"}
 WEBHOOK_EVENTS = ("scan_completed", "rogue_device", "critical_finding", "pentest_finding")
 
+# 1.12.0 syslog / SIEM: categories a destination can subscribe to
+# (mirrors backend.app.models.SYSLOG_CATEGORIES — kept in sync by
+# the test asserting both lists are equal).
+SYSLOG_CATEGORIES = ("event", "audit", "auth", "config", "scans",
+                     "inventory", "users", "system")
+
 
 class ScheduledReportIn(BaseModel):
     name: str = Field(min_length=1, max_length=255)
@@ -1048,6 +1134,12 @@ class ScheduledReportIn(BaseModel):
     # None = the owner's per-user report_default_sections, else the
     # type+tier defaults.
     sections: Optional[list[str]] = None
+    # Engine scope (1.10.1, Alembic 0028): same meaning as ReportIn —
+    # engine slug + run id, given together or not at all. A scheduled
+    # report with an engine scope generates that run's content on
+    # every run of the schedule.
+    engine: Optional[str] = None
+    engine_run_id: Optional[uuid.UUID] = None
 
     @field_validator("report_type")
     @classmethod
@@ -1101,6 +1193,22 @@ class ScheduledReportIn(BaseModel):
                              f"(valid: {', '.join(ALL_SECTIONS)})")
         return [str(s) for s in v]
 
+    @field_validator("engine")
+    @classmethod
+    def _validate_engine(cls, v):
+        if v is None:
+            return v
+        from backend.app.engines import ALL_ENGINES
+        if v not in ALL_ENGINES:
+            raise ValueError(f"engine must be one of {sorted(ALL_ENGINES)}")
+        return v
+
+    @model_validator(mode="after")
+    def _validate_engine_pair(self):
+        if (self.engine is None) != (self.engine_run_id is None):
+            raise ValueError("engine and engine_run_id must be given together")
+        return self
+
     @model_validator(mode="after")
     def _validate_day(self):
         if self.schedule_type == "weekly":
@@ -1124,6 +1232,11 @@ class ScheduledReportUpdate(BaseModel):
     format: Optional[str] = None
     sections: Optional[list[str]] = None
     enabled: Optional[bool] = None
+    # Engine scope (1.10.1): engine slug + run id, given together.
+    # Clear the scope by sending both as null; sending only one half
+    # of the pair is a 400 (validated in the API against the merged row).
+    engine: Optional[str] = None
+    engine_run_id: Optional[uuid.UUID] = None
 
 
 class ScheduledReportOut(BaseModel):
@@ -1137,6 +1250,10 @@ class ScheduledReportOut(BaseModel):
     recipients: list[str] = []
     format: str
     sections: Optional[list[str]] = None
+    # Engine scope (1.10.1): the engine slug + run id this schedule
+    # covers, or None for a non-engine schedule.
+    engine: Optional[str] = None
+    engine_run_id: Optional[uuid.UUID] = None
     enabled: bool
     last_run: Optional[datetime] = None
     last_status: Optional[str] = None
@@ -1240,6 +1357,121 @@ class WebhookDeliveryOut(BaseModel):
     response: Optional[str] = None
     attempts: int = 1
     created_at: Optional[datetime] = None
+
+    model_config = {"from_attributes": True}
+
+
+# --- 1.12.0 syslog / SIEM streaming (Alembic 0032) ---
+
+class SyslogDestinationIn(BaseModel):
+    """POST /syslog/destinations body. `host` is a hostname or IP —
+    never a URL (syslog has no scheme). `channels` is ["events",
+    "audit"] (either or both); `categories` is a list drawn from
+    SYSLOG_CATEGORIES, empty = all. `tls_ca_cert` is a PEM bundle
+    for tls_verify=verify_custom_ca; it is masked on read, never
+    returned in full."""
+    name: str = Field(min_length=1, max_length=255)
+    host: str = Field(min_length=1, max_length=255)
+    port: int = Field(default=514, ge=1, le=65535)
+    protocol: str = "tcp"
+    format: str = "rfc5424"
+    facility: int = Field(default=16, ge=16, le=23)
+    tls_verify: str = "verify"
+    tls_ca_cert: Optional[str] = None
+    channels: list[str] = Field(default_factory=lambda: ["events", "audit"])
+    categories: list[str] = Field(default_factory=list)
+    enabled: bool = True
+
+    @field_validator("protocol")
+    @classmethod
+    def _validate_protocol(cls, v):
+        if v not in ("udp", "tcp", "tls"):
+            raise ValueError("protocol must be udp, tcp or tls")
+        return v
+
+    @field_validator("format")
+    @classmethod
+    def _validate_format(cls, v):
+        if v not in ("rfc3164", "rfc5424", "cef", "json"):
+            raise ValueError("format must be rfc3164, rfc5424, cef or json")
+        return v
+
+    @field_validator("tls_verify")
+    @classmethod
+    def _validate_tls(cls, v):
+        if v not in ("verify", "verify_custom_ca", "insecure"):
+            raise ValueError("tls_verify must be verify, verify_custom_ca or insecure")
+        return v
+
+    @field_validator("channels")
+    @classmethod
+    def _validate_channels(cls, v):
+        bad = sorted(set(v) - {"events", "audit"})
+        if bad:
+            raise ValueError(f"unknown syslog channels: {bad}")
+        if not v:
+            raise ValueError("channels must not be empty")
+        return list(dict.fromkeys(v))
+
+    @field_validator("categories")
+    @classmethod
+    def _validate_categories(cls, v):
+        bad = sorted(set(v) - set(SYSLOG_CATEGORIES))
+        if bad:
+            raise ValueError(f"unknown syslog categories: {bad} "
+                             f"(allowed: {list(SYSLOG_CATEGORIES)})")
+        return list(dict.fromkeys(v))
+
+
+class SyslogDestinationUpdate(BaseModel):
+    """Partial update: only provided fields change. tls_ca_cert is
+    only overwritten with a non-empty, non-masked value (same
+    convention as the other stored secrets)."""
+    name: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    host: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    port: Optional[int] = Field(default=None, ge=1, le=65535)
+    protocol: Optional[str] = None
+    format: Optional[str] = None
+    facility: Optional[int] = Field(default=None, ge=16, le=23)
+    tls_verify: Optional[str] = None
+    tls_ca_cert: Optional[str] = None
+    channels: Optional[list[str]] = None
+    categories: Optional[list[str]] = None
+    enabled: Optional[bool] = None
+
+
+class SyslogDestinationOut(BaseModel):
+    """What GET /syslog/destinations returns: the CA bundle only as
+    a masked flag (has_ca_cert), never in full."""
+    id: uuid.UUID
+    name: str
+    host: str
+    port: int
+    protocol: str
+    format: str
+    facility: int
+    tls_verify: str
+    has_ca_cert: bool = False
+    channels: list[str] = []
+    categories: list[str] = []
+    enabled: bool
+    created_at: Optional[datetime] = None
+    status: Optional[dict] = None
+
+    model_config = {"from_attributes": True}
+
+
+class SyslogDeliveryOut(BaseModel):
+    id: uuid.UUID
+    destination_id: uuid.UUID
+    event: str
+    format: Optional[str] = None
+    transport: Optional[str] = None
+    status: str = "queued"
+    attempts: int = 0
+    error: Optional[str] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
 
     model_config = {"from_attributes": True}
 

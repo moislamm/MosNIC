@@ -21,8 +21,8 @@ export interface DashboardStats {
   recent_scans: Scan[]
   top_ports: { port: number; count: number }[]
   os_distribution: { os: string; count: number }[]
-  /** NOTE: backend counts scans/day here, NOT hosts discovered. The
-   *  Dashboard computes hosts-discovered-per-day itself from devices. */
+  /** NOTE: the backend counts devices first_seen/day here (1.13.0) —
+   *  this is the series the "Hosts discovered" chart plots. */
   discovery_trend: { date: string; count: number }[]
   latest_devices: Device[]
 }
@@ -39,6 +39,12 @@ export interface Scan {
   archived_at?: string | null
   /** Backend returns a list; older code treated it as a string. */
   targets: string | string[]
+  /** Name targets (1.10.1): the IPs the typed targets resolved to
+   *  at creation time (CIDR/range verbatim, names replaced by
+   *  their resolved IPs). Returned by the masscan/ZMap run
+   *  endpoints (_scan_out); null on rows created before the
+   *  expansion was stored. */
+  expanded_targets?: string[] | null
   /** True when any of the scan's targets is a public address
    *  (backend may report it; the UI shows no public badge any more —
    *  public checks were removed 2026-11-29). */
@@ -82,6 +88,85 @@ export interface Scan {
   started_at?: string
   finished_at?: string
   error?: string | null
+  /** Ports scanned ("1-1024" / "22"), echoed by the backend
+   *  _scan_out for masscan/ZMap runs; needed for the running-run
+   *  duration estimate (absent on older scan rows). */
+  ports?: string | null
+  /** Masscan / ZMap (Alembic 0027, 1.10.0): rate used, whether
+   *  banners were grabbed (masscan only), and the raw tool output
+   *  (JSON) stored on the row for export. */
+  masscan_rate?: number | null
+  masscan_banners?: boolean
+  masscan_output?: string | null
+}
+
+/** 1.10.0 engine runs (backend/app/models.py generic run tables):
+ *  one run per theHarvester / Amass / WhatWeb / Nikto / Gobuster /
+ *  ffuf / SNMP invocation. Masscan and ZMap reuse Scan instead. */
+export interface EngineRun {
+  id: string
+  target: string
+  options?: Record<string, unknown>
+  status: string
+  stage?: string | null
+  /** Plain-language progress note the runner sets while a step runs. */
+  progress_note?: string | null
+  error?: string | null
+  emails_found?: number
+  hosts_found?: number
+  ips_found?: number
+  results_count?: number
+  archived?: boolean
+  archived_at?: string | null
+  created_by?: string | null
+  created_at?: string
+  started_at?: string | null
+  ended_at?: string | null
+  elapsed_seconds?: number | null
+}
+
+export interface EngineResult {
+  id?: string | number
+  run_id?: string
+  kind: string
+  value: string
+  source?: string | null
+  /** Per-result detail (resolved IPs, plugin values, status codes,
+   *  OIDs, ports...). SNMP community strings are NEVER in here —
+   *  only a sha256 fingerprint. */
+  extra?: Record<string, unknown> | null
+  created_at?: string
+}
+
+/** Engine graph (backend/app/services/engine_graph.py): nodes carry
+ *  the backend's colour/radius; edges carry from/to (not
+ *  source/target) — EnginePage maps them onto ForceGraph's shape. */
+export interface EngineGraphNode {
+  id: string
+  kind: string
+  label: string
+  sublabel?: string | null
+  source?: string | null
+  device_type: string
+  color: string
+  radius: number
+}
+
+export interface EngineGraphEdge {
+  id: string
+  from: string
+  to: string
+  kind: string
+  label: string
+}
+
+export interface EngineGraph {
+  nodes: EngineGraphNode[]
+  edges: EngineGraphEdge[]
+  total_nodes: number
+  total_edges: number
+  truncated: boolean
+  edge_meaning?: string
 }
 
 export interface ScanCreate {
@@ -279,6 +364,12 @@ export interface Device {
   wmi_hostname?: string | null
   /** Added by the backend (DeviceOut.open_ports); absent until then. */
   open_ports?: number | null
+  /** Inventory columns (1.17.12, §6.2): the latest ARP entry for the
+   *  device's IP, bulk-joined by GET /devices — null when no entry
+   *  has ever synced for this IP. */
+  arp_source?: string | null
+  arp_last_seen?: string | null
+  arp_interface?: string | null
   last_seen?: string
   first_seen?: string
   notes?: string | null
@@ -551,6 +642,10 @@ export interface ReportItem {
   device_id?: string | number | null
   /** Detail tier: 'executive' | 'senior' | 'junior'. */
   tier?: string | null
+  /** Engine scope (1.10.1): the engine slug + run id this report
+   *  covers, or null for a non-engine report. */
+  engine?: string | null
+  engine_run_id?: string | number | null
   /** Date range the report covers (port-changes / date-scoped reports). */
   date_from?: string | null
   date_to?: string | null
@@ -564,6 +659,56 @@ export interface ReportItem {
   /** Lifecycle (backend archive contract); missing means not archived. */
   archived?: boolean
   archived_at?: string | null
+}
+
+/** Report charts (1.17.16): GET /api/v1/reports/{id}/charts. One
+ *  entry per chart section the report's resolved sections include,
+ *  in render order. `values` is null for grouped/stacked charts
+ *  (read `series` instead); `empty` is the §7 sentence when there is
+ *  nothing to draw, and the renderers show it instead of a chart. */
+export interface ReportChartSeries {
+  name: string
+  values: number[]
+}
+
+export interface ReportChart {
+  key: string
+  title: string
+  kind: 'bar' | 'pie' | 'donut' | 'line' | 'grouped' | 'stacked'
+  labels: string[]
+  values: number[] | null
+  series: ReportChartSeries[] | null
+  colours: string[]
+  caption: string
+  empty: string | null
+}
+
+/** Global search (1.17.0): GET /api/v1/search?q=. One response with
+ *  all six groups in fixed order; a group with no matches (or no
+ *  permission) is absent, never empty. `total` is the full match
+ *  count for the kind; `results` is capped at 5 per data kind. */
+export interface SearchResultItem {
+  title: string
+  subtitle?: string
+  /** Route to open. For a setting result this is the settings page;
+   *  combine with `anchor` as `#section-<anchor>`. */
+  to: string
+  /** Settings only: the section/card id (without the `section-` prefix). */
+  anchor?: string
+}
+
+export interface SearchGroup {
+  kind: 'page' | 'setting' | 'device' | 'scan' | 'finding' | 'report'
+  label: string
+  total: number
+  results: SearchResultItem[]
+  /** Data kinds only, and only when total > 5. */
+  show_all?: { label: string; to: string }
+}
+
+export interface SearchResponse {
+  query: string
+  groups: SearchGroup[]
 }
 
 export interface AppUser {
@@ -902,6 +1047,10 @@ export interface ScheduledReport {
   recipients: string[]
   format: string
   sections?: string[] | null
+  /** Engine scope (1.10.1): the engine slug + run id this schedule
+   *  covers, or null for a non-engine schedule. */
+  engine?: string | null
+  engine_run_id?: string | number | null
   enabled: boolean
   last_run?: string | null
   last_status?: string | null
@@ -919,6 +1068,9 @@ export interface ScheduledReportCreate {
   recipients: string[]
   format: string
   sections?: string[] | null
+  /** Engine scope (1.10.1): engine slug + run id, given together. */
+  engine?: string | null
+  engine_run_id?: string | null
 }
 
 /** One attempted send of a scheduled report. */
@@ -979,6 +1131,74 @@ export interface WebhookDelivery {
 
 /** Events a webhook can subscribe to (backend WEBHOOK_EVENTS). */
 export const WEBHOOK_EVENTS = ['scan_completed', 'rogue_device', 'critical_finding', 'pentest_finding'] as const
+
+/** 1.12.0 syslog / SIEM: one destination (GET /syslog/destinations).
+ *  The TLS CA bundle is NEVER returned — only has_ca_cert. */
+export interface SyslogDestination {
+  id: string | number
+  name: string
+  host: string
+  port: number
+  protocol: 'udp' | 'tcp' | 'tls'
+  format: 'rfc3164' | 'rfc5424' | 'cef' | 'json'
+  facility: number
+  tls_verify: 'verify' | 'verify_custom_ca' | 'insecure'
+  has_ca_cert: boolean
+  channels: string[]
+  categories: string[]
+  enabled: boolean
+  created_at?: string
+  status?: SyslogDestinationStatus
+}
+
+export interface SyslogDestinationStatus {
+  state: 'ok' | 'failing' | 'degraded' | 'disabled'
+  last_sent_at?: string | null
+  last_error?: string | null
+  sent_24h: number
+  failed_24h: number
+  pending: number
+  consecutive_failures: number
+}
+
+export interface SyslogDelivery {
+  id: string | number
+  destination_id: string | number
+  event: string
+  format?: string | null
+  transport?: string | null
+  status: 'queued' | 'sent' | 'failed'
+  attempts: number
+  error?: string | null
+  created_at?: string
+  updated_at?: string
+}
+
+export interface SyslogStatus {
+  enabled: boolean
+  hostname: string
+  max_queued: number
+  destinations: Array<{
+    id: string | number
+    name: string
+    enabled: boolean
+    state: string
+    last_sent_at?: string | null
+    last_error?: string | null
+    sent_24h: number
+    failed_24h: number
+    pending: number
+    consecutive_failures: number
+  }>
+}
+
+/** Syslog protocols / formats / channels / categories (backend
+ *  SYSLOG_PROTOCOLS / SYSLOG_FORMATS / SYSLOG_CHANNELS /
+ *  SYSLOG_CATEGORIES). */
+export const SYSLOG_PROTOCOLS = ['udp', 'tcp', 'tls'] as const
+export const SYSLOG_FORMATS = ['rfc3164', 'rfc5424', 'cef', 'json'] as const
+export const SYSLOG_CHANNELS = ['events', 'audit'] as const
+export const SYSLOG_CATEGORIES = ['event', 'audit', 'auth', 'config', 'scans', 'inventory', 'users', 'system'] as const
 
 /** One entry from GET /timeline (WS-A). `type` is one of new_device,
  *  port_opened, port_closed, host_lost, service_changed, os_changed,
@@ -1239,6 +1459,21 @@ export interface BulkClassifyResult {
   skipped: { id: string; reason: string }[]
 }
 
+/** GET /devices/suggestions/review: one row per still-unclassified
+ *  device with a suggested class. `agrees` is the 1.10.5 agree-rule:
+ *  the derived device_type and the suggested class are the agreeing
+ *  pair (two independent signals), so the suggestion may be applied.
+ *  A row that disagrees stays unclassified for the user to decide. */
+export interface SuggestionReview {
+  device_id: string
+  ip: string
+  hostname: string | null
+  device_type: string | null
+  suggested_asset_class: string | null
+  suggested_confidence: number | null
+  agrees: boolean
+}
+
 /** GET /classification/settings: how scan ingest treats the
  *  auto-classifier — 'suggest' (default: record a suggestion only)
  *  or 'apply' (set the class, never overriding a manual class). */
@@ -1277,12 +1512,43 @@ export interface InventoryView {
   updated_at?: string | null
 }
 
-/** Column keys the Inventory column chooser offers (A6). "type" is
- *  the device_type column; "tags" is the A10 tagging plug point;
- *  "class" is the A10 asset-class column. */
+/** Column keys the Inventory column chooser offers (1.17.12). The
+ *  registry is server-side (GET /inventory/columns); this type is
+ *  the client-side mirror of it. The retired combined `mac` key is
+ *  gone — `mac_address` and `mac_vendor` are separate toggles. */
 export type InventoryColumnKey =
-  | 'ip' | 'hostname' | 'type' | 'class' | 'os' | 'mac' | 'status' | 'open_ports'
-  | 'score' | 'last_seen' | 'tags' | 'trusted'
+  | 'ip' | 'hostname' | 'first_seen' | 'notes' | 'os'
+  | 'mac_address' | 'mac_vendor' | 'mac_source' | 'arp_last_seen' | 'arp_interface'
+  | 'snmp' | 'wmi'
+  | 'findings' | 'resolved_names' | 'subdomains'
+  | 'score' | 'status' | 'trusted'
+  | 'type' | 'class' | 'tags'
+  | 'open_ports' | 'last_seen'
+
+/** One row of GET /inventory/columns: a registry entry with the
+ *  caller's availability folded in. Entries the caller's role may
+ *  not see are absent from the response entirely (D10). */
+export interface ColumnDefinition {
+  key: InventoryColumnKey
+  label: string
+  group: string
+  permission: string
+  sort: string | null
+  requires: string[]
+  available: boolean
+  unavailable_reason: string | null
+}
+
+/** One row of GET /devices/aggregates: the batched per-device
+ *  aggregates for the Inventory columns. A field is null when the
+ *  caller may not see it (the cell renders "—"); 0 is a real zero. */
+export interface DeviceAggregate {
+  device_id: string
+  findings_total: number | null
+  findings_worst: string | null
+  resolved_names: number | null
+  subdomains: number | null
+}
 
 /** Suggested device-type labels for the Edit modal (A6). */
 export const DEVICE_TYPES = ['server', 'workstation', 'network', 'printer', 'iot', 'mobile', 'vm', 'other'] as const
@@ -1325,6 +1591,19 @@ export interface WatchlistRefreshResult extends TargetListResult {
   success: boolean
 }
 
+/** POST /{slug}-runs/validate response (1.17.4 table-engine dry run):
+ *  the accepted/rejected-lines shape, shared with TargetListResult
+ *  minus the upload-only fields. */
+export interface EngineValidateResult {
+  accepted: string[]
+  rejected: WatchlistRejectedLine[]
+  total_hosts: number
+  requires_public_confirmation: boolean
+  allowed: boolean
+  errors: string[]
+  over_limit: boolean
+}
+
 /** GET /watchlist response: configured sources + last-fetch metadata
  *  + the cached last validated accepted targets (no re-fetch on read). */
 export interface WatchlistStatus {
@@ -1352,4 +1631,209 @@ export interface ReportBranding {
   logo: string
   logo_url: string | null
   logo_pdf_supported: boolean
+}
+
+/* ---------- ARP sync (1.10.7, mac-arp-sync-brief.md) ----------
+ * Sources are routers/firewalls whose ARP tables MosNIC syncs so
+ * devices gain a MAC (and vendor) without a scan ever seeing L2.
+ * API: /api/v1/arp-sources (router prefix). Secrets are NEVER returned
+ * in full — a stored credential comes back as "********", and sending
+ * that value back keeps the stored secret (same rule as the RADIUS
+ * secret / SMTP password). */
+
+/** Device kind for an ARP source. */
+export type ArpSourceKind = 'opnsense' | 'cisco-ios' | 'cisco-asa' | 'cisco-catalyst' | 'cisco-nxos'
+
+export const ARP_KIND_LABELS: Record<ArpSourceKind, string> = {
+  opnsense: 'OPNsense',
+  'cisco-ios': 'Cisco IOS / IOS-XE router',
+  'cisco-asa': 'Cisco ASA / FTD firewall',
+  'cisco-catalyst': 'Cisco Catalyst switch (L3)',
+  'cisco-nxos': 'Cisco NX-OS (Nexus)',
+}
+
+export const ARP_KINDS: ArpSourceKind[] = ['opnsense', 'cisco-ios', 'cisco-asa', 'cisco-catalyst', 'cisco-nxos']
+
+/** How one source is read. */
+export type ArpSourceMethod = 'api' | 'ssh' | 'snmp'
+
+export const ARP_METHOD_LABELS: Record<ArpSourceMethod, string> = {
+  api: 'REST API',
+  ssh: 'SSH',
+  snmp: 'SNMP',
+}
+
+/** Methods each kind offers (brief §2 — a hard rule, not a UI
+ *  preference): ASA never offers SNMP — Cisco's ASA does not expose
+ *  its ARP table over SNMP, so offering it would return zero rows
+ *  and look like an empty network. OPNsense offers all three;
+ *  IOS/Catalyst offer SNMP + SSH; NX-OS offers SSH + SNMP (SNMP
+ *  unverified on NX-OS until a real box is tested). */
+export const ARP_METHODS_BY_KIND: Record<ArpSourceKind, ArpSourceMethod[]> = {
+  opnsense: ['api', 'ssh', 'snmp'],
+  'cisco-ios': ['snmp', 'ssh'],
+  'cisco-asa': ['ssh'],
+  'cisco-catalyst': ['snmp', 'ssh'],
+  'cisco-nxos': ['ssh', 'snmp'],
+}
+
+/** Default port per method, pre-filled when the method changes. */
+export const ARP_DEFAULT_PORTS: Record<ArpSourceMethod, number> = {
+  api: 443,
+  ssh: 22,
+  snmp: 161,
+}
+
+/** One ARP source row (GET /arp-sources, GET /arp-sources/{id}).
+ *  Credential fields (api_key / secret / ssh_key) arrive masked as
+ *  "********" when stored — never the real value. last_sync_* is the
+ *  last run's outcome in plain words; last_error is null on success. */
+export interface ArpSource {
+  id: string
+  name: string
+  kind: ArpSourceKind
+  method: ArpSourceMethod
+  host: string
+  port: number
+  username?: string | null
+  /** API key (OPNsense) — masked when stored. */
+  api_key?: string | null
+  /** API secret / SSH password / SNMP community or auth password —
+   *  masked ("********") when stored, never returned in full. */
+  secret?: string | null
+  auth_protocol?: string | null
+  priv_protocol?: string | null
+  security_level?: string | null
+  context?: string | null
+  engine_id?: string | null
+  /** SSH private key material — masked when stored. */
+  ssh_key?: string | null
+  /** SNMPv3 privacy password — masked when stored. Shares the
+   *  second-credential column with the SSH key (one credential at
+   *  a time, never both). */
+  priv_password?: string | null
+  /** OPNsense TLS certificate fingerprint, pinned on first
+   *  successful Test and shown read-only. */
+  tls_fingerprint?: string | null
+  enabled: boolean
+  priority: number
+  /** Per-source sync interval override (minutes); null = the
+   *  default 15-minute schedule. Minimum 5. */
+  interval_minutes?: number | null
+  last_sync_at?: string | null
+  last_sync_status?: 'ok' | 'failed' | 'never' | string | null
+  last_sync_rows?: number | null
+  last_error?: string | null
+  created_by?: string | null
+  created_at?: string | null
+}
+
+/** POST /arp-sources body (create) and PUT /arp-sources/{id} body
+ *  (update). A credential field sent as "********" means unchanged. */
+export interface ArpSourceInput {
+  name: string
+  kind: ArpSourceKind
+  method: ArpSourceMethod
+  host: string
+  port?: number | null
+  username?: string | null
+  api_key?: string | null
+  secret?: string | null
+  auth_protocol?: string | null
+  priv_protocol?: string | null
+  security_level?: string | null
+  context?: string | null
+  engine_id?: string | null
+  ssh_key?: string | null
+  /** SNMPv3 privacy password (authPriv only) — masked ("********")
+   *  means unchanged, like the other credential fields. */
+  priv_password?: string | null
+  tls_fingerprint?: string | null
+  enabled?: boolean
+  priority?: number | null
+  interval_minutes?: number | null
+}
+
+/** POST /arp-sources/{id}/test — tries the configured method and
+ *  reports what it would return. Writes nothing. */
+export interface ArpTestResult {
+  ok: boolean
+  rows_would_return: number
+  endpoint_form?: string | null
+  message: string
+  note?: string | null
+}
+
+/** One sync attempt, per source (GET /arp-sources/runs, newest
+ *  first). source_name is filled in by the page from the source list
+ *  when the backend does not carry it on the row. */
+export interface ArpSyncRun {
+  id: string
+  source_id: string
+  source_name?: string | null
+  status: 'running' | 'completed' | 'failed' | string
+  started_at?: string | null
+  ended_at?: string | null
+  rows_seen: number
+  rows_new_mac: number
+  rows_updated: number
+  rows_conflicted: number
+  rows_skipped: number
+  error?: string | null
+}
+
+/** One MAC disagreement awaiting a human decision
+ *  (GET /arp-sources/conflicts). The stored MAC is kept until the
+ *  user accepts the new one — the sync never overwrites it silently.
+ *  source_id (1.17.11) lets the page filter conflicts by source. */
+export interface ArpConflict {
+  entry_id: string | number
+  device_id: string | number
+  source_id?: string | null
+  ip: string
+  stored_mac: string
+  stored_mac_origin?: string | null
+  new_mac: string
+  source_name: string
+  first_seen?: string | null
+}
+
+/** One row of the ARP table as last seen (GET /arp-sources/entries,
+ *  1.17.11, arp-sync-controls-brief.md §5–§6). The vendor comes from
+ *  the device joined on IP; an entry with no device renders
+ *  "Unknown vendor" and no device link — never a guessed vendor. */
+export interface ArpEntry {
+  id: string
+  ip: string
+  mac: string
+  source_id: string
+  interface?: string | null
+  hostname?: string | null
+  first_seen_at?: string | null
+  last_seen_at?: string | null
+  conflict_status?: 'pending' | 'accepted' | 'kept' | null
+  device_id?: string | null
+  vendor: string
+}
+
+/** One shared purge payload (1.17.11, brief §4.1) for the two ARP
+ *  purge endpoints. Fields that do not apply to an endpoint are
+ *  ignored by it. At least one scope must be present — an unscoped
+ *  purge is a 400, never a typed-confirm delete-everything. */
+export interface ArpPurgeIn {
+  source_id?: string | null
+  older_than_days?: number | null
+  stale_only?: boolean
+  filter?: Record<string, unknown> | null
+  run_ids?: string[]
+  entry_ids?: string[]
+}
+
+/** Purge result (brief §4.1): entries also report how many pending
+ *  conflicts were skipped; runs report how many running runs were
+ *  skipped. */
+export interface ArpPurgeOut {
+  deleted: number
+  skipped: number
+  skipped_conflicts?: number
 }

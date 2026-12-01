@@ -32,7 +32,7 @@ fields `username` + `password`) — JSON login bodies are NOT accepted.
 | `POST /api/v1/auth/change-password` | Change the current user's password. |
 
 Roles in `backend/app/models.py`: **junior**, **senior**,
-**manager** and **superadmin** (36 permission keys; see the Roles
+**manager** and **superadmin** (128 permission keys; see the Roles
 page in the UI). Creating a scan requires a role with the
 scan-create permission.
 
@@ -66,10 +66,7 @@ against the hosts/ports this scan discovered; scan type
 `ALLOWED_TARGET_NETWORKS` before the scan is created (`400` if
 invalid); creating a scan needs role `admin` or `network_admin`.
 If `MAX_CONCURRENT_SCANS` are already pending/running, creation
-returns `429`. (Role names above reflect the 1.8.x RBAC model; the
-live `/openapi.json` schema is authoritative if this page drifts.) (Role names above reflect the 1.8.x RBAC model; the
-live `/openapi.json` schema is authoritative if this page drifts.) (Role names above reflect the 1.8.x RBAC model; the
-live `/openapi.json` schema is authoritative if this page drifts.)
+returns `429`. (Role names above reflect the 1.17.x RBAC model; the live `/openapi.json` schema is authoritative if this page drifts.)
 
 | Method & path | Purpose |
 |---|---|

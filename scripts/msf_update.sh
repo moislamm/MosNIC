@@ -43,8 +43,8 @@ cd "${PROJECT_DIR}"
 
 # Ownership (found live 2026-11-28): this script runs as root (via the
 # upgrader sidecar), but every file it writes into the project tree must
-# stay owned by the project directory's owner (the project owner).
-# Root-owned .env (640) makes `docker compose` as the project owner fail with
+# stay owned by the project directory's owner (mosnic on the server).
+# Root-owned .env (640) makes `docker compose` as mosnic fail with
 # "permission denied".
 PROJECT_OWNER="$(stat -c '%u:%g' "${PROJECT_DIR}" 2>/dev/null || echo "")"
 fix_owner() { [[ -n "${PROJECT_OWNER}" ]] && chown "${PROJECT_OWNER}" "$@" 2>/dev/null || true; }

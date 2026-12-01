@@ -6,6 +6,7 @@ import { Badge, Button, Card, CardHeader, EmptyState, ErrorBox, Field, Skeleton,
 import { FindingsSummaryCards, FindingsTable, SeverityBadge, worstSeverity } from '../components/Findings'
 import { PostureBreakdown, PostureHistoryChart, SCORE_COLORS, SCORE_LABELS, ScoreExplainer } from '../components/Posture'
 import { PageHeader } from '../components/Layout'
+import { IntelButton } from '../components/IntelLookup'
 import { usePermissions } from '../context/AuthContext'
 
 export default function HostDetail() {
@@ -176,6 +177,10 @@ export default function HostDetail() {
         <Card className="p-5">
           <p className="text-sm text-slate-500 dark:text-slate-400">IP Address</p>
           <p className="mt-1 font-mono font-medium">{device.ip}</p>
+          <div className="mt-2 flex flex-wrap gap-1">
+            <IntelButton target={device.ip} kind="ip" />
+            {device.hostname && <IntelButton target={device.hostname} kind="domain" />}
+          </div>
           <p className="mt-2 text-xs text-slate-500">MAC: {device.mac_address || '—'}</p>
           {device.mac_vendor && <p className="mt-1 text-xs text-slate-500">Vendor: {device.mac_vendor}</p>}
         </Card>

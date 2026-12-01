@@ -114,7 +114,8 @@ def run_scheduled_report(db, sched, *, mail_sender=None, report_generator=None) 
     and on the schedule instead, so the caller can report it honestly.
     """
     from ..models import Report, ReportDelivery, User
-    from .reports import generate_report_file, write_report_options
+    from .reports import (ARP_TYPES, generate_report_file, resolve_engine_run,
+                          write_report_options)
     from .user_settings import report_email_for
 
     mail_sender = mail_sender or send_mail
@@ -138,9 +139,25 @@ def run_scheduled_report(db, sched, *, mail_sender=None, report_generator=None) 
     try:
         if not recipients:
             raise ValueError("Scheduled report has no recipients — no email was sent")
+        # Engine scope (1.10.1): the schedule's engine run, re-resolved
+        # at run time — a run deleted since the schedule was created
+        # fails honestly (logged as failed) instead of generating
+        # another run's content. For masscan/zmap the run id IS the
+        # scan id, so the generated Report carries it as scan_id too.
+        engine = getattr(sched, "engine", None)
+        engine_run_id = getattr(sched, "engine_run_id", None)
+        scan_id = None
+        if engine:
+            if not engine_run_id:
+                raise ValueError(f"Scheduled report {sched.id} has engine "
+                                 f"{engine!r} but no engine_run_id")
+            engine_info = resolve_engine_run(db, engine, engine_run_id)
+            if engine_info["scan"] is not None:
+                scan_id = engine_info["scan"].id
         report = Report(
             title=f"{sched.name} — {now.strftime('%Y-%m-%d')}",
             report_type=sched.report_type, format=(sched.format or "pdf").lower(),
+            scan_id=scan_id, engine=engine, engine_run_id=engine_run_id,
             status="generating", created_by=sched.created_by)
         db.add(report)
         db.commit()
@@ -163,7 +180,11 @@ def run_scheduled_report(db, sched, *, mail_sender=None, report_generator=None) 
                     sections = None
                 if not sections:
                     sections = None
-        write_report_options(report, {"tier": sched.tier, "scope": "all",
+        write_report_options(report, {"tier": sched.tier,
+                                      "scope": "engine" if engine else "all",
+                                      "scan_id": scan_id,
+                                      "engine": engine,
+                                      "engine_run_id": engine_run_id,
                                       "sections": sections})
         generate = report_generator or generate_report_file
         path = generate(db, report)
@@ -173,6 +194,22 @@ def run_scheduled_report(db, sched, *, mail_sender=None, report_generator=None) 
             data = f.read()
         filename = os.path.basename(path)
         mime = MIME.get((sched.format or "pdf").lower(), "application/octet-stream")
+        # ARP reports (1.16.0, brief §4.5): the email states the
+        # "data as of" line so a recipient can tell how fresh the
+        # data is. A schedule carries no ARP scope filters, so the
+        # newest sync across all enabled sources is the report's
+        # as-of — the same value the report header carries.
+        as_of_line = ""
+        if sched.report_type in ARP_TYPES:
+            from ..models import ArpSource
+            newest = (db.query(ArpSource.last_sync_at)
+                      .filter(ArpSource.enabled == True)  # noqa: E712
+                      .order_by(ArpSource.last_sync_at.desc()).first())
+            newest = newest[0] if newest else None
+            as_of_line = (
+                f"Data as of {newest.isoformat()} (newest ARP sync)"
+                if newest is not None else
+                "Data as of — no ARP source has synced yet")
         mail_sender(
             to=recipients,
             subject=f"MosNIC scheduled report: {sched.name}",
@@ -180,7 +217,8 @@ def run_scheduled_report(db, sched, *, mail_sender=None, report_generator=None) 
                 f"MosNIC scheduled report: {sched.name}\n\n"
                 f"Report type: {sched.report_type} ({sched.tier} tier)\n"
                 f"Generated: {now.isoformat()} UTC\n"
-                f"The report is attached as {filename}.\n"),
+                + (f"{as_of_line}\n" if as_of_line else "")
+                + f"The report is attached as {filename}.\n"),
             db=db,
             attachments=[(filename, data, mime)],
         )

@@ -1,9 +1,21 @@
-# MosNIC scanner image: python 3.12 + real nmap + nuclei binary.
+# MosNIC scanner image: python 3.14 + real nmap + nuclei + twelve
+# engines (the nine 1.10.0 engines + the three 1.14.0 engines:
+# Prowler, massdns, subfinder).
 # CAP_NET_RAW is granted ONLY in docker-compose.yml (cap_add), never here.
-FROM python:3.12-slim
+#
+# Base image (1.10.0 decision): python:3.14-slim-bookworm
+# — the BOOKWORM variant is pinned deliberately, not the plain
+# python:3.14-slim (trixie): the Debian package names below
+# (libpcap0.8, zmap 2.1.1, onesixtyone, snmp 5.9.3) are the bookworm
+# ones. TheHarvester 5.0.0 needs Python >= 3.14 (the probe verified
+# 5.0.0 installs on Python 3.14.10 in 1m13s); the backend/worker
+# images stay on python:3.12-slim.
+# If the bookworm tag ever stops resolving, fall back to
+# python:3.14-slim (trixie) and rename libpcap0.8 -> libpcap0.8t64.
+FROM python:3.14-slim-bookworm
 WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
-# Nuclei binary, pinned:
+# Nuclei binary, pinned. Choice recorded 2026-11-28:
 # installing the binary into this image (~136 MB installed, ~35 MB zip)
 # instead of a 9th compose service running projectdiscovery/nuclei
 # (~268 MB compressed image, v2.9.9 measured) — the server has 4.7 GB
@@ -26,8 +38,191 @@ RUN apt-get update && apt-get install -y --no-install-recommends nmap curl unzip
 # the file was renamed (e.g. to nuclei.zip), failing the build.
 # Measured 2026-11-28: zip 46,148,343 bytes (~44 MB), binary
 # 143,294,626 bytes (~137 MB).
+# ---------------------------------------------------------------------
+# 1.10.0 engines. Pins (per-engine rationale in the comments below):
+#   theHarvester 5.0.0 (git commit pin — there is NO 5.0.0 tag/branch:
+#     5.0.0 is unreleased on main; the probe installed main at commit
+#     dcd906d (2026-11-21, __version__ = '5.0.0'). The first 1.10.0
+#     build used --branch "5.0.0", the clone failed, and the probe
+#     tail's `|| true` masked the failure — the image shipped with
+#     NO theHarvester/amass/whatweb/nikto/gobuster/ffuf and the
+#     scanner crash-looped. The clone below pins that exact commit.
+#   masscan 1.3.2 (bookworm apt; its .deb does NOT declare the
+#     libpcap dependency, so libpcap0.8 is installed explicitly —
+#     without it masscan fails "failed to load libpcap shared library")
+#   Amass v4.2.0 (GitHub release zip; v5's daemon is broken, upstream
+#     issue #1082)
+#   WhatWeb git v0.6.4 (apt has 0.5.5) + ruby + ruby-addressable
+#   Nikto git 2.6.1 (apt has 2.1.5, which has two XML output bugs) +
+#     libxml-writer-perl + libjson-perl (2.6.1 REQUIRES XML::Writer) +
+#     libnet-ssleay-perl + libio-socket-ssl-perl (1.17.15: Nikto's
+#     TLS/SSL support REQUIRES Net::SSLeay — without it every HTTPS
+#     scan fails with "TLS/SSL support not available" and no XML
+#     output, while HTTP scans work fine, so the missing packages
+#     shipped unnoticed from 1.10.0 until a user hit it live
+#     2026-12-01. The probe below fails the build if SSL support
+#     is missing — a bare `nikto -Version` exits 0 even then.)
+#   Gobuster 3.8.2 (GitHub tarball + sha256)
+#   ffuf 2.3.0 (GitHub tarball + sha256)
+#   snmpwalk (apt snmp) + onesixtyone (apt)
+#   ZMap 2.1.1 (bookworm apt)
+# All downloads are verified (sha256 where the project publishes one;
+# Amass v4.2.0 publishes no checksums file — the build instead runs
+# `amass -version` and the deploy agent records the observed zip
+# sha256 in the project notes on first build). Every binary gets a version
+# probe at the end of this RUN: a missing/renamed asset fails the
+# build loudly instead of failing the first scan at 03:00.
+# ---------------------------------------------------------------------
+ARG HARVESTER_COMMIT=dcd906d3270ef9125753053c91177785b6c065a2
+ARG AMASS_VERSION=4.2.0
+ARG GOBUSTER_VERSION=3.8.2
+ARG FFUF_VERSION=2.3.0
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git masscan libpcap0.8 zmap snmp onesixtyone \
+        ruby ruby-addressable libxml-writer-perl libjson-perl \
+        libnet-ssleay-perl libio-socket-ssl-perl \
+    && rm -rf /var/lib/apt/lists/* \
+    && git clone --depth 1 \
+        https://github.com/laramies/theHarvester.git /tmp/theHarvester-src \
+    && (cd /tmp/theHarvester-src && git fetch --depth 1 origin "${HARVESTER_COMMIT}" && git checkout "${HARVESTER_COMMIT}") \
+    && pip install --no-cache-dir /tmp/theHarvester-src \
+    && rm -rf /tmp/theHarvester-src \
+    && curl -fsSL -o /tmp/amass_Linux_amd64.zip \
+        "https://github.com/owasp-amass/amass/releases/download/v${AMASS_VERSION}/amass_Linux_amd64.zip" \
+    && unzip -o /tmp/amass_Linux_amd64.zip -d /tmp/amass_pkg amass_Linux_amd64/amass \
+    && install -m 0755 /tmp/amass_pkg/amass_Linux_amd64/amass /usr/local/bin/amass \
+    && sha256sum /tmp/amass_Linux_amd64.zip \
+    && rm -rf /tmp/amass_Linux_amd64.zip /tmp/amass_pkg \
+    && git clone --depth 1 --branch v0.6.4 \
+        https://github.com/urbanadventurer/WhatWeb.git /opt/whatweb \
+    && printf '#!/bin/sh\nexec ruby /opt/whatweb/whatweb "$@"\n' > /usr/local/bin/whatweb \
+    && chmod +x /usr/local/bin/whatweb \
+    && git clone --depth 1 --branch 2.6.1 \
+        https://github.com/sullo/nikto.git /opt/nikto \
+    && printf '#!/bin/sh\nexec perl /opt/nikto/program/nikto.pl "$@"\n' > /usr/local/bin/nikto \
+    && chmod +x /usr/local/bin/nikto \
+    && curl -fsSL -o /tmp/gobuster_Linux_x86_64.tar.gz \
+        "https://github.com/OJ/gobuster/releases/download/v${GOBUSTER_VERSION}/gobuster_Linux_x86_64.tar.gz" \
+    && curl -fsSL -o /tmp/gobuster_${GOBUSTER_VERSION}_checksums.txt \
+        "https://github.com/OJ/gobuster/releases/download/v${GOBUSTER_VERSION}/gobuster_${GOBUSTER_VERSION}_checksums.txt" \
+    && cd /tmp && sha256sum -c "gobuster_${GOBUSTER_VERSION}_checksums.txt" --ignore-missing \
+    && tar -xzf gobuster_Linux_x86_64.tar.gz -C /usr/local/bin gobuster \
+    && rm -f /tmp/gobuster_Linux_x86_64.tar.gz /tmp/gobuster_${GOBUSTER_VERSION}_checksums.txt \
+    && curl -fsSL -o /tmp/ffuf_${FFUF_VERSION}_linux_amd64.tar.gz \
+        "https://github.com/ffuf/ffuf/releases/download/v${FFUF_VERSION}/ffuf_${FFUF_VERSION}_linux_amd64.tar.gz" \
+    && curl -fsSL -o /tmp/ffuf_${FFUF_VERSION}_checksums.txt \
+        "https://github.com/ffuf/ffuf/releases/download/v${FFUF_VERSION}/ffuf_${FFUF_VERSION}_checksums.txt" \
+    && cd /tmp && sha256sum -c "ffuf_${FFUF_VERSION}_checksums.txt" --ignore-missing \
+    && tar -xzf ffuf_${FFUF_VERSION}_linux_amd64.tar.gz -C /usr/local/bin ffuf \
+    && rm -f /tmp/ffuf_${FFUF_VERSION}_linux_amd64.tar.gz /tmp/ffuf_${FFUF_VERSION}_checksums.txt \
+    && cd / \
+    && (theHarvester --help >/dev/null 2>&1 || theHarvester -h >/dev/null) \
+    && amass -version \
+    && whatweb --version \
+    && nikto -Version \
+    && perl -MNet::SSLeay -e 'print "Net::SSLeay $Net::SSLeay::VERSION\n"' \
+    && perl -MIO::Socket::SSL -e 'print "IO::Socket::SSL $IO::Socket::SSL::VERSION\n"' \
+    && ! (nikto -Version 2>&1 | grep -q "TLS/SSL support not available") \
+    && gobuster --version \
+    && ffuf -V \
+    && snmpwalk -V \
+    && (onesixtyone -h 2>&1 | head -1 || true) \
+    && (masscan --version || true) \
+    && zmap --version
+# Quirk probes are wrapped in subshells on purpose: a bare
+# `... || true` ANYWHERE in this &&-chain makes the whole chain
+# true and masks every earlier failure (that is how the first
+# 1.10.0 build shipped a scanner with six binaries missing).
+# `snmpwalk -V` runs WITHOUT a pipe on purpose — `| head -1`
+# would mask a missing binary the same way.
+# ---------------------------------------------------------------------
+# 1.14.0 engine pack. Pins (per-engine rationale in the comments below):
+#   Prowler 5.53.0 (pip, in a Python 3.11 venv — see below).
+#     REQUIRES-PYTHON: Prowler 5.53.0 declares requires-python
+#     <3.14,>=3.10 (verified on PyPI 2026-11-30; still the latest
+#     release), and this image is python:3.14-slim-bookworm. The
+#     first attempt installed it on 3.14 with
+#     --ignore-requires-python; the install succeeded but the
+#     binary CRASHED at import (third 1.14.0 deploy, 2026-11-30):
+#     pydantic v1's ModelField.infer fails on Python 3.14
+#     ("Core Pydantic V1 functionality isn't compatible with
+#     Python 3.14 or greater", ConfigError on ItemId) — the cap
+#     is real, not conservative. Prowler now runs in a
+#     python3.11 venv at /opt/prowler (bookworm's own Python;
+#     the probe venv proved 5.53.0 on Python 3.12.3, and 3.11 is
+#     inside the supported range), symlinked to
+#     /usr/local/bin/prowler so the runner (PATH lookup +
+#     PROWLER_PATH override) needs no change. The venv install
+#     also avoids the pandas-from-source meson build: pandas
+#     2.2.3 has cp311 wheels, so no 20-minute compile. If a
+#     later Prowler release lifts the cap, the venv can go and
+#     the system pip install returns — do NOT downgrade the
+#     whole scanner image (theHarvester 5.0.0 needs >=3.14).
+#   massdns 1.1.0 (source tarball, sha256 verified — the release
+#     asset URL 404s, so the build uses the GitHub auto-generated
+#     archive refs/tags/v1.1.0.tar.gz, the same file the probe
+#     verified). Built with gcc/make, which are PURGED in the same
+#     layer so the image does not keep a compiler. `massdns
+#     --version` prints just "massdns" with no number, so the
+#     probe is `massdns -h` and the pin is the version.
+#   subfinder 2.17.0 (GitHub release zip + checksums file, same
+#     pattern as nuclei above — keep the release filename, the
+#     checksums file lists that exact name). Probed with
+#     `subfinder -version` and `-ls` (54 sources).
+# Every binary gets a version probe at the end of this RUN: a
+# missing/renamed asset fails the build loudly instead of failing
+# the first run at 03:00.
+# massdns builds from source: gcc alone is NOT enough on slim —
+# the build needs libc6-dev for stdint.h (first 1.14.0 deploy
+# failed at `make` with "fatal error: stdint.h: No such file or
+# directory" because only gcc+make were installed). The compilers
+# are purged at the end of this RUN, after the massdns build and
+# the Prowler venv install (any venv sdist build uses them too).
+# (Second 1.14.0 deploy failed in the Prowler system-pip install
+# with meson "Unknown compiler(s)" — no g++ — before the venv
+# fix; g++ stays in the install line for massdns `make`.)
+# ---------------------------------------------------------------------
+ARG PROWLER_VERSION=5.53.0
+ARG MASSDNS_VERSION=1.1.0
+ARG MASSDNS_SHA256=93b14431496b358ee9f3a5b71bd9618fe4ff1af8c420267392164f7b2d949559
+ARG SUBFINDER_VERSION=2.17.0
+RUN apt-get update && apt-get install -y --no-install-recommends gcc g++ libc6-dev make python3.11 python3.11-venv \
+    && curl -fsSL -o /tmp/massdns-${MASSDNS_VERSION}.tar.gz \
+        "https://github.com/blechschmidt/massdns/archive/refs/tags/v${MASSDNS_VERSION}.tar.gz" \
+    && echo "${MASSDNS_SHA256}  /tmp/massdns-${MASSDNS_VERSION}.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/massdns-${MASSDNS_VERSION}.tar.gz -C /tmp \
+    && (cd /tmp/massdns-${MASSDNS_VERSION} && make -j2) \
+    && install -m 0755 /tmp/massdns-${MASSDNS_VERSION}/bin/massdns /usr/local/bin/massdns \
+    && rm -rf /tmp/massdns-${MASSDNS_VERSION}.tar.gz /tmp/massdns-${MASSDNS_VERSION} \
+    && curl -fsSL -o /tmp/subfinder_${SUBFINDER_VERSION}_linux_amd64.zip \
+        "https://github.com/projectdiscovery/subfinder/releases/download/v${SUBFINDER_VERSION}/subfinder_${SUBFINDER_VERSION}_linux_amd64.zip" \
+    && curl -fsSL -o /tmp/subfinder_${SUBFINDER_VERSION}_checksums.txt \
+        "https://github.com/projectdiscovery/subfinder/releases/download/v${SUBFINDER_VERSION}/subfinder_${SUBFINDER_VERSION}_checksums.txt" \
+    && cd /tmp && sha256sum -c "subfinder_${SUBFINDER_VERSION}_checksums.txt" --ignore-missing \
+    && unzip -o subfinder_${SUBFINDER_VERSION}_linux_amd64.zip -d /usr/local/bin subfinder \
+    && chmod +x /usr/local/bin/subfinder \
+    && rm -f /tmp/subfinder_${SUBFINDER_VERSION}_linux_amd64.zip /tmp/subfinder_${SUBFINDER_VERSION}_checksums.txt \
+    && python3.11 -m venv /opt/prowler \
+    && /opt/prowler/bin/pip install --no-cache-dir --upgrade pip \
+    && /opt/prowler/bin/pip install --no-cache-dir "prowler==${PROWLER_VERSION}" \
+    && (/opt/prowler/bin/pip check || echo "WARNING: pip check found dependency conflicts in the Prowler venv — record them in the project notes and verify the scanner still imports (see deploy checklist); a conflict here must NOT silently ship.") \
+    && ln -sf /opt/prowler/bin/prowler /usr/local/bin/prowler \
+    && apt-get purge -y --auto-remove gcc g++ libc6-dev make \
+    && rm -rf /var/lib/apt/lists/* \
+    && cd / \
+    && massdns -h >/dev/null \
+    && subfinder -version \
+    && (subfinder -ls | head -5 || true) \
+    && prowler --version \
+    && prowler aws --list-checks >/dev/null
 COPY backend/requirements.txt ./requirements.txt
-RUN pip install --no-cache-dir -r requirements.txt
+# pip install MUST fail the build on error: the first 1.10.0 build
+# swallowed its failure with `&& pip check || echo WARNING`, so the
+# image shipped with no celery at all (psycopg2-binary 2.9.10 has no
+# cp314 wheel; the pin is now 2.9.11, which does). `pip check`
+# stays non-fatal — it only reports conflicts as a warning.
+RUN pip install --no-cache-dir -r requirements.txt \
+    && (pip check || echo "WARNING: pip check found dependency conflicts after the 3.14 bump — record them in the project notes and verify the scanner still imports (see deploy checklist); a conflict here must NOT silently ship.")
 COPY backend ./backend
 COPY scanner ./scanner
 COPY worker ./worker
@@ -46,11 +241,22 @@ COPY VERSION ./VERSION
 # 22/tcp open in 0.19s. This container is single-purpose (Celery scan
 # worker only, no web port, no shell exposed to users) and still has
 # no privileged:true — only NET_RAW + NET_ADMIN from compose.
-RUN mkdir -p /app/reports/scans /app/backups && chmod 755 /app/reports /app/reports/scans /app/backups
+# (1.10.0: masscan and ZMap also need raw sockets — same caps, no
+# change. The other seven engines make ordinary outbound calls and
+# need no caps.)
+RUN mkdir -p /app/reports/scans /app/backups /app/wordlists && chmod 755 /app/reports /app/reports/scans /app/backups /app/wordlists
 # Templates live in the nnic_nuclei_templates volume (mounted at
 # /nuclei-templates by compose); the entrypoint updates them once at
 # container start, never per scan. NUCLEI_TEMPLATES_DIR env overrides.
+# Wordlists live in the nnic_wordlists volume (mounted at
+# /app/wordlists by compose); the curated in-repo defaults ship in
+# /app/scanner/wordlists (copied with the scanner tree above) and the
+# volume holds user-uploaded lists.
 RUN chmod +x /app/scanner/entrypoint.sh
+# Fail the build loudly if ANY engine binary (or celery) is missing
+# — belt and braces on top of the version probes above, after the
+# first 1.10.0 build proved a masked probe can ship a broken image.
+RUN for b in theHarvester masscan amass whatweb nikto gobuster ffuf snmpwalk onesixtyone zmap nuclei nmap celery prowler massdns subfinder; do command -v "$b" >/dev/null || { echo "MISSING BINARY: $b"; exit 1; }; done
 ENTRYPOINT ["/app/scanner/entrypoint.sh"]
 # Runs the Celery scan worker (queue 'scans'); same code as worker image.
 CMD ["celery", "-A", "worker.celery_app", "worker", "-Q", "scans", "--loglevel=info"]

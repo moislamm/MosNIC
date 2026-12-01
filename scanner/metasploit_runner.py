@@ -1,11 +1,11 @@
 """Metasploit stage — runs AFTER nmap (and Nuclei/ZAP) in the scan
 pipeline, ONLY when the scan asked for it (metasploit_checks=true).
 
-Runner choice (see the compose file):
+Runner choice (recorded 2026-11-28, see the compose file):
 msfrpc is the transport — the scanner container talks MessagePack-RPC
 to an msfrpcd daemon (scanner/metasploit_rpc.py, stdlib-only, no new
 dependency) at METASPLOIT_RPC_URL (default http://metasploit:55553,
-the compose service). There is NO msfconsole fallback:
+the commented-out compose service). There is NO msfconsole fallback:
 running msfconsole would need `docker exec` into the msf container,
 which the scanner deliberately does not have. If the framework does
 not answer, the stage FAILS LOUDLY (scan FAILED) — never silently

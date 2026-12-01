@@ -17,4 +17,17 @@ def write_audit(db: Session, *, action: str, component: str, description: str,
     )
     db.add(row)
     db.commit()
+    # 1.12.0 syslog / SIEM: the audit channel (brief §1.1) — every
+    # audit_logs row fans out after commit. Best-effort only: the
+    # enqueue is swallowed on any failure, so a syslog problem can
+    # never fail the request or task that wrote the audit row. The
+    # hook lives here (not in the callers) so all ~120 call sites
+    # stream without touching any of them.
+    try:
+        from .syslog import dispatch_audit_syslog
+        dispatch_audit_syslog(db, row)
+    except Exception:
+        import logging as _logging
+        _logging.getLogger("mosnic.syslog").warning(
+            "Syslog audit dispatch failed for %s", action, exc_info=True)
     return row

@@ -1,12 +1,15 @@
 """Celery app for MosNIC. Queues: scans (nmap), reports, notifications.
-IMPORTANT: tasks must be imported here so Beat/worker
+IMPORTANT (another service lesson): tasks must be imported here so Beat/worker
 register them — an unregistered periodic task is silently discarded.
 Broker/result backend are Redis; DATABASE_URL is postgresql+psycopg2://."""
 from __future__ import annotations
 
 import os
 import sys
+import logging
 from pathlib import Path
+
+logger = logging.getLogger("mosnic.worker")
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
@@ -45,6 +48,9 @@ celery_app.conf.update(
         "worker.celery_app.check_scheduled_reports": {"queue": "reports"},
         "worker.celery_app.send_scheduled_report": {"queue": "reports"},
         "worker.celery_app.deliver_webhook": {"queue": "notifications"},
+        # 1.12.0 syslog / SIEM: deliveries run on the notifications
+        # queue next to webhook deliveries (brief §4).
+        "worker.celery_app.deliver_syslog": {"queue": "notifications"},
         # Safe upgrades (workstream 1): orchestration runs on the
         # generic worker (reports queue) — it only talks HTTP to the
         # upgrader sidecar, it never runs Docker commands itself.
@@ -60,6 +66,35 @@ celery_app.conf.update(
         # same queue as the nightly orchestrator (reports) — it only
         # talks HTTP to the upgrader, never Docker directly.
         "worker.celery_app.check_msf_image_update": {"queue": "reports"},
+        # 1.10.0 engines: one task per engine, all on the scans queue
+        # (the scanner container holds every engine binary). The
+        # table-engines share one generic task body (worker/tasks.py
+        # run_engine_run); masscan/zmap run on scans-table rows.
+        "worker.celery_app.run_harvester": {"queue": "scans"},
+        "worker.celery_app.run_amass": {"queue": "scans"},
+        "worker.celery_app.run_whatweb": {"queue": "scans"},
+        "worker.celery_app.run_nikto": {"queue": "scans"},
+        "worker.celery_app.run_gobuster": {"queue": "scans"},
+        "worker.celery_app.run_ffuf": {"queue": "scans"},
+        "worker.celery_app.run_snmp": {"queue": "scans"},
+        # 1.14.0 engine pack (table engines, all on the scans queue).
+        "worker.celery_app.run_prowler": {"queue": "scans"},
+        "worker.celery_app.run_massdns": {"queue": "scans"},
+        "worker.celery_app.run_subfinder": {"queue": "scans"},
+        # 1.14.0 credential test (needs the scanner binaries too).
+        "worker.celery_app.test_engine_credential": {"queue": "scans"},
+        "worker.celery_app.run_masscan": {"queue": "scans"},
+        "worker.celery_app.run_zmap": {"queue": "scans"},
+        # 1.10.7 ARP sync: light I/O, must NEVER occupy a scan slot —
+        # routed to the generic worker's `reports` queue (the same
+        # queue as the other orchestration tasks: refresh_vuln_data,
+        # run_upgrade). NOTE on the brief's "default queue" wording
+        # (§5.2): Celery's literal default queue is `celery`, and no
+        # worker in docker-compose listens on it (scanner is -Q
+        # scans, generic worker is -Q reports,notifications), so an
+        # unrouted task would never run. `reports` is the queue that
+        # is both consumed and scan-free; see the coordinator report.
+        "worker.celery_app.sync_arp_tables": {"queue": "reports"},
     },
     task_acks_late=True,
     worker_prefetch_multiplier=1,
@@ -87,8 +122,54 @@ celery_app.conf.update(
             "schedule": crontab(hour=_VULN_UPDATE_HOUR,
                                 minute=_VULN_UPDATE_MINUTE),
         },
+        # ARP sync (1.10.7): every 15 minutes (the default interval;
+        # per-source interval_minutes overrides it, min 5 — the task
+        # itself filters by due_sources). Mirrored in
+        # scheduler/beat_schedule.py — keep both in sync.
+        "sync-arp-tables-every-15-minutes": {
+            "task": "worker.celery_app.sync_arp_tables",
+            "schedule": 900.0,
+        },
     },
 )
 
 # Import tasks so they register on this app (see module docstring).
 from worker import tasks  # noqa: E402,F401
+
+
+# ---------------------------------------------------------------------------
+# 1.10.7 ARP sync beat task (brief §5.2).
+#
+# Defined here (not in worker/tasks.py) because this is the module
+# the beat schedule lives in; the body is one thin call into
+# services/arp_sync. Runs on the generic worker (see the `reports`
+# route above — never the `scans` queue). A sync already running
+# for a source is skipped by run_sync_for_source (it returns the
+# running row instead of creating a second one), so a beat tick
+# overlapping a slow source never queues it twice.
+# ---------------------------------------------------------------------------
+
+@celery_app.task(name="worker.celery_app.sync_arp_tables", bind=True, max_retries=0)
+def sync_arp_tables(self):
+    """Beat calls this every 15 minutes; sync every source whose
+    interval has elapsed (default 15 min, per-source override min
+    5). One source failing never stops the others and never raises
+    out of this task — failures live on the source's run row."""
+    from backend.app.database import SessionLocal
+    from backend.app.services.arp_sync import due_sources, run_sync_for_source
+    db = SessionLocal()
+    try:
+        results = []
+        for source in due_sources(db):
+            try:
+                run = run_sync_for_source(db, source, triggered_by="beat")
+                results.append({"source": source.name, "run_id": str(run.id),
+                                "status": run.status})
+            except Exception as e:  # pragma: no cover — belt and braces
+                logger.warning("ARP sync for source %s failed in beat task: %s",
+                               source.name, e)
+                results.append({"source": source.name, "status": "error",
+                                "error": str(e)[:200]})
+        return {"status": "ok", "runs": results}
+    finally:
+        db.close()

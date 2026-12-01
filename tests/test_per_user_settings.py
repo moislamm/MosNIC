@@ -395,10 +395,12 @@ def test_netbox_per_user_overrides_system_default(client, auth_headers):
         "netbox_token": "OWNTOKEN-A"}, headers=user_a)
     status_a = client.get("/api/v1/netbox/status", headers=user_a).json()
     assert status_a == {"configured": True, "url": "http://10.0.0.9:8000",
-                        "has_token": True, "source": "mine"}, status_a
+                        "has_token": True, "source": "mine",
+                        "lookup_enabled": True}, status_a
     status_b = client.get("/api/v1/netbox/status", headers=user_b).json()
     assert status_b == {"configured": True, "url": "http://192.168.1.17:8000",
-                        "has_token": True, "source": "system_default"}, status_b
+                        "has_token": True, "source": "system_default",
+                        "lookup_enabled": True}, status_b
     # No token anywhere in any response.
     assert "GLOBALTOKEN" not in json.dumps(status_a)
     assert "OWNTOKEN-A" not in json.dumps(status_a)
@@ -416,7 +418,8 @@ def test_netbox_status_unconfigured(client, auth_headers):
     _, junior = _make_user(client, auth_headers, "pus_nbJ", "junior")
     status = client.get("/api/v1/netbox/status", headers=junior).json()
     assert status == {"configured": False, "url": None,
-                      "has_token": False, "source": "none"}, status
+                      "has_token": False, "source": "none",
+                      "lookup_enabled": True}, status
 
 
 # --- Migration 0025 up/down/up on a scratch DB -------------------------------

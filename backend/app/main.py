@@ -81,9 +81,9 @@ async def _rate_limit_handler(request: Request, exc: RateLimitExceeded):
 
 
 from .api.v1 import (  # noqa: E402
-    api_keys, auth, branding, classification, dashboard, devices, exposure, findings, health, inventory_views, logs, my_settings, netbox, notifications, ports, posture,
-    profiles, reports, roles, scheduled_reports, schedules, scans, seed_discovery, settings as settings_router, setup, system,
-    target_presets, timeline, topology, upgrades, users, vuln_updates, watchlist, webhooks,
+    amass, api_keys, arp_sources, auth, branding, classification, dashboard, dashboard_widgets, devices, engine_credentials, engines, exposure, ffuf, findings, gobuster, harvester, health, intel, inventory_columns, inventory_views, logs, masscan, massdns, my_settings, netbox, nikto, notifications, ports, posture,
+    profile, profiles, prowler, reports, roles, scheduled_reports, schedules, scans, search, seed_discovery, settings as settings_router, setup, snmp, subfinder, syslog, system,
+    target_presets, timeline, topology, upgrades, users, vuln_updates, watchlist, webhooks, whatweb, zmap,
 )
 from .websocket import router as ws_router  # noqa: E402
 
@@ -91,12 +91,15 @@ app.include_router(health.router, prefix="/api/v1", tags=["health"])
 app.include_router(setup.router, prefix="/api/v1", tags=["setup"])
 app.include_router(auth.router, prefix="/api/v1", tags=["auth"])
 app.include_router(dashboard.router, prefix="/api/v1", tags=["dashboard"])
+app.include_router(dashboard_widgets.router, prefix="/api/v1", tags=["dashboard"])
+app.include_router(profile.router, prefix="/api/v1", tags=["profile"])
 app.include_router(classification.router, prefix="/api/v1", tags=["classification"])
 app.include_router(scans.router, prefix="/api/v1", tags=["scans"])
 app.include_router(watchlist.router, prefix="/api/v1", tags=["watchlist"])
 app.include_router(findings.router, prefix="/api/v1", tags=["findings"])
 app.include_router(exposure.router, prefix="/api/v1", tags=["exposure"])
 app.include_router(devices.router, prefix="/api/v1", tags=["devices"])
+app.include_router(inventory_columns.router, prefix="/api/v1", tags=["inventory"])
 app.include_router(seed_discovery.router, prefix="/api/v1", tags=["seed-discovery"])
 app.include_router(inventory_views.router, prefix="/api/v1", tags=["inventory-views"])
 app.include_router(posture.router, prefix="/api/v1", tags=["posture"])
@@ -110,6 +113,7 @@ app.include_router(branding.router, prefix="/api/v1", tags=["branding"])
 app.include_router(scheduled_reports.router, prefix="/api/v1", tags=["scheduled_reports"])
 app.include_router(api_keys.router, prefix="/api/v1", tags=["api_keys"])
 app.include_router(webhooks.router, prefix="/api/v1", tags=["webhooks"])
+app.include_router(syslog.router, prefix="/api/v1", tags=["syslog"])
 app.include_router(users.router, prefix="/api/v1", tags=["users"])
 app.include_router(roles.router, prefix="/api/v1", tags=["roles"])
 app.include_router(logs.router, prefix="/api/v1", tags=["logs"])
@@ -121,6 +125,29 @@ app.include_router(notifications.router, prefix="/api/v1", tags=["notifications"
 app.include_router(netbox.router, prefix="/api/v1", tags=["netbox"])
 app.include_router(my_settings.router, prefix="/api/v1", tags=["my_settings"])
 app.include_router(timeline.router, prefix="/api/v1", tags=["timeline"])
+# 1.10.0 engines: seven table-engines + two scan-table engines.
+# 1.14.0 engine pack: prowler, massdns, subfinder (table engines) +
+# the engine registry endpoint + the credentials vault.
+app.include_router(engines.router, prefix="/api/v1", tags=["engines"])
+app.include_router(engine_credentials.router, prefix="/api/v1", tags=["engine-credentials"])
+app.include_router(harvester.router, prefix="/api/v1", tags=["harvester"])
+app.include_router(amass.router, prefix="/api/v1", tags=["amass"])
+app.include_router(whatweb.router, prefix="/api/v1", tags=["whatweb"])
+app.include_router(nikto.router, prefix="/api/v1", tags=["nikto"])
+app.include_router(gobuster.router, prefix="/api/v1", tags=["gobuster"])
+app.include_router(ffuf.router, prefix="/api/v1", tags=["ffuf"])
+app.include_router(snmp.router, prefix="/api/v1", tags=["snmp"])
+app.include_router(prowler.router, prefix="/api/v1", tags=["prowler"])
+app.include_router(massdns.router, prefix="/api/v1", tags=["massdns"])
+app.include_router(subfinder.router, prefix="/api/v1", tags=["subfinder"])
+app.include_router(masscan.router, prefix="/api/v1", tags=["masscan"])
+app.include_router(zmap.router, prefix="/api/v1", tags=["zmap"])
+# 1.10.7 ARP sync.
+app.include_router(arp_sources.router, prefix="/api/v1", tags=["arp-sources"])
+# 1.17.0 global search.
+app.include_router(search.router, prefix="/api/v1", tags=["search"])
+# 1.17.9 WHOIS + DNS info.
+app.include_router(intel.router, prefix="/api/v1", tags=["intel"])
 app.include_router(ws_router, tags=["websocket"])
 
 

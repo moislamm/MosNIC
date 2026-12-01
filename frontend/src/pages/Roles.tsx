@@ -59,9 +59,23 @@ export default function Roles() {
       .catch((e) => setError(getErrorMessage(e)))
       .finally(() => setLoading(false))
     api
-      .get<PermissionCatalogueGroup[]>('/roles/permissions')
+      .get<{ groups: PermissionCatalogueGroup[]; all_permissions?: string[] }>('/roles/permissions')
       .then((d) => {
-        setCatalogue(sortGroups(asArray<PermissionCatalogueGroup>(d)))
+        // 1.10.6: the endpoint returns {groups, all_permissions} — NOT
+        // a bare array. Reading it through asArray() (which only
+        // unwraps {items}/{results}/{data}) returned [] on success, so
+        // a successful fetch overwrote the fallback catalogue with
+        // nothing and the New Role modal showed no permissions at all
+        // (found live 2026-11-29: "Blank — no permissions" → empty
+        // list). Read d.groups when present; asArray is only a
+        // safety net for an unexpected shape. Do NOT "fix" this by
+        // teaching asArray about {groups} — it is generic and other
+        // endpoints may return {groups} meaning something else.
+        const raw = (d as unknown as { groups?: unknown }).groups
+        const list = Array.isArray(raw)
+          ? (raw as PermissionCatalogueGroup[])
+          : asArray<PermissionCatalogueGroup>(d)
+        setCatalogue(sortGroups(list))
         setCatalogueLive(true)
       })
       .catch(() => {

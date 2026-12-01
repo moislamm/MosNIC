@@ -24,7 +24,7 @@ scan; MosNIC is a defensive tool for your own networks.
 - All `/api/v1/*` routes require a JWT (`Authorization: Bearer …`);
   unauthenticated requests get `401`.
 - Roles: **junior**, **senior**, **manager** and **superadmin**
-  (36 permission keys; roles are customisable in the UI, and
+  (128 permission keys; roles are customisable in the UI, and
   custom roles can be created). The admin created in the setup
   wizard is a superadmin.
 - The first admin is created only through the setup wizard

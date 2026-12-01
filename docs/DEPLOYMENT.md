@@ -24,7 +24,7 @@ MosNIC deliberately avoids the common host ports (80, 443, 3000,
 | Service  | Host port | Container port | Reachable from |
 |----------|-----------|----------------|----------------|
 | nginx HTTP  | **8080** | 80  | LAN — the web UI |
-| nginx HTTPS | **8443** | 443 | LAN (once certs exist) |
+| nginx HTTPS | **8443** | 443 | LAN |
 | backend  | 8001 | 8000 | localhost / direct API access |
 | frontend | 3001 | 80   | localhost / direct access |
 | postgres | 5433 | 5432 | localhost (`psql`) |
@@ -189,14 +189,21 @@ rollback support — see `UPGRADER_CONTRACT.md`.
 
 ## 11. HTTPS
 
-HTTP on :8080 is fine for a LAN-only tool, but for anything
-exposed beyond the LAN, enable TLS:
+HTTPS on :8443 works out of the box: `install.sh` generates a
+self-signed certificate (`nginx/certs/fullchain.pem` +
+`privkey.pem`, CN `mosnic.local`, valid 10 years) on first run,
+and the HTTPS server block in `nginx/default.conf` is already
+enabled. The browser warns about the self-signed certificate on
+first visit — trust it once (Firefox: Advanced → Accept the Risk
+and Continue). There is deliberately no redirect from HTTP to
+HTTPS and no HSTS header, so plain HTTP on :8080 keeps working.
 
-1. Place a certificate + key in `nginx/certs/` as
-   `fullchain.pem` / `privkey.pem` (self-signed for testing:
-   see the commented template in `nginx/default.conf`; production:
-   Let's Encrypt / certbot).
-2. Uncomment the certs volume in `docker-compose.yml` and the
-   HTTPS server block in `nginx/default.conf`.
-3. `docker compose up -d --force-recreate nginx`
-4. UI moves to **https://&lt;your-server&gt;:8443/**.
+To use your own certificate instead (for example Let's Encrypt /
+certbot), replace the two files in `nginx/certs/` and recreate
+nginx:
+
+```bash
+docker compose up -d --force-recreate nginx
+```
+
+The UI is then at **https://&lt;your-server&gt;:8443/**.

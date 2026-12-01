@@ -845,6 +845,74 @@ def warm_cve_cache(db, *, api_key: str | None = None) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 1.14.0 engine version checks (Prowler / massdns / subfinder).
+#
+# The three engines are pinned in the scanner image, so a newer
+# release never upgrades in place — the check only REPORTS it (the
+# Updates row goes update_available with the note "arrives on the
+# next scanner-image rebuild — no in-place upgrade"). One HTTP GET
+# per engine (PyPI for Prowler, GitHub releases API for the other
+# two), 10 s timeout each; a failure is recorded as failed with the
+# error, never a 500, never blocking the other steps. The results
+# land in the last-run blob under "engine_versions" and _data_sources
+# renders them into the per-engine rows.
+# ---------------------------------------------------------------------------
+
+_ENGINE_VERSION_SOURCES = (
+    # (slug, label, kind, url, json path to the version string)
+    ("prowler", "Prowler", "pypi",
+     "https://pypi.org/pypi/prowler/json", ("info", "version")),
+    ("massdns", "massdns", "github",
+     "https://api.github.com/repos/blechschmidt/massdns/releases/latest",
+     ("tag_name",)),
+    ("subfinder", "subfinder", "github",
+     "https://api.github.com/repos/projectdiscovery/subfinder/releases/latest",
+     ("tag_name",)),
+)
+
+
+def _fetch_json(url: str, timeout: int = 10) -> dict:
+    """One JSON GET with a short timeout (urllib — no new deps).
+    GitHub's unauthenticated limit is 60/hr per IP; the nightly run
+    + a manual press stay far under it."""
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "MosNIC/1.14.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def check_engine_versions(installed: dict[str, str] | None = None) -> dict:
+    """Check the newest published version for each 1.14.0 engine.
+    `installed` maps slug -> installed version (the Dockerfile pins
+    when a run has not recorded one yet). Returns
+    {slug: {installed, newest, update_available, checked_at, error}}."""
+    from backend.app.engines import ENGINE_SPECS
+    installed = installed or {}
+    out: dict[str, dict] = {}
+    for slug, label, kind, url, path in _ENGINE_VERSION_SOURCES:
+        pinned = str(ENGINE_SPECS.get(slug, {}).get("version") or "")
+        current = str(installed.get(slug) or pinned)
+        entry = {"installed": current, "newest": None,
+                 "update_available": False, "checked_at": _now_iso(),
+                 "error": None}
+        try:
+            payload = _fetch_json(url)
+            newest = payload
+            for key in path:
+                newest = newest[key]
+            newest = str(newest).lstrip("v").strip()
+            entry["newest"] = newest
+            cur_ver = _parse_version_tuple(current)
+            new_ver = _parse_version_tuple(newest)
+            entry["update_available"] = bool(
+                cur_ver is not None and new_ver is not None and new_ver > cur_ver)
+        except Exception as e:
+            entry["error"] = str(e)[:300]
+        out[slug] = entry
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Orchestrator (runs on the generic worker, reports queue)
 # ---------------------------------------------------------------------------
 
@@ -860,6 +928,21 @@ def run_refresh(db, *, trigger: str, username: str | None = None) -> dict:
                      "status": "failed", "error": None,
                      "nuclei": None, "metasploit": None,
                      "cve_cache": None, "kev": None}
+    # Carry the engines blob forward: record_engine_version writes
+    # per-engine version facts into the same LAST_RUN_KEY blob, and
+    # _finish below overwrites it wholesale — without this, every
+    # nightly refresh would wipe the engine rows (and step (d) below
+    # would never see an installed version). Pre-existing wart,
+    # fixed here because step (d) depends on it.
+    try:
+        _prev_raw = get_setting(db, LAST_RUN_KEY)
+        _prev = json.loads(_prev_raw) if _prev_raw else {}
+        if isinstance(_prev, dict) and isinstance(_prev.get("engines"), dict):
+            summary["engines"] = _prev["engines"]
+        if isinstance(_prev, dict) and isinstance(_prev.get("engine_versions"), dict):
+            summary["engine_versions"] = _prev["engine_versions"]
+    except Exception:
+        pass
 
     def _finish(status: str, error: str | None = None) -> dict:
         summary["status"] = status
@@ -950,6 +1033,22 @@ def run_refresh(db, *, trigger: str, username: str | None = None) -> dict:
     # (c) CVE cache warming (NVD, rate-limited).
     summary["cve_cache"] = warm_cve_cache(db, api_key=nvd_api_key(db))
     _stamp_completed(summary["cve_cache"])
+
+    # (d) 1.14.0 engine version checks (Prowler PyPI, massdns +
+    # subfinder GitHub releases). Report-only — a newer release
+    # arrives on the next scanner-image rebuild, never in place.
+    # Installed versions come from the engines blob (recorded by
+    # each run) with the Dockerfile pin as fallback.
+    try:
+        _engines_blob = summary.get("engines") or {}
+        _installed = {slug: (rec or {}).get("version")
+                      for slug, rec in _engines_blob.items()
+                      if isinstance(rec, dict) and (rec or {}).get("version")}
+        summary["engine_versions"] = check_engine_versions(_installed)
+    except Exception as e:
+        logger.warning("Engine version checks failed: %s", e)
+        summary["engine_versions"] = {"status": "failed",
+                                      "error": str(e)[:300]}
 
     step_statuses = [
         (summary.get("nuclei") or {}).get("status"),
@@ -1237,6 +1336,58 @@ def _data_sources(last_run: dict | None,
     rows.append(_source_row(
         "zap", "ZAP rules / add-ons", zap_img.get("created"),
         zap_detail, zap_status, zap_note))
+
+    # --- 1.10.0 engines --------------------------------------------
+    # One row per engine, rendered from the vuln_updates last-run
+    # blob's "engines" dict (written by scanner/engine_common
+    # record_engine_version at the end of each run). Versions change
+    # only on scanner image rebuild, like the NSE row — there is no
+    # nightly refresh job for these engines in v1.
+    engines_blob = run.get("engines")
+    if not isinstance(engines_blob, dict):
+        engines_blob = {}
+    try:
+        from backend.app.engines import ENGINE_SPECS
+        _engine_specs = [(slug, ENGINE_SPECS[slug]["label"],
+                          ENGINE_SPECS[slug]["version"],
+                          ENGINE_SPECS[slug]["note"])
+                         for slug in ENGINE_SPECS]
+    except Exception:
+        _engine_specs = []
+    for _slug, _label, _pinned, _note in _engine_specs:
+        _rec = engines_blob.get(_slug)
+        if not isinstance(_rec, dict):
+            _rec = {}
+        _version = _rec.get("version") or _pinned
+        _detail = _rec.get("detail") or _version or "—"
+        if _rec:
+            _e_status = _rec.get("status") or "current"
+            _e_note = _rec.get("error") or _note
+            _e_last = _rec.get("last_run")
+        else:
+            _e_status = "never_run"
+            _e_note = (f"No {_label} run yet — enable it in Settings and "
+                       f"run it from its page. {_note}")
+            _e_last = None
+        # 1.14.0 newest-version check (nightly step (d)): a newer
+        # release means update_available — it arrives on the next
+        # scanner-image rebuild, never in place.
+        _ver_checks = run.get("engine_versions")
+        if isinstance(_ver_checks, dict):
+            _vc = _ver_checks.get(_slug)
+            if isinstance(_vc, dict):
+                if _vc.get("update_available") is True:
+                    _e_status = "update_available"
+                    _e_note = (f"Newer {_label} published: {_vc.get('newest')} "
+                               f"(installed {_vc.get('installed') or _version}) — "
+                               "arrives on the next scanner-image rebuild — "
+                               "no in-place upgrade.")
+                elif _vc.get("error") and _e_status == "never_run":
+                    _e_note += (f" (Newest-version check failed: "
+                                f"{_vc.get('error')})")
+        rows.append(_source_row(
+            _slug, _label, _e_last, _detail, _e_status, _e_note,
+            error=_rec.get("error") if _e_status == "failed" else None))
 
     # --- MosNIC app itself (for reference) -------------------------
     try:

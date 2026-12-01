@@ -19,12 +19,64 @@ pretending otherwise.
 > MosNIC is a defensive tool for your own infrastructure. See
 > [Security](#security) and [docs/SECURITY.md](docs/SECURITY.md).
 
+> Current version: **1.17.17**.
+
+## Screenshots
+
+All screenshots below were taken against **demo data** — fake hosts on
+the documentation IP range `203.0.113.0/24` with `*.corp.example`
+hostnames, a fake admin account, and public CVE findings. No real
+network, device, or person is shown.
+
+### Dashboard
+
+![Dashboard](docs/screenshots/dashboard.png)
+
+Customisable dashboard with one tab per engine, KPIs, a network
+posture score, vulnerability summary, and charts.
+
+### Inventory
+
+![Inventory](docs/screenshots/inventory.png)
+
+Discovered hosts and devices — 23 selectable columns, asset classes,
+and a per-device posture score.
+
+### Reports
+
+![Reports](docs/screenshots/reports.png)
+
+Generate and download network reports (PDF/CSV).
+
+![Report detail](docs/screenshots/report-detail.png)
+
+A vulnerability report with charts: findings by severity and by host,
+with CVSS scores and CVE links.
+
+### Vulnerabilities
+
+![Vulnerabilities](docs/screenshots/vulnerabilities.png)
+
+Findings from Nuclei, ZAP and Metasploit across all scans, with
+severity counts and per-host breakdowns.
+
+### Engine page — Nikto
+
+![Nikto engine page](docs/screenshots/engine-nikto.png)
+
+Each engine has its own page in plain language, with a run form and
+run history.
+
+A small sample findings export (same demo data) is in
+[docs/samples/demo-findings.csv](docs/samples/demo-findings.csv).
+
 ## Features
 
 - **Network discovery & inventory** — every host found, with IPs,
   MAC addresses, OS guesses, open ports and services, first/last
   seen. Grouped and paginated inventory that stays usable with
-  thousands of hosts.
+  thousands of hosts, with 23 selectable columns you can show,
+  hide and reorder.
 - **Port & service explorer** — server-side search, filter and sort
   across all discovered ports, plus a summary grouped by port.
 - **Interactive topology** — subnets and hosts as a graph you can
@@ -36,6 +88,11 @@ pretending otherwise.
   checks against common services. Findings carry CVSS scores and
   bands (from the NVD, cached) with clickable NVD links, affected
   software in plain words, and mitigations.
+- **More engines** — twelve more, all plain-language staged
+  like the rest: theHarvester, Amass, WhatWeb, Nikto, Gobuster,
+  ffuf, SNMP, ZMap and Masscan (1.10.0), plus Prowler (cloud
+  security checks), massdns and subfinder (1.14.0) for
+  subdomain/DNS discovery.
 - **Posture scoring** — a per-device and per-network score from
   findings, open ports and exposures, so the riskiest hosts sort
   to the top.
@@ -49,7 +106,21 @@ pretending otherwise.
   IDs by design; Junior is full detail with one CSV row per
   finding/port). Reports can be customised by type, scope, tier,
   sections and severity filter, and scheduled for emailed
-  delivery.
+  delivery. Senior and Executive reports include charts
+  (findings by severity, open ports, posture distribution);
+  Executive stays within 1–2 pages.
+- **Dashboard, your way** — a customisable dashboard (drag
+  widgets, add/remove, per-widget settings) with one tab per
+  engine plus a Global tab, and badges showing what changed
+  since your last visit.
+- **Global search** — one search box across devices, scans,
+  findings, ports and reports.
+- **WHOIS & DNS intel** — public IPs and domains get WHOIS and
+  DNS records (A/AAAA/MX/NS/TXT) in the host detail view.
+- **ARP sync** — the ARP table is pulled from the firewall on a
+  schedule (or on demand), so new neighbours appear in the
+  inventory without a scan; sync runs are listed with per-run
+  counts, and old runs are pruned automatically.
 - **Scheduled scans & scan profiles** — recurring scans via Celery
   beat, 8 built-in scan profiles, saved target presets, and a
   watchlist of external targets to keep an eye on.
@@ -59,7 +130,7 @@ pretending otherwise.
   every resolved address is still subject to the scope rules in
   [Security](#security).
 - **Roles & access control** — four built-in roles
-  (junior / senior / manager / superadmin) with 36 granular
+  (junior / senior / manager / superadmin) with 128 granular
   permissions, plus custom roles you can create, clone and edit.
   Role changes apply immediately. A denied action tells you
   exactly which permission is missing.
@@ -121,7 +192,10 @@ re-running it is safe; generates `SECRET_KEY`, `ZAP_API_KEY`,
 `METASPLOIT_RPC_PASSWORD` and `POSTGRES_PASSWORD` with
 `openssl rand -hex 32` wherever `.env` still holds a placeholder,
 and keeps `DATABASE_URL` in sync with the generated database
-password; detects the host `docker` group id (`DOCKER_GROUP_ID`);
+password; generates a self-signed TLS certificate
+(`nginx/certs/fullchain.pem` + `privkey.pem`, CN `mosnic.local`)
+if none exists, so HTTPS on :8443 works on first boot (an existing
+pair is never overwritten); detects the host `docker` group id (`DOCKER_GROUP_ID`);
 warns about any MosNIC port already in use; validates the compose
 file, builds and starts the stack, waits for postgres + backend to
 report healthy, and prints the URLs.
@@ -251,11 +325,15 @@ where both exist.
   to this project's containers) for the Health page. ZAP and
   Metasploit RPC are reachable only inside the Docker network,
   authenticated by generated secrets.
-- **TLS.** HTTP on :8080 is the default. Place a certificate +
-  key in `nginx/certs/` as `fullchain.pem` / `privkey.pem`,
-  uncomment the certs volume in `docker-compose.yml` and the
-  HTTPS server block in `nginx/default.conf`, and recreate nginx
-  — the UI moves to `https://<your-server>:8443/`.
+- **TLS.** HTTP on :8080 is the default. HTTPS on :8443 is live
+  out of the box: `install.sh` generates a self-signed
+  certificate (`nginx/certs/fullchain.pem` + `privkey.pem`, CN
+  `mosnic.local`) on first run, and the HTTPS server block in
+  `nginx/default.conf` is already enabled — trust it once in the
+  browser (the certificate is self-signed, so the browser warns
+  on first visit). Replace the pair in `nginx/certs/` with your
+  own certificate any time; there is deliberately no redirect
+  from HTTP to HTTPS and no HSTS header.
 - **Audit.** Scan starts/stops, logins and admin actions are
   recorded in the backend audit log (`GET /api/v1/logs`).
   Container logs are the fallback audit trail

@@ -91,9 +91,10 @@ def test_status_not_configured(client, auth_headers):
     r = client.get("/api/v1/netbox/status", headers=auth_headers)
     assert r.status_code == 200
     # "source" is new with per-user NetBox (0025): nothing configured
-    # anywhere for this caller.
+    # anywhere for this caller. "lookup_enabled" is the IPAM lookup
+    # kill-switch (1.11.0): default on.
     assert r.json() == {"configured": False, "url": None, "has_token": False,
-                        "source": "none"}
+                        "source": "none", "lookup_enabled": True}
 
 
 def test_settings_masks_token(client, auth_headers, configure_netbox):
@@ -112,7 +113,7 @@ def test_status_configured_hides_token(client, auth_headers, configure_netbox):
     # The admin configured NetBox globally, not per-user, so the
     # status reports the system default as its source (0025).
     assert body == {"configured": True, "url": BASE_URL, "has_token": True,
-                    "source": "system_default"}
+                    "source": "system_default", "lookup_enabled": True}
     assert TOKEN not in r.text
 
 
