@@ -1415,7 +1415,7 @@ const PAGE_GUIDES_2: GuideEntry[] = [
       ),
       s(
         'What it needs',
-        'Sources sending syslog to MosNIC. Add a source on the Sources tab (name, kind, sender, protocol) and point the device at MosNIC. The receiver listens on port 514 inside the container, published as 5514 on the host — a sender must target 192.168.1.23:5514, not 514. Nothing is collected until a source is sending.',
+        'Sources sending syslog to MosNIC. Add a source on the Sources tab (name, kind, sender, protocol) and point the device at MosNIC. The receiver listens on port 514 inside the container, published as 5514 on the host — a sender must target this host on port 5514, not 514. Nothing is collected until a source is sending.',
       ),
       s(
         'How to run it',
@@ -1427,7 +1427,7 @@ const PAGE_GUIDES_2: GuideEntry[] = [
       ),
       s(
         'Common problems',
-        '“Nothing is being collected right now” means no source is sending. Check the device points at 192.168.1.23:5514, and that the source exists on the Sources tab.',
+        '“Nothing is being collected right now” means no source is sending. Check the device points at this host on port 5514, and that the source exists on the Sources tab.',
         'A source IP with no device is listed as an unknown source until its ownership is decided on the Reviews tab. Use “Resolve” to match it.',
         'Raw messages are gone after a day by design. Only the per-minute rollups remain — that is the retention rule, not data loss.',
       ),

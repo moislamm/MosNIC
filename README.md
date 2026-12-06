@@ -454,7 +454,7 @@ committed. The important variables:
 | `BACKEND_PORT` / `FRONTEND_PORT` | `8001` / `3001` | |
 | `HTTP_PORT` / `HTTPS_PORT` | `8080` / `8443` | |
 | `HOST_LAN_IP` | `0.0.0.0` | Address the syslog receiver binds to (5514/6514). The default listens on all interfaces; set it to the host's LAN address to restrict the receiver to the LAN |
-| `MAX_SCAN_HOSTS` | `1024` | Expanded host-count cap per scan (CIDR/ranges are expanded and de-duplicated before counting) |
+| `MAX_SCAN_HOSTS` | `1024` | Expanded host-count cap per scan (CIDR/ranges are expanded and de-duplicated before counting). Note: compose does not pass this into the containers — in the compose deployment the cap is the Settings `max_scan_hosts` value |
 | `MAX_CONCURRENT_SCANS` | `3` | Also the scanner Celery concurrency; the backend returns `429` beyond it |
 | `DOCKER_GROUP_ID` | (detected) | Host `docker` group id; written by `install.sh` |
 | `NUCLEI_UPDATE_TEMPLATES` | `true` | Set `false` for fully offline operation |
@@ -465,7 +465,7 @@ committed. The important variables:
 | `METASPLOIT_RPC_USER` | `msf` | |
 | `MSF_IMAGE_TAG` | `6.5.13` | Pinned Metasploit image tag; the nightly updater checks Docker Hub and updates this pin via the upgrader when a newer tag is published |
 | `VULN_UPDATE_HOUR` / `VULN_UPDATE_MINUTE` | `3` / `0` | Nightly vulnerability-data updater run time (scheduler restart required to change) |
-| `CONFIG_DRIFT_HOUR` / `CONFIG_DRIFT_MINUTE` | `3` / `30` | Nightly config-drift collection run time |
+| `CONFIG_DRIFT_HOUR` / `CONFIG_DRIFT_MINUTE` | `3` / `30` | Nightly config-drift collection run time. Note: compose does not pass these into the containers, so collection stays at 03:30 in the compose deployment |
 | `NVD_API_KEY` | (empty) | Optional; authenticated NVD allows 50 req/30 s vs 5 req/30 s unauthenticated. The `nvd_api_key` row in Settings wins over this when set |
 | `GITHUB_TOKEN` | (empty) | Optional; lets `nuclei -update-templates` use authenticated GitHub API calls (5,000/hr instead of 60/hr) |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASSWORD` / `SMTP_USE_TLS` / `SMTP_FROM` | `smtp.example.com` / `587` / … | Optional alert channel. SMTP can also be configured in Settings (the settings-table row wins over env). Set a real SMTP host before expecting any email to send |

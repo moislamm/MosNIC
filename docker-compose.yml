@@ -573,9 +573,9 @@ services:
       frontend:
         condition: service_started
     ports:
-      # Deliberately NOT 80/443 — another service already owns those on
-      # this host. MosNIC lives at http://192.168.1.23:8080/ and
-      # https://192.168.1.23:8443/ (1.17.6, self-signed).
+      # Deliberately NOT 80/443, so MosNIC can share a host with
+      # other services: http://<host>:8080/ and
+      # https://<host>:8443/ (self-signed by default).
       - "${HTTP_PORT:-8080}:80"
       - "${HTTPS_PORT:-8443}:443"
     volumes:
