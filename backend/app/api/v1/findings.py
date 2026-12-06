@@ -27,6 +27,10 @@ from ...services.bulk import (BULK_MAX, describe_filter, describe_ids,
 from ...services.classification import devices_matching
 from ...services.cvss import enrich_finding
 from ...services.dashboard_widgets import parse_range_params
+from ...services.owner_scope import (apply_findings_scope,
+                                     is_superadmin,
+                                     require_finding_visible,
+                                     require_visible)
 
 router = APIRouter()
 
@@ -72,7 +76,11 @@ def _has_cve_condition():
 
 def _apply_filters(q, scan_id=None, device_id=None, severity=None, search=None,
                    source=None, host=None, has_cve=None, cve=None,
-                   asset_class=None, tag=None, db=None):
+                   asset_class=None, tag=None, db=None, user=None):
+    """The list/export/summary filter set, plus the per-user scope
+    (1.21.0, D3): when `user` is given, findings follow their owning
+    scan — a non-superadmin sees only findings from their own scans
+    plus unattributed ones (scan_id NULL)."""
     if scan_id:
         q = q.filter(VulnerabilityFinding.scan_id == scan_id)
     if device_id:
@@ -122,6 +130,8 @@ def _apply_filters(q, scan_id=None, device_id=None, severity=None, search=None,
             VulnerabilityFinding.host.ilike(like),
             VulnerabilityFinding.matched_at.ilike(like),
         ))
+    if user is not None:
+        q = apply_findings_scope(q, db, user)
     return q
 
 
@@ -148,10 +158,13 @@ def list_findings(response: Response,
                   archived: bool = Query(False, description="True lists only archived findings; default lists only non-archived"),
                   from_: str | None = Query(None, alias="from", description="Only findings created at or after this ISO 8601 UTC time"),
                   to: str | None = Query(None, description="Only findings created before this ISO 8601 UTC time"),
+                  owner: str | None = Query(None, description="Superadmin only: a user id, or 'mine' for the caller's own scans' findings plus unattributed ones. Ignored for anyone else"),
                   skip: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=500),
                   db: Session = Depends(get_db), user: User = Depends(require_permission("findings.view"))):
     """List findings, newest first. Total matching count (ignoring
-    skip/limit) is in the X-Total-Count header, like /scans."""
+    skip/limit) is in the X-Total-Count header, like /scans.
+    Per-user visibility (1.21.0, D3): a non-superadmin sees only
+    findings from their own scans plus unattributed ones."""
     try:
         range_from, range_to = parse_range_params(from_, to)
     except ValueError as e:
@@ -159,7 +172,26 @@ def list_findings(response: Response,
     q = _apply_filters(db.query(VulnerabilityFinding).filter(VulnerabilityFinding.archived == archived),
                        scan_id, device_id, severity, search, source=source,
                        host=host, has_cve=has_cve, cve=cve,
-                       asset_class=asset_class, tag=tag, db=db)
+                       asset_class=asset_class, tag=tag, db=db, user=user)
+    if owner and is_superadmin(db, user):
+        # Owner filter (D4, findings flavour): narrow to findings
+        # whose OWNING scan was created by that user. "mine" is the
+        # caller's own scans' findings plus unattributed ones (which
+        # are visible to everyone anyway).
+        from sqlalchemy import select
+        if owner == "mine":
+            q = q.filter(or_(
+                VulnerabilityFinding.scan_id.is_(None),
+                VulnerabilityFinding.scan_id.in_(
+                    select(Scan.id).where(Scan.created_by == user.id))))
+        else:
+            try:
+                oid = uuid.UUID(owner)
+            except ValueError:
+                raise HTTPException(status_code=400,
+                                    detail="owner must be a user id or 'mine'")
+            q = q.filter(VulnerabilityFinding.scan_id.in_(
+                select(Scan.id).where(Scan.created_by == oid)))
     if range_from is not None:
         q = q.filter(VulnerabilityFinding.created_at >= range_from)
     if range_to is not None:
@@ -179,16 +211,26 @@ def export_findings(scan_id: uuid.UUID | None = None,
                     asset_class: str | None = Query(None, description="Filter to findings on devices in this asset class (name or id)"),
                     tag: str | None = Query(None, description="Filter to findings on devices carrying this tag"),
                     archived: bool = Query(False, description="True exports only archived findings; default exports only non-archived"),
+                    from_: str | None = Query(None, alias="from", description="Only findings created at or after this ISO 8601 UTC time"),
+                    to: str | None = Query(None, description="Only findings created before this ISO 8601 UTC time"),
                     db: Session = Depends(get_db), user: User = Depends(require_permission("findings.view"))):
     """Export the Vulnerabilities list as CSV — exactly the rows the
     caller's current filters match (1.10.6). Same filter params and
     validation as GET /findings, but NO pagination: every matching row
     is in the file, newest first. The Vulnerabilities page's Export
     button sends the same query it lists with, minus skip/limit."""
+    try:
+        range_from, range_to = parse_range_params(from_, to)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     q = _apply_filters(db.query(VulnerabilityFinding).filter(VulnerabilityFinding.archived == archived),
                        scan_id, device_id, severity, search, source=source,
                        host=host, has_cve=has_cve, cve=cve,
-                       asset_class=asset_class, tag=tag, db=db)
+                       asset_class=asset_class, tag=tag, db=db, user=user)
+    if range_from is not None:
+        q = q.filter(VulnerabilityFinding.created_at >= range_from)
+    if range_to is not None:
+        q = q.filter(VulnerabilityFinding.created_at < range_to)
     rows = q.order_by(VulnerabilityFinding.created_at.desc()).all()
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=["host", "port", "protocol", "severity",
@@ -225,11 +267,11 @@ _FINDING_FILTER_KEYS = {"scan_id", "device_id", "severity", "source",
                         "search", "archived"}
 
 
-def _filter_findings_query(db: Session, filt: dict):
+def _filter_findings_query(db: Session, filt: dict, user: User):
     """Apply a bulk filter dict to the findings query, with the same
     validation as GET /findings (bad severity -> 400, bad source ->
     422, bad UUID -> 400). Archived defaults to False, matching the
-    list endpoint."""
+    list endpoint. Owner-scoped (1.21.0, D3)."""
     archived = filt.get("archived", False)
     if not isinstance(archived, bool):
         raise HTTPException(status_code=400, detail="filter.archived must be true or false")
@@ -244,7 +286,7 @@ def _filter_findings_query(db: Session, filt: dict):
     return _apply_filters(
         db.query(VulnerabilityFinding).filter(VulnerabilityFinding.archived == archived),
         scan_id=scan_id, device_id=device_id, severity=filt.get("severity"),
-        search=filt.get("search"), source=filt.get("source"))
+        search=filt.get("search"), source=filt.get("source"), db=db, user=user)
 
 
 @router.post("/findings/bulk-archive")
@@ -254,7 +296,7 @@ def bulk_archive_findings(payload: BulkActionIn, request: Request, db: Session =
     if mode == "noop":
         return {"archived": 0, "ids": [], "skipped": []}
     if mode == "filter":
-        q = _filter_findings_query(db, filt)
+        q = _filter_findings_query(db, filt, user)
         total = q.count()
         if total > BULK_MAX:
             raise HTTPException(status_code=400,
@@ -278,6 +320,12 @@ def bulk_archive_findings(payload: BulkActionIn, request: Request, db: Session =
         if not f:
             skipped.append({"id": str(fid), "reason": "not found"})
             continue
+        # 1.21.0: a finding from another user's scan is "not found".
+        try:
+            require_finding_visible(db, f, user, detail="Finding not found")
+        except HTTPException:
+            skipped.append({"id": str(fid), "reason": "not found"})
+            continue
         f.archived = True
         f.archived_at = datetime.utcnow()
         done.append(str(fid))
@@ -298,7 +346,7 @@ def bulk_delete_findings(payload: BulkActionIn, request: Request, db: Session = 
     if mode == "noop":
         return {"deleted": 0, "ids": [], "skipped": []}
     if mode == "filter":
-        q = _filter_findings_query(db, filt)
+        q = _filter_findings_query(db, filt, user)
         total = q.count()
         if total > BULK_MAX:
             raise HTTPException(status_code=400,
@@ -335,8 +383,11 @@ def bulk_delete_findings(payload: BulkActionIn, request: Request, db: Session = 
 def purge_findings(payload: FindingPurgeIn, request: Request, db: Session = Depends(get_db),
                    user: User = Depends(require_permission("purge.run"))):
     """Permanently delete findings matching the filters. No filters
-    deletes everything — the UI gates this with typed confirmation."""
-    q = db.query(VulnerabilityFinding)
+    deletes everything — the UI gates this with typed confirmation.
+    Owner-scoped (1.21.0, D3): a purge acts only on findings from
+    the caller's own scans plus unattributed ones (a superadmin's
+    purge is unaffected)."""
+    q = apply_findings_scope(db.query(VulnerabilityFinding), db, user)
     if payload.archived_only:
         q = q.filter(VulnerabilityFinding.archived == True)  # noqa: E712
     if payload.older_than_days is not None:
@@ -362,8 +413,7 @@ def purge_findings(payload: FindingPurgeIn, request: Request, db: Session = Depe
 def archive_finding(finding_id: uuid.UUID, request: Request, db: Session = Depends(get_db),
                     user: User = Depends(require_permission("vuln.run"))):
     f = db.query(VulnerabilityFinding).filter(VulnerabilityFinding.id == finding_id).first()
-    if not f:
-        raise HTTPException(status_code=404, detail="Finding not found")
+    require_finding_visible(db, f, user, detail="Finding not found")
     f.archived = True
     f.archived_at = datetime.utcnow()
     db.commit()
@@ -377,8 +427,7 @@ def archive_finding(finding_id: uuid.UUID, request: Request, db: Session = Depen
 def restore_finding(finding_id: uuid.UUID, request: Request, db: Session = Depends(get_db),
                     user: User = Depends(require_permission("vuln.run"))):
     f = db.query(VulnerabilityFinding).filter(VulnerabilityFinding.id == finding_id).first()
-    if not f:
-        raise HTTPException(status_code=404, detail="Finding not found")
+    require_finding_visible(db, f, user, detail="Finding not found")
     f.archived = False
     f.archived_at = None
     db.commit()
@@ -392,8 +441,7 @@ def restore_finding(finding_id: uuid.UUID, request: Request, db: Session = Depen
 def delete_finding(finding_id: uuid.UUID, request: Request, db: Session = Depends(get_db),
                    user: User = Depends(require_permission("vuln.run"))):
     f = db.query(VulnerabilityFinding).filter(VulnerabilityFinding.id == finding_id).first()
-    if not f:
-        raise HTTPException(status_code=404, detail="Finding not found")
+    require_finding_visible(db, f, user, detail="Finding not found")
     db.delete(f)
     db.commit()
     write_audit(db, action="finding_deleted", component="findings",
@@ -440,7 +488,8 @@ def _by_host(scope_q):
 def _summary_scope(db, scan_id=None, device_id=None, archived=False,
                    severity=None, source=None, search=None,
                    has_cve=None, cve=None, host=None, exclude=frozenset(),
-                   asset_class=None, tag=None, range_from=None, range_to=None):
+                   asset_class=None, tag=None, range_from=None, range_to=None,
+                   user=None):
     """Base query for one summary facet: every active filter applies
     EXCEPT the facet's own dimension, so each count shown reconciles
     with the list under the other filters (e.g. the Critical card still
@@ -449,7 +498,7 @@ def _summary_scope(db, scan_id=None, device_id=None, archived=False,
     (CVE-ness) and are excluded together. `archived` defaults to False
     so the summary matches the list's default (active findings only) —
     previously it counted archived rows too and the totals disagreed
-    with the list."""
+    with the list. Owner-scoped (1.21.0, D3) when `user` is given."""
     q = db.query(VulnerabilityFinding).filter(VulnerabilityFinding.archived == archived)
     if range_from is not None:
         q = q.filter(VulnerabilityFinding.created_at >= range_from)
@@ -466,7 +515,7 @@ def _summary_scope(db, scan_id=None, device_id=None, archived=False,
         has_cve=has_cve if not ({"has_cve", "cve"} & set(exclude)) else None,
         cve=cve if not ({"has_cve", "cve"} & set(exclude)) else None,
         # A10: class/tag scope every facet (not a facet dimension).
-        asset_class=asset_class, tag=tag, db=db,
+        asset_class=asset_class, tag=tag, db=db, user=user,
     )
 
 
@@ -504,7 +553,7 @@ def findings_summary(scan_id: uuid.UUID | None = None,
                   severity=severity, source=source, search=search,
                   has_cve=has_cve, cve=cve, host=host,
                   asset_class=asset_class, tag=tag,
-                  range_from=range_from, range_to=range_to)
+                  range_from=range_from, range_to=range_to, user=user)
     sev_q = _summary_scope(db, **common, exclude={"severity"})
     counts = dict(sev_q.with_entities(
         VulnerabilityFinding.severity,
@@ -527,8 +576,7 @@ def findings_summary(scan_id: uuid.UUID | None = None,
 def get_finding(finding_id: uuid.UUID, db: Session = Depends(get_db),
                 user: User = Depends(require_permission("findings.view"))):
     row = db.query(VulnerabilityFinding).filter(VulnerabilityFinding.id == finding_id).first()
-    if not row:
-        raise HTTPException(status_code=404, detail="Finding not found")
+    require_finding_visible(db, row, user, detail="Finding not found")
     return _enrich_out(db, row)
 
 
@@ -543,11 +591,12 @@ def scan_findings(scan_id: uuid.UUID, response: Response,
                   skip: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=500),
                   db: Session = Depends(get_db), user: User = Depends(require_permission("findings.view"))):
     scan = db.query(Scan).filter(Scan.id == scan_id).first()
-    if not scan:
-        raise HTTPException(status_code=404, detail="Scan not found")
+    # 1.21.0: another user's scan 404s here, so its findings are
+    # never reachable through this route either.
+    require_visible(db, scan, user, detail="Scan not found")
     q = _apply_filters(db.query(VulnerabilityFinding), scan_id=scan_id,
                        severity=severity, search=search, source=source,
-                       host=host, has_cve=has_cve, cve=cve)
+                       host=host, has_cve=has_cve, cve=cve, db=db, user=user)
     return _list(response, q, skip, limit, db)
 
 
@@ -564,7 +613,9 @@ def device_findings(device_id: uuid.UUID, response: Response,
     device = db.query(Device).filter(Device.id == device_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
+    # Devices are shared state — the FINDINGS on the device page are
+    # still scoped by their owning scan (1.21.0, D3).
     q = _apply_filters(db.query(VulnerabilityFinding), device_id=device_id,
                        severity=severity, search=search, source=source,
-                       host=host, has_cve=has_cve, cve=cve)
+                       host=host, has_cve=has_cve, cve=cve, db=db, user=user)
     return _list(response, q, skip, limit, db)

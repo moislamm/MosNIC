@@ -73,6 +73,18 @@ BRANDING_REPORT_TYPES = (
 BRANDING_ALL_SECTIONS = (
     "summary", "devices", "ports", "services", "vulnerabilities",
     "port_changes", "recommendations", "risks", "changes", "trends",
+    # 1.18.0 syslog ingest: "log_ingest" is the executive tier's
+    # "Log ingest" summary section (§10.2) — it was never added
+    # here, so no template could list it.
+    "log_ingest",
+    # 1.30.1 D7 (executive roll-up): the three roll-up sections.
+    # They were missing here too, so a branding template could
+    # not list them — and the live Default template pins
+    # executive to ["recommendations", "summary"], which is why
+    # the 1.30.1 deploy's default executive report rendered no
+    # roll-up even though the code computes it. With these in the
+    # allowlist, the template's executive list can include them.
+    "config_drift_summary", "patch_summary", "flow_summary",
     # Report charts (1.17.16): chart sections are sections, so a
     # branded per-type default can include one without the branding
     # validation rejecting it.
@@ -356,5 +368,242 @@ def delete_logo_file(filename: str | None = None) -> None:
     for ext in LOGO_EXTENSIONS:
         try:
             os.remove(logo_file_path(f"logo{ext}"))
+        except OSError:
+            pass
+
+
+# --------------------------------------------------------------------------
+# Branding templates (1.26.0, report-branding-templates-brief.md)
+# --------------------------------------------------------------------------
+
+# v1 cap (brief §3 D1): the Default + two user-created templates.
+# One constant, not a redesign — raising it is a one-line change.
+MAX_TEMPLATES = 3
+DEFAULT_TEMPLATE_NAME = "Default"
+
+
+def template_dir(template_id) -> str:
+    """Per-template folder on the shared reports volume."""
+    return os.path.join(branding_dir(), "templates", str(template_id))
+
+
+def template_logo_file_path(template_id, filename: str) -> str:
+    return os.path.join(template_dir(template_id), filename)
+
+
+def get_default_template(db):
+    """The row with is_default=True, or None when the migration has
+    not run / the table is empty (a fresh test DB built from the
+    models, which has no Alembic seed)."""
+    from ..models import ReportBrandingTemplate
+
+    return (db.query(ReportBrandingTemplate)
+            .filter(ReportBrandingTemplate.is_default == True)  # noqa: E712
+            .first())
+
+
+def ensure_default_template(db):
+    """The Default row, creating it from the six branding_* settings
+    keys (or the stock defaults) when it does not exist yet. The
+    migration seeds it for real installs; this is the safety net for
+    fresh DBs and tests, where Alembic never ran."""
+    from ..models import ReportBrandingTemplate
+
+    default = get_default_template(db)
+    if default is not None:
+        return default
+    branding = load_branding(db)
+    default = ReportBrandingTemplate(
+        name=DEFAULT_TEMPLATE_NAME,
+        org_name=branding["org_name"],
+        header_text=branding["header_text"],
+        footer_text=branding["footer_text"],
+        accent_color=branding["accent_color"],
+        sections=json.dumps(branding["sections"], sort_keys=True),
+        logo_path=branding["logo"] or None,
+        is_default=True)
+    db.add(default)
+    db.commit()
+    db.refresh(default)
+    return default
+
+
+def template_to_branding(template, template_id=None) -> dict:
+    """One template row as a load_branding-shaped dict — the same
+    keys build_report_context and the PDF/CSV writers already read,
+    so a template plugs in where the global branding used to."""
+    try:
+        sections = json.loads(template.sections or "{}")
+        if not isinstance(sections, dict):
+            sections = {}
+    except ValueError:
+        sections = {}
+    logo = (template.logo_path or "").strip()
+    logo_path = None
+    if logo:
+        candidate = template_logo_file_path(template.id, logo)
+        if os.path.exists(candidate):
+            logo_path = candidate
+        else:
+            logo = ""  # stale row: file gone — behave as no logo
+    ext = os.path.splitext(logo)[1].lower() if logo else ""
+    return {
+        "org_name": (template.org_name or "").strip() or DEFAULT_ORG_NAME,
+        "header_text": (template.header_text or "").strip(),
+        "footer_text": (template.footer_text or "").strip()
+                       or DEFAULT_FOOTER_TEXT,
+        "accent_color": (template.accent_color or DEFAULT_ACCENT_COLOR).lower()
+                        if _HEX_COLOR_RE.match(template.accent_color or "")
+                        else DEFAULT_ACCENT_COLOR,
+        "sections": sections,
+        "logo": logo,
+        "logo_path": logo_path,
+        # The Default IS today's branding (1.26.0 §3 D4): its logo
+        # URL stays the legacy /api/v1/branding/logo — the file is
+        # kept in both places (template folder AND legacy path), and
+        # GET /branding + the old tests + the old frontend all read
+        # that URL. Non-default templates use their scoped URL.
+        "logo_url": ("/api/v1/branding/logo" if template.is_default
+                     else f"/api/v1/branding/templates/{template.id}/logo")
+        if logo_path else None,
+        "logo_pdf_supported": bool(logo_path) and ext in LOGO_PDF_EXTENSIONS,
+        "template_id": str(template.id),
+        "template_name": template.name,
+    }
+
+
+def load_template_branding(db, template_id=None) -> dict:
+    """Branding for one report: the template the report names, the
+    Default when none is named, and the Default again (with a log
+    line) when the named template is gone — a report never fails
+    because its template was deleted. Returns the
+    template_to_branding dict, which carries template_id/name."""
+    from ..models import ReportBrandingTemplate
+
+    import logging
+    if template_id:
+        try:
+            import uuid as _uuid
+            row = (db.query(ReportBrandingTemplate)
+                   .filter(ReportBrandingTemplate.id == _uuid.UUID(str(template_id)))
+                   .first())
+        except (ValueError, AttributeError, TypeError):
+            row = None
+        if row is not None:
+            return template_to_branding(row)
+        logging.getLogger("mosnic.reports").warning(
+            "Report template %s missing, fell back to Default", template_id)
+    default = ensure_default_template(db)
+    return template_to_branding(default)
+
+
+def load_branding_for_report(db, report, options: dict | None = None) -> dict:
+    """The branding build_report_context uses for one report: the
+    template id from the report row first, then the generation
+    options (the sidecar), then the Default. A report keeps its look
+    even when its template is later edited — the PDF already written
+    never changes, and a regeneration re-reads the same template."""
+    template_id = getattr(report, "template_id", None)
+    if template_id is None and options:
+        template_id = options.get("template_id")
+    return load_template_branding(db, template_id)
+
+
+def mirror_default_to_settings(db, template) -> None:
+    """Write the Default row's six values back into the branding_*
+    settings keys (one-way, Default → keys). GET /branding and any
+    existing consumer keep working; the keys are the mirror, not a
+    second source of truth."""
+    values = {
+        "branding_org_name": (template.org_name or "").strip(),
+        "branding_header_text": (template.header_text or "").strip(),
+        "branding_footer_text": (template.footer_text or "").strip(),
+        "branding_accent_color": (template.accent_color or "").strip().lower(),
+        "branding_sections": template.sections or "{}",
+        "branding_logo": (template.logo_path or "").strip(),
+    }
+    for key, value in values.items():
+        store_branding_value(db, key, validate_branding_value(key, value))
+
+
+def validate_template_fields(payload: dict, partial: bool = False) -> dict:
+    """Validate template create/update fields; returns the cleaned
+    values to store. `partial` is a PUT: only the fields present are
+    validated and returned. Name is required on create (≤100 chars,
+    non-empty); the six branding fields reuse validate_branding_value
+    so a template can never hold a value the global branding could
+    not. Raises ValueError with a plain-language message."""
+    if not isinstance(payload, dict):
+        raise ValueError("Template payload must be a JSON object")
+    allowed = {"name", "org_name", "header_text", "footer_text",
+               "accent_color", "sections"}
+    unknown = sorted(set(payload) - allowed)
+    if unknown:
+        raise ValueError(
+            f"Unknown template field(s): {', '.join(unknown)}. "
+            f"Accepted fields: {', '.join(sorted(allowed))}")
+    clean: dict = {}
+    if "name" in payload or not partial:
+        name = str(payload.get("name") or "").strip()
+        if not name:
+            raise ValueError("Template name is required")
+        if len(name) > 100:
+            raise ValueError("Template name must be at most 100 characters")
+        clean["name"] = name
+    for key, setting_key in (
+            ("org_name", "branding_org_name"),
+            ("header_text", "branding_header_text"),
+            ("footer_text", "branding_footer_text"),
+            ("accent_color", "branding_accent_color"),
+            ("sections", "branding_sections")):
+        if key not in payload:
+            continue
+        value = payload[key]
+        if key == "sections" and isinstance(value, dict):
+            # The API takes the parsed object; the validator takes a
+            # JSON string — serialise so one validation path serves both.
+            value = json.dumps(value)
+        try:
+            clean[key] = validate_branding_value(setting_key, value)
+        except ValueError as e:
+            raise ValueError(str(e))
+    if "sections" in clean:
+        # Stored as the canonical JSON string on the row.
+        clean["sections"] = clean["sections"]
+    return clean
+
+
+def save_template_logo_file(template_id, data: bytes, ext: str) -> str:
+    """Write a template's logo atomically into its folder and remove
+    any previous logo file with a different extension. Returns the
+    stored filename."""
+    folder = template_dir(template_id)
+    os.makedirs(folder, exist_ok=True)
+    filename = f"logo{ext}"
+    tmp_path = os.path.join(folder, f".logo{ext}.tmp")
+    with open(tmp_path, "wb") as f:
+        f.write(data)
+    os.replace(tmp_path, template_logo_file_path(template_id, filename))
+    for other in LOGO_EXTENSIONS:
+        other_name = f"logo{other}"
+        if other_name != filename:
+            try:
+                os.remove(template_logo_file_path(template_id, other_name))
+            except OSError:
+                pass
+    return filename
+
+
+def delete_template_logo_file(template_id, filename: str | None = None) -> None:
+    """Remove a template's logo file(s)."""
+    if filename:
+        try:
+            os.remove(template_logo_file_path(template_id, filename))
+        except OSError:
+            pass
+        return
+    for ext in LOGO_EXTENSIONS:
+        try:
+            os.remove(template_logo_file_path(template_id, f"logo{ext}"))
         except OSError:
             pass

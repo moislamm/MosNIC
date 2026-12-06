@@ -97,9 +97,10 @@ def rbac():
     Base.metadata.drop_all(bind=engine)
 
 
-def _seed_scan(status=ScanStatus.COMPLETED):
+def _seed_scan(status=ScanStatus.COMPLETED, created_by=None):
     s = _db()
-    row = Scan(scan_type="quick", targets=["127.0.0.1"], status=status)
+    row = Scan(scan_type="quick", targets=["127.0.0.1"], status=status,
+               created_by=created_by)
     s.add(row)
     s.commit()
     sid = str(row.id)
@@ -120,10 +121,10 @@ def _seed_device():
     return did
 
 
-def _seed_report():
+def _seed_report(created_by=None):
     s = _db()
     row = Report(title="rbac report", report_type="inventory", format="csv",
-                 status="completed")
+                 status="completed", created_by=created_by)
     s.add(row)
     s.commit()
     rid = str(row.id)
@@ -131,14 +132,16 @@ def _seed_report():
     return rid
 
 
-def _seed_finding(device_id, scan_id):
+def _seed_finding(device_id, scan_id=None):
     s = _db()
-    row = VulnerabilityFinding(scan_id=uuid.UUID(scan_id), device_id=uuid.UUID(device_id),
-                               host="192.168.1.10", port=8080, protocol="http",
-                               template_id="http/cves/2021/CVE-2021-44228",
-                               name="Apache Log4j2 RCE", severity="critical",
-                               description="test finding",
-                               matched_at="http://192.168.1.10:8080/?x=1")
+    row = VulnerabilityFinding(
+        scan_id=uuid.UUID(scan_id) if scan_id else None,
+        device_id=uuid.UUID(device_id),
+        host="192.168.1.10", port=8080, protocol="http",
+        template_id="http/cves/2021/CVE-2021-44228",
+        name="Apache Log4j2 RCE", severity="critical",
+        description="test finding",
+        matched_at="http://192.168.1.10:8080/?x=1")
     s.add(row)
     s.commit()
     fid = str(row.id)
@@ -175,9 +178,21 @@ def test_catalogue_has_34_contract_keys_plus_two_adopted():
     # 9 from 1.10.0 + Prowler/massdns/subfinder in 1.14.0)
     # + 3 ARP sync keys (1.10.7) + 2 syslog / SIEM keys (1.12.0)
     # + 2 dashboard/profile keys (1.13.0)
-    # + 1 inventory.customise key (1.17.12).
-    assert len(keys) == len(set(keys)) == 128
-    assert set(ALL_PERMISSIONS) == set(keys)
+    # + 1 inventory.customise key (1.17.12)
+    # + 9 syslog ingest keys (1.18.0)
+    # + 56 Deep Discovery keys (1.27.0)
+    # + 7 ssh keys (1.28.0 authenticated deep scan)
+    # + 1 patch.view key (1.28.0, parallel matching-engine build)
+    # + 8 config drift keys (1.29.0)
+    # + 1 updates.manage key (1.30.0, superadmin-only)
+    # + 1 masterscan.view key (1.30.0, catalogued but UNGRANTED —
+    # in the groups, in no role, not in ALL_PERMISSIONS).
+    # + 2 traffic keys (1.30.5, NetFlow: traffic.view + traffic.manage).
+    assert len(keys) == len(set(keys)) == 213
+    # 1.30.0: masterscan.view is catalogued but UNGRANTED — it is in
+    # the groups and in no BASE_ROLES set, so ALL_PERMISSIONS (the
+    # grantable set) is the group keys minus that one key.
+    assert set(ALL_PERMISSIONS) == set(keys) - {"masterscan.view"}
     # The 34 contract keys are all present.
     contract = {
         "dashboard.view", "system.view", "audit.view",
@@ -195,12 +210,21 @@ def test_catalogue_has_34_contract_keys_plus_two_adopted():
     assert contract <= set(ALL_PERMISSIONS)
     # Adopted WS-C keys (scheduled reports / webhooks) round out the 36.
     assert {"reports.schedule", "integrations.manage"} <= set(ALL_PERMISSIONS)
-    # 1.10.0 + 1.14.0 engine keys: 12 engines x 7 actions, uniform
-    # across engines.
+    # 1.10.0 + 1.14.0 + 1.18.0 engine keys: 13 engines x 7 actions,
+    # uniform across engines (syslog_ingest is the 13th spec).
+    # 1.27.0 Deep Discovery: 22 specs x 7 actions = 154 — except
+    # correlation, which is a service, not a table engine: it has
+    # view/review/merge/export only, so its run/cancel/import/
+    # archive/delete keys do not exist and must never be invented.
+    # 1.29.0 Config drift: a 23rd spec (+7) — 161 total.
     from backend.app.engines import ENGINE_ACTIONS, ENGINE_SPECS
     engine_keys = {f"{slug}.{a}" for slug in ENGINE_SPECS for a in ENGINE_ACTIONS}
-    assert len(engine_keys) == 84
-    assert engine_keys <= set(ALL_PERMISSIONS)
+    assert len(engine_keys) == 161
+    corr_non_actions = {"correlation.run", "correlation.cancel",
+                        "correlation.import", "correlation.archive",
+                        "correlation.delete"}
+    assert not (corr_non_actions & set(ALL_PERMISSIONS))
+    assert (engine_keys - corr_non_actions) <= set(ALL_PERMISSIONS)
     # 1.10.7 ARP sync keys: view for all roles, manage/sync at senior.
     assert {"arpsync.view", "arpsync.manage", "arpsync.sync"} <= set(ALL_PERMISSIONS)
     # 1.12.0 syslog / SIEM keys: view for all roles, manage at senior.
@@ -217,11 +241,30 @@ def test_base_role_default_sets_match_contract():
     from backend.app.engines import ENGINE_ACTIONS, ENGINE_SPECS
     engine_view = {f"{slug}.view" for slug in ENGINE_SPECS}
     engine_all = {f"{slug}.{a}" for slug in ENGINE_SPECS for a in ENGINE_ACTIONS}
+    # 1.27.0 Deep Discovery: delete is superadmin-only for the new
+    # methods (brief §8.1), so senior never holds their .delete keys;
+    # 1.28.0 ssh follows the same rule (brief §6, the 0038 precedent).
+    # 1.29.0 config drift follows it too (brief §8.2, same precedent).
+    # correlation is a service (view/review/merge/export only) and
+    # has no run/cancel/import/archive/delete keys at all.
+    dd_delete = {f"{s}.delete" for s in (
+        "neighbours", "wmi", "sweep", "zeroconf", "banner", "flow",
+        "firewall", "ssh", "config_drift")}
+    corr_non_actions = {"correlation.run", "correlation.cancel",
+                        "correlation.import", "correlation.archive",
+                        "correlation.delete"}
     assert set(BASE_ROLES["junior"]["permissions"]) == {
         "dashboard.view", "dashboard.customise", "profile.edit",
         "system.view", "scans.view", "scans.create",
         "scans.cancel", "findings.view", "reports.view", "reports.generate",
         "inventory.view", "inventory.customise", "arpsync.view", "syslog.view",
+        # 1.28.0 patch tracking: patch.view for all roles incl. junior.
+        "patch.view",
+        # 1.30.5 NetFlow: traffic.view for all roles incl. junior
+        # (brief §6.1 — all roles that can view findings);
+        # traffic.manage is superadmin-only (narrowest grant: the
+        # brief left manager open pending Mo's answer, none came).
+        "traffic.view",
     } | engine_view
     assert set(BASE_ROLES["senior"]["permissions"]) == (
         set(BASE_ROLES["junior"]["permissions"]) | {
@@ -231,22 +274,43 @@ def test_base_role_default_sets_match_contract():
             "pentest.metasploit.check", "schedules.manage", "profiles.manage",
             "reports.schedule", "integrations.manage",
             "arpsync.manage", "arpsync.sync", "syslog.manage",
-        } | (engine_all - engine_view))
+            # 1.18.0 syslog ingest: manage + review sit outside the
+            # 7 engine actions (view is in engine_view for junior).
+            "syslog_ingest.manage", "syslog_ingest.review",
+            # 1.27.0 Deep Discovery: senior reviews correlations and
+            # sees firewall rules, and manages discovery credentials.
+            "correlation.review", "discovery.credentials",
+            "firewall.rules",
+        } | (engine_all - engine_view - dd_delete - corr_non_actions))
     assert set(BASE_ROLES["manager"]["permissions"]) == (
         set(BASE_ROLES["senior"]["permissions"]) | {
             "reports.delete", "inventory.delete", "notifications.manage",
             "users.view", "users.manage", "purge.run", "scans.purge",
             "pentest.metasploit.prove", "pentest.metasploit.full", "settings.view",
+            # 1.27.0 Deep Discovery: manager merges duplicate devices
+            # and manages discovery polling.
+            "correlation.merge", "discovery.polling",
+            # 1.29.0 Config drift: baseline approval is a manager
+            # decision (brief §8.2); delete stays superadmin-only.
+            "config.approve",
         })
     assert set(BASE_ROLES["superadmin"]["permissions"]) == set(ALL_PERMISSIONS)
     assert set(BASE_ROLES) == {"junior", "senior", "manager", "superadmin"}
 
 
 def test_permission_matrix_every_key_times_every_role():
-    """Every permission key x the four base roles (128 x 4 = 512
-    assertions — 36 pre-1.10.0 keys + 84 engine keys + 3 ARP sync keys
+    """Every permission key x the four base roles (209 x 4 = 836
+    assertions — 36 pre-1.10.0 keys + 91 engine keys + 3 ARP sync keys
     + 2 syslog / SIEM keys + 2 dashboard/profile keys (1.13.0)
-    + 1 inventory.customise key (1.17.12)), via the same has_permission() the endpoints use."""
+    + 1 inventory.customise key (1.17.12) + 2 syslog ingest keys
+    (1.18.0: manage + review — the other 7 are engine actions)
+    + 56 Deep Discovery keys (1.27.0: 42 table-engine actions,
+    7 flow actions, 4 correlation service keys, firewall.rules,
+    discovery.credentials + discovery.polling — the 5 correlation
+    non-actions do not exist))
+    + 7 ssh keys (1.28.0) + 1 patch.view key (1.28.0, parallel build)
+    + 8 config drift keys (1.29.0: 7 engine actions + config.approve),
+    via the same has_permission() the endpoints use."""
     for role_name, spec in BASE_ROLES.items():
         user = SimpleNamespace(role=SimpleNamespace(permissions=list(spec["permissions"])))
         for key in ALL_PERMISSIONS:
@@ -350,22 +414,29 @@ def test_http_matrix_reads_and_writes(rbac, method, path, body, expected):
 
 
 def test_http_matrix_scan_lifecycle(rbac):
-    """Archive / cancel / restart / delete, one fresh row per role."""
+    """Archive / cancel / restart / delete, one fresh row per role.
+
+    1.21.0: each row is seeded OWNED BY the acting role (NULL
+    created_by rows are superadmin-only, so an unowned row would
+    404 for every non-superadmin and the matrix would test
+    ownership instead of permissions)."""
     client, headers = rbac["client"], rbac["headers"]
+    user_ids = rbac["ids"]["user_ids"]
     for role in ("junior", "senior", "manager", "superadmin"):
+        owner = uuid.UUID(user_ids[role]) if role in user_ids else None
         # Archive + delete (completed scan).
-        sid = _seed_scan()
+        sid = _seed_scan(created_by=owner)
         r = client.post(f"/api/v1/scans/{sid}/archive", headers=headers[role])
         want = 200 if role != "junior" else 403
         assert r.status_code == want, f"archive as {role}: {r.status_code} {r.text[:150]}"
-        sid = _seed_scan()
+        sid = _seed_scan(created_by=owner)
         r = client.delete(f"/api/v1/scans/{sid}", headers=headers[role])
         assert r.status_code == want, f"delete as {role}: {r.status_code} {r.text[:150]}"
         # Cancel (running scan) and restart (completed scan).
-        sid = _seed_scan(status=ScanStatus.RUNNING)
+        sid = _seed_scan(status=ScanStatus.RUNNING, created_by=owner)
         r = client.post(f"/api/v1/scans/{sid}/cancel", headers=headers[role])
         assert r.status_code == 200, f"cancel as {role}: {r.status_code} {r.text[:150]}"
-        sid = _seed_scan()
+        sid = _seed_scan(created_by=owner)
         r = client.post(f"/api/v1/scans/{sid}/restart", headers=headers[role])
         want = 200 if role != "junior" else 403
         assert r.status_code == want, f"restart as {role}: {r.status_code} {r.text[:150]}"
@@ -377,10 +448,17 @@ def test_http_matrix_scan_lifecycle(rbac):
 
 
 def test_http_matrix_inventory_findings_reports(rbac):
+    """1.21.0: findings are seeded UNATTRIBUTED (scan_id NULL —
+    visible to all findings viewers) and reports owned by the
+    acting role, so the matrix tests the permission gate (vuln.run
+    / reports.archive / reports.delete), not ownership. Devices
+    and schedules are shared state and need no owner."""
     client, headers, ids = rbac["client"], rbac["headers"], rbac["ids"]
+    user_ids = ids["user_ids"]
     for role in ("junior", "senior", "manager", "superadmin"):
         senior_plus = role != "junior"
         manager_plus = role in ("manager", "superadmin")
+        owner = uuid.UUID(user_ids[role]) if role in user_ids else None
         did = _seed_device()
         r = client.patch(f"/api/v1/devices/{did}", json={"notes": "rbac"},
                          headers=headers[role])
@@ -394,19 +472,19 @@ def test_http_matrix_inventory_findings_reports(rbac):
         r = client.delete(f"/api/v1/devices/{did}", headers=headers[role])
         assert r.status_code == (200 if manager_plus else 403), \
             f"device delete as {role}: {r.status_code} {r.text[:150]}"
-        fid = _seed_finding(ids["device_id"], ids["scan_id"])
+        fid = _seed_finding(ids["device_id"], None)
         r = client.post(f"/api/v1/findings/{fid}/archive", headers=headers[role])
         assert r.status_code == (200 if senior_plus else 403), \
             f"finding archive as {role}: {r.status_code} {r.text[:150]}"
-        fid = _seed_finding(ids["device_id"], ids["scan_id"])
+        fid = _seed_finding(ids["device_id"], None)
         r = client.delete(f"/api/v1/findings/{fid}", headers=headers[role])
         assert r.status_code == (200 if senior_plus else 403), \
             f"finding delete as {role}: {r.status_code} {r.text[:150]}"
-        rid = _seed_report()
+        rid = _seed_report(created_by=owner)
         r = client.post(f"/api/v1/reports/{rid}/archive", headers=headers[role])
         assert r.status_code == (200 if senior_plus else 403), \
             f"report archive as {role}: {r.status_code} {r.text[:150]}"
-        rid = _seed_report()
+        rid = _seed_report(created_by=owner)
         r = client.delete(f"/api/v1/reports/{rid}", headers=headers[role])
         assert r.status_code == (200 if manager_plus else 403), \
             f"report delete as {role}: {r.status_code} {r.text[:150]}"
@@ -471,8 +549,13 @@ def test_roles_catalogue_endpoint(rbac):
     # 36 pre-1.10.0 keys + 84 engine keys (12 engines x 7 actions)
     # + 3 ARP sync keys (1.10.7) + 2 syslog / SIEM keys (1.12.0)
     # + 2 dashboard/profile keys (1.13.0)
-    # + 1 inventory.customise key (1.17.12).
-    assert len(body["all_permissions"]) == 128
+    # + 1 inventory.customise key (1.17.12)
+    # + 9 syslog ingest keys (1.18.0)
+    # + 56 Deep Discovery keys (1.27.0)
+    # + 7 ssh keys (1.28.0) + 1 patch.view key (1.28.0, parallel build)
+    # + 8 config drift keys (1.29.0)
+    # + 2 traffic keys (1.30.5, NetFlow: traffic.view + traffic.manage).
+    assert len(body["all_permissions"]) == 212
     assert set(body["all_permissions"]) == set(ALL_PERMISSIONS)
     assert {g["group"] for g in body["groups"]} >= {
         "Dashboard & System", "Scans", "Inventory",

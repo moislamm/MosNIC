@@ -962,14 +962,21 @@ def test_settings_validation_rejects_bad_values(db):
     _validate("syslog_max_queued", "10000", DEFAULT_SETTINGS)
 
 
-def test_rbac_catalogue_has_syslog_group_and_128_keys(db):
+def test_rbac_catalogue_has_syslog_group_and_137_keys(db):
     from backend.app.permissions import (
         ALL_PERMISSIONS, BASE_ROLES, PERMISSION_GROUPS)
-    # 128 = 106 at 1.13.1 + 21 (Prowler/massdns/subfinder, 1.14.0)
-    # + 1 inventory.customise (1.17.12);
-    # 24 groups = 21 at 1.13.1 + the three 1.14.0 engine groups.
-    assert len(ALL_PERMISSIONS) == 128, len(ALL_PERMISSIONS)
-    assert len(PERMISSION_GROUPS) == 24
+    # 209 = 106 at 1.13.1 + 21 (Prowler/massdns/subfinder, 1.14.0)
+    # + 1 inventory.customise (1.17.12) + 9 syslog ingest (1.18.0)
+    # + 56 Deep Discovery (1.27.0) + 7 ssh (1.28.0)
+    # + 1 patch.view (1.28.0, parallel matching-engine build)
+    # + 8 config drift (1.29.0) + 1 updates.manage (1.30.0);
+    # masterscan.view (1.30.0) is catalogued but UNGRANTED, so it is
+    # NOT in ALL_PERMISSIONS (210, not 211).
+    # 38 groups = 34 at 1.27.0 + the 1.28.0 "Deep Discovery — SSH"
+    # group + the 1.29.0 "Config drift" group + the 1.30.0 "Updates"
+    # and "Master Scan" groups.
+    assert len(ALL_PERMISSIONS) == 212, len(ALL_PERMISSIONS)
+    assert len(PERMISSION_GROUPS) == 39  # +1 Traffic (NetFlow) group, 1.30.5
     syslog_groups = [g for g in PERMISSION_GROUPS
                      if g["group"] == "SIEM / syslog"]
     assert len(syslog_groups) == 1

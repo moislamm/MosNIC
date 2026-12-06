@@ -5,6 +5,7 @@ import { Badge, Button, Card, EmptyState, ErrorBox, Skeleton, useToast } from '.
 import { ConfirmDialog } from '../components/ConfirmDialog'
 import { usePermissions } from '../context/AuthContext'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
 
 /**
  * Raw audit-log row as the backend returns it (GET /logs -> AuditLogOut):
@@ -132,11 +133,11 @@ export default function SystemLogs() {
       <PageHeader
         title="System Logs"
         sub="Application and scanner audit logs"
-        actions={
+        actions={<><HelpGuideLink guideId="system-logs" />{
           <Button variant="secondary" onClick={exportLogs} disabled={logs.length === 0}>
             Export logs
           </Button>
-        }
+        }</>}
       />
       <div className="mb-4 flex flex-wrap gap-2">
         <select aria-label="Filter by level" className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-600 dark:bg-slate-800" value={level} onChange={(e) => setLevel(e.target.value)}>

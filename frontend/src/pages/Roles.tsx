@@ -9,8 +9,14 @@ import {
   permissionDescription,
   permissionLabel,
 } from '../api/permissions'
-import { Badge, Button, Card, ConfirmDialog, EmptyState, ErrorBox, Field, Modal, Skeleton, inputCls, useToast } from '../components/ui'
+import { Badge, Button, Card, CollapseToggle, ConfirmDialog, EmptyState, ErrorBox, Field, Modal, Skeleton, inputCls, useToast } from '../components/ui'
+import { useCollapseAll } from '../components/useCollapseAll'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
+
+/** Collapse state key (1.25.0, settings-ux-brief.md §3 D2c): one key
+ *  per page, same pattern as `mosnic.settingsCollapsed`. */
+const ROLES_COLLAPSED_KEY = 'mosnic.rolesCollapsed'
 
 /** Order the catalogue groups the way the contract lists them; any
  *  group the server adds that we don't know about goes last. */
@@ -40,6 +46,18 @@ export default function Roles() {
   const [catalogueLive, setCatalogueLive] = useState(false)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
+
+  // 1.25.0 collapse (settings-ux-brief.md §3, D2c): every role card
+  // collapses like System Settings, remembered per browser in
+  // `mosnic.rolesCollapsed`. Default expanded — a role's permissions
+  // are the point of the card, and hiding them by default would make
+  // the page look empty.
+  const {
+    isCollapsed: isRoleCollapsed,
+    toggle: toggleRole,
+    collapseAll: collapseAllRoles,
+    expandAll: expandAllRoles,
+  } = useCollapseAll(ROLES_COLLAPSED_KEY)
   const [modalOpen, setModalOpen] = useState(false)
   const [editing, setEditing] = useState<Role | null>(null)
   const [name, setName] = useState('')
@@ -190,8 +208,20 @@ export default function Roles() {
       <PageHeader
         title="Roles"
         sub="Who can do what — roles and their permissions"
-        actions={<Button onClick={() => openNew()}>New role</Button>}
+        actions={<><HelpGuideLink guideId="roles" />{<Button onClick={() => openNew()}>New role</Button>}</>}
       />
+      {/* 1.25.0 collapse-all (settings-ux-brief.md §3, D2c): same
+          wording as System Settings. Edit / Clone / Delete stay in
+          each card's header and stay clickable whether the card is
+          collapsed or not. */}
+      <div className="mb-4 flex flex-wrap items-center gap-3">
+        <Button type="button" variant="secondary" onClick={() => collapseAllRoles(roles.map((r) => `role-${r.id}`))}>
+          Collapse all
+        </Button>
+        <Button type="button" variant="secondary" onClick={() => expandAllRoles(roles.map((r) => `role-${r.id}`))}>
+          Expand all
+        </Button>
+      </div>
       {error ? (
         <ErrorBox message={error} onRetry={load} />
       ) : loading ? (
@@ -212,6 +242,7 @@ export default function Roles() {
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
+                      <CollapseToggle collapsed={isRoleCollapsed(`role-${r.id}`)} onToggle={() => toggleRole(`role-${r.id}`)} label={r.name} />
                       <h2 className="text-base font-semibold">{r.name}</h2>
                       {r.is_builtin ? <Badge color="purple">Built-in</Badge> : <Badge color="teal">Custom</Badge>}
                       <span className="text-xs text-slate-500 dark:text-slate-400">
@@ -229,7 +260,10 @@ export default function Roles() {
                     )}
                   </div>
                 </div>
-                {grouped.length === 0 ? (
+                {/* 1.25.0: the permission grid is body content and
+                    hides with the card; the header (name, badges,
+                    Edit / Clone / Delete) stays visible. */}
+                {!isRoleCollapsed(`role-${r.id}`) && (grouped.length === 0 ? (
                   <p className="mt-3 text-sm text-slate-500 dark:text-slate-400">This role has no permissions yet.</p>
                 ) : (
                   <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -247,7 +281,7 @@ export default function Roles() {
                       </div>
                     ))}
                   </div>
-                )}
+                ))}
               </Card>
             )
           })}

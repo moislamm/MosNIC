@@ -4,7 +4,9 @@ import { api, asArray, buildQuery, getErrorMessage, saveBlob } from '../api/clie
 import type { AssetClass, Device, PortGroup, PortGroupsResponse, PortSummaryRow, TagInfo } from '../api/types'
 import { Badge, Button, Card, EmptyState, ErrorBox, Skeleton, statusColor, useToast } from '../components/ui'
 import { IntelButton } from '../components/IntelLookup'
+import DateRangePicker from '../components/DateRangePicker'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
 
 // Grouped by port: one row per (port, protocol, service_name), hosts
 // nested underneath. Grouping happens server-side in
@@ -44,6 +46,10 @@ export default function PortExplorer() {
   // A10: ports on devices in this class / carrying this tag.
   const [assetClass, setAssetClass] = useState(params.get('asset_class') || '')
   const [tagFilter, setTagFilter] = useState(params.get('tag') || '')
+  // 1.22.0: date filter on Port.first_seen ("Ports first seen in
+  // this range") — page state, not URL.
+  const [dateFrom, setDateFrom] = useState<string | undefined>(undefined)
+  const [dateTo, setDateTo] = useState<string | undefined>(undefined)
   const [assetClasses, setAssetClasses] = useState<AssetClass[]>([])
   const [allTags, setAllTags] = useState<TagInfo[]>([])
   const [sort, setSort] = useState<SortKey>('hosts-desc')
@@ -86,10 +92,13 @@ export default function PortExplorer() {
         protocol: protocolFilter || undefined,
         asset_class: assetClass || undefined,
         tag: tagFilter || undefined,
+        // 1.22.0: ports first seen in this range.
+        from: dateFrom || undefined,
+        to: dateTo || undefined,
         ...extra,
       })
     },
-    [portFilter, serviceFilter, deviceFilter, stateFilter, search, protocolFilter, assetClass, tagFilter],
+    [portFilter, serviceFilter, deviceFilter, stateFilter, search, protocolFilter, assetClass, tagFilter, dateFrom, dateTo],
   )
 
   // 1.10.6: CSV export — the same filter query the list uses, so the
@@ -153,7 +162,7 @@ export default function PortExplorer() {
     setSummaryLoading(true)
     setSummaryError('')
     api
-      .get<PortGroupsResponse>('/ports/by-port?state=open&sort=hosts-desc&limit=100&hosts_limit=500')
+      .get<PortGroupsResponse>(`/ports/by-port${buildQuery({ state: 'open', sort: 'hosts-desc', limit: 100, hosts_limit: 500, from: dateFrom || undefined, to: dateTo || undefined })}`)
       .then((d) => {
         const gs = asArray<PortGroup>((d as unknown as PortGroupsResponse).groups)
         setSummary(
@@ -168,7 +177,7 @@ export default function PortExplorer() {
       })
       .catch((e) => setSummaryError(getErrorMessage(e)))
       .finally(() => setSummaryLoading(false))
-  }, [])
+  }, [dateFrom, dateTo])
 
   useEffect(() => {
     if (view === 'summary') loadSummary()
@@ -272,12 +281,14 @@ export default function PortExplorer() {
     setSearch('')
     setAssetClass('')
     setTagFilter('')
+    setDateFrom(undefined)
+    setDateTo(undefined)
     setPage(0)
     setSelected(null)
   }
 
   const filtersActive =
-    portFilter !== '' || serviceFilter !== '' || deviceFilter !== '' || stateFilter !== '' || protocolFilter !== '' || search !== '' || assetClass !== '' || tagFilter !== ''
+    portFilter !== '' || serviceFilter !== '' || deviceFilter !== '' || stateFilter !== '' || protocolFilter !== '' || search !== '' || assetClass !== '' || tagFilter !== '' || dateFrom !== undefined || dateTo !== undefined
   const pageCount = Math.max(1, Math.ceil(totalGroups / GROUP_LIMIT))
   const showingFrom = totalGroups === 0 ? 0 : page * GROUP_LIMIT + 1
   const showingTo = Math.min(totalGroups, (page + 1) * GROUP_LIMIT)
@@ -288,11 +299,11 @@ export default function PortExplorer() {
       <PageHeader
         title="Port Explorer"
         sub="Hosts grouped by discovered port — expand a port to see its hosts"
-        actions={
+        actions={<><HelpGuideLink guideId="port-explorer" />{
           <Button variant="secondary" disabled={exportBusy} onClick={() => void exportCsv()}>
             {exportBusy ? 'Exporting…' : 'Export CSV'}
           </Button>
-        }
+        }</>}
       />
       <div className="mb-4 flex flex-wrap gap-2">
         <input
@@ -365,6 +376,13 @@ export default function PortExplorer() {
             Summary by port
           </button>
         </div>
+        {/* 1.22.0: date filter — ports first seen in this range. */}
+        <DateRangePicker
+          label="Ports first seen in this range"
+          from={dateFrom ?? null}
+          to={dateTo ?? null}
+          onChange={({ from: f, to: t }) => { setDateFrom(f); setDateTo(t); setPage(0) }}
+        />
         {filtersActive && (
           <Button variant="secondary" onClick={clearFilters}>Clear filters</Button>
         )}

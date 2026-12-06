@@ -69,6 +69,17 @@ demand from the Updates page (superadmin-only, POST
       in KEV are badged (``enrich_finding`` sets ``kev_exploited``;
       see services/cvss.py). A stale/missing KEV cache simply means
       no badge — never a failure.
+  (e) 1.28.0 patch advisories — ``refresh_patch_advisories()`` in
+      services/patch.py, after CVE warming: one NVD query per
+      product in the map plus OSV (distro tracker) queries for the
+      (package, ecosystem) pairs the estate uses, cached 24 h in
+      patch_cache.json. Records per-product outcome and how many
+      devices each product covers; recomputes posture history when
+      any device's patch state changed; then
+      notifications.check_patch_kev_alerts() sends one message per
+      NEW KEV CVE per device (suppressed via patch_alerts.json).
+      Kill-switch: patch_tracking_enabled=false records a "skipped"
+      step. Never raises, never interrupts a scan.
 
 Safety:
   * NEVER interrupts a running scan: the job checks for any RUNNING
@@ -927,7 +938,9 @@ def run_refresh(db, *, trigger: str, username: str | None = None) -> dict:
                      "trigger": trigger, "triggered_by": username,
                      "status": "failed", "error": None,
                      "nuclei": None, "metasploit": None,
-                     "cve_cache": None, "kev": None}
+                     "cve_cache": None, "kev": None,
+                     "patch": None,
+                     "ioc": None, "cve_watch": None}
     # Carry the engines blob forward: record_engine_version writes
     # per-engine version facts into the same LAST_RUN_KEY blob, and
     # _finish below overwrites it wholesale — without this, every
@@ -1034,6 +1047,59 @@ def run_refresh(db, *, trigger: str, username: str | None = None) -> dict:
     summary["cve_cache"] = warm_cve_cache(db, api_key=nvd_api_key(db))
     _stamp_completed(summary["cve_cache"])
 
+    # (c2) 1.28.0 patch advisories (per product, NVD + distro
+    # trackers) + KEV alerts. Placed after CVE warming (so CVSS
+    # scores exist before advisories are evaluated). The brief
+    # (§7) says "before the KEV feed fetch", but in this tree the
+    # KEV step runs BEFORE CVE warming — moving KEV was out of
+    # scope, so the patch step lands after CVE warming (and after
+    # KEV). The step defers with the whole job when a scan is
+    # RUNNING, never raises, and records per-product outcome +
+    # devices covered in the status payload. The kill-switch
+    # (patch_tracking_enabled=false) records a "skipped" step.
+    # KEV alerts run right after the refresh (nightly path only):
+    # one message per NEW KEV CVE per device, suppressed via
+    # patch_alerts.json so the same CVE is never re-alerted.
+    try:
+        from backend.app.services import patch as _patch
+        summary["patch"] = _patch.refresh_patch_advisories(db)
+    except Exception as e:
+        logger.warning("Patch advisory refresh failed: %s", e)
+        summary["patch"] = {"status": "failed",
+                            "error": f"patch step raised: {e}"[:500]}
+    _stamp_completed(summary["patch"])
+    if isinstance(summary.get("patch"), dict) \
+            and summary["patch"].get("status") in ("ok", "partial"):
+        try:
+            from backend.app.services import notifications as _notif
+            summary["patch"]["alerts"] = _notif.check_patch_kev_alerts(db)
+        except Exception as e:
+            logger.warning("Patch KEV alert check failed: %s", e)
+            summary["patch"]["alerts"] = {"status": "failed",
+                                          "error": str(e)[:300]}
+
+    # (e) 1.23.0 IOC threat-intel feeds + CVE watch (D11 merge).
+    # Independent steps like the rest: a failed IOC step makes the
+    # run "partial", never "failed", when the other steps are ok.
+    # Both helpers never raise for an expected failure, but guard
+    # anyway so a surprise exception cannot take down the run.
+    try:
+        from backend.app.services import ioc as _ioc
+        summary["ioc"] = _ioc.run_ioc_step(db)
+    except Exception as e:
+        logger.warning("IOC feed step failed: %s", e)
+        summary["ioc"] = {"status": "failed",
+                          "error": f"IOC step raised: {e}"[:500]}
+    _stamp_completed(summary["ioc"])
+    try:
+        from backend.app.services import ioc as _ioc2
+        summary["cve_watch"] = _ioc2.run_cve_watch_step(db)
+    except Exception as e:
+        logger.warning("CVE watch step failed: %s", e)
+        summary["cve_watch"] = {"status": "failed",
+                                "error": f"CVE watch step raised: {e}"[:500]}
+    _stamp_completed(summary["cve_watch"])
+
     # (d) 1.14.0 engine version checks (Prowler PyPI, massdns +
     # subfinder GitHub releases). Report-only — a newer release
     # arrives on the next scanner-image rebuild, never in place.
@@ -1055,13 +1121,20 @@ def run_refresh(db, *, trigger: str, username: str | None = None) -> dict:
         (summary.get("metasploit") or {}).get("status"),
         (summary.get("cve_cache") or {}).get("status"),
         (summary.get("kev") or {}).get("status"),
+        (summary.get("patch") or {}).get("status"),
+        (summary.get("ioc") or {}).get("status"),
+        (summary.get("cve_watch") or {}).get("status"),
     ]
-    if all(s == "ok" for s in step_statuses):
+    # A "skipped" step (patch kill-switch off) is neutral: it is
+    # neither a success nor a failure for the overall status.
+    _effective = [s if s != "skipped" else "ok" for s in step_statuses]
+    if all(s == "ok" for s in _effective):
         return _finish("success")
-    if any(s == "ok" for s in step_statuses):
+    if any(s == "ok" for s in _effective):
         failed = [name for name, s in zip(
-            ("nuclei", "metasploit", "cve_cache", "kev"), step_statuses)
-            if s != "ok"]
+            ("nuclei", "metasploit", "cve_cache", "kev", "patch", "ioc",
+             "cve_watch"), step_statuses)
+            if s not in ("ok", "skipped")]
         return _finish("partial",
                        f"steps failed: {', '.join(failed)}")
     return _finish("failed", "all update steps failed — see per-step errors")
@@ -1079,7 +1152,8 @@ def _source_row(key: str, label: str, last_updated: str | None,
 
 
 def _data_sources(last_run: dict | None,
-                  msf_last_check: dict | None) -> list[dict]:
+                  msf_last_check: dict | None,
+                  syslog_facts: dict | None = None) -> list[dict]:
     """One row per data source / engine for the Updates page's "Data &
     engine updates" table (1.8.0).
 
@@ -1103,6 +1177,9 @@ def _data_sources(last_run: dict | None,
     msf = _step("metasploit")
     cve = _step("cve_cache")
     kev = _step("kev")
+    patch = _step("patch")
+    ioc = _step("ioc")
+    cve_watch = _step("cve_watch")
 
     # Image build times for the three image-pinned rows (scanner for
     # NSE scripts, zap, backend for the app itself) — three quick
@@ -1296,6 +1373,134 @@ def _data_sources(last_run: dict | None,
         kev_detail, kev_status, kev_note,
         error=kev.get("error") if kev_status == "failed" else None))
 
+    # --- 1.28.0 patch advisories -----------------------------------
+    # Products covered, advisories cached, last refresh, next
+    # scheduled refresh (03:00), NVD spacing in use. The step's
+    # per-product outcome is the recorded fact; the row says how
+    # many devices each product covers ("6 products, 63 devices
+    # judged"), not just a timestamp.
+    _patch_products = patch.get("products") or {}
+    _patch_covered = patch.get("devices_covered") or {}
+    _patch_n = len(_patch_products)
+    _patch_ok = len([p for p in _patch_products.values()
+                     if isinstance(p, dict) and p.get("status") == "ok"])
+    _patch_devices = patch.get("devices_covered_total")
+    if not patch:
+        _patch_status = "never_run"
+        _patch_detail = "—"
+        _patch_note = ("No refresh has run yet — the first nightly run is "
+                       "at 03:00, or press “Update now”.")
+    elif patch.get("status") == "skipped":
+        _patch_status = "never_run"
+        _patch_detail = f"{_patch_n} product(s) in the map"
+        _patch_note = ("Patch tracking is off "
+                       "(patch_tracking_enabled=false) — the nightly step "
+                       "is skipped. Enable it in Settings → Updates.")
+    elif patch.get("status") == "failed":
+        _patch_status = "failed"
+        _patch_detail = f"{_patch_n} product(s) in the map"
+        _patch_note = patch.get("error") or "Last refresh failed."
+    else:
+        _patch_status = ("partial" if patch.get("status") == "partial"
+                         else "current")
+        _patch_detail = (f"{_patch_n} product(s), {_patch_ok} ok"
+                         + (f" · {_patch_devices} device(s) with signals"
+                            if isinstance(_patch_devices, int) else ""))
+        _patch_note = ("Next refresh 03:00. NVD spacing "
+                       f"{patch.get('nvd_spacing_seconds', NVD_SPACING_SECONDS):g} s "
+                       + ("(API key configured)" if patch.get("nvd_api_key_configured") else "(unauthenticated)")
+                       + (f"; {_patch_devices} device(s) judged"
+                          if isinstance(_patch_devices, int) else "")
+                       + (f"; coverage: " + ", ".join(
+                           f"{k} {v}" for k, v in sorted(_patch_covered.items()))
+                          if _patch_covered else "")
+                       + ".")
+        if patch.get("error") and _patch_status == "partial":
+            _patch_note += f" ({patch['error']})"
+    rows.append(_source_row(
+        "patch", "Patch advisories",
+        patch.get("refreshed_at") or patch.get("completed_at") or finished,
+        _patch_detail, _patch_status, _patch_note,
+        error=patch.get("error") if _patch_status == "failed" else None))
+
+    # --- 1.23.0 IOC threat-intel feeds (one row per feed) -----------
+    # The cache file is the source of per-feed fetched_at / counts;
+    # the last-run "ioc" step carries the run outcome. A stale cache
+    # is "partial" with its age named (the table has no "stale"
+    # status — see _source_row), never silently green.
+    try:
+        from backend.app.services import ioc as _ioc
+        _ioc_cache = _ioc.load_cache()
+        _ioc_rows = _ioc.feed_statuses(_ioc_cache, ioc or None)
+    except Exception as e:
+        logger.warning("IOC feed rows failed: %s", e)
+        _ioc_cache = {}
+        _ioc_rows = []
+    for _frow in _ioc_rows:
+        _fkey = _frow["key"]
+        _fstep = (ioc.get("feeds") or {}).get(_fkey) if isinstance(ioc, dict) else {}
+        _fdetail = _frow["detail"] if "detail" in _frow else None
+        if _fdetail is None:
+            _count = _frow.get("count")
+            _fdetail = (f"{_count:,} indicator(s)"
+                        if isinstance(_count, int) else "—")
+        _fnote = _frow.get("note") or ""
+        if isinstance(_fstep, dict) and _fstep.get("status") == "skipped":
+            _fstatus = "never_run"
+            _fnote = "Feed disabled in Settings."
+        else:
+            _fstatus = _frow.get("status") or "never_run"
+        if not ioc:
+            _fstatus = "never_run"
+            _fnote = ("No refresh has run yet — the first nightly run is "
+                      "at 03:00, or press “Update now”.")
+        rows.append(_source_row(
+            f"ioc_{_fkey}", _frow["label"],
+            _frow.get("fetched_at") or ioc.get("completed_at") or finished,
+            _fdetail, _fstatus, _fnote,
+            error=_frow.get("error") if _fstatus == "failed" else None))
+
+    # --- 1.23.0 CVE watch (D11 merge) -------------------------------
+    _cw_terms = cve_watch.get("terms") or {}
+    _cw_new = cve_watch.get("new_cves")
+    if not cve_watch:
+        _cw_status = "never_run"
+        _cw_detail = "—"
+        _cw_note = ("No watch run yet — the first nightly run is at "
+                    "03:00, or press “Update now”.")
+    elif cve_watch.get("status") == "failed":
+        _cw_status = "failed"
+        _cw_detail = "—"
+        _cw_note = cve_watch.get("error") or "Last watch run failed."
+    else:
+        _cw_status = ("partial" if cve_watch.get("status") == "partial"
+                      or cve_watch.get("rate_limited") else "current")
+        _n_terms = cve_watch.get("terms_watched")
+        _cw_detail = (f"{_n_terms} term(s) watched"
+                      if isinstance(_n_terms, int) else "—")
+        if isinstance(_cw_new, int):
+            _cw_detail += f" · {_cw_new} new CVE(s) this run"
+        if not _cw_terms:
+            _cw_note = ("No vendors/products watched — add terms in "
+                        "Settings.")
+        else:
+            _bits = []
+            for _term, _entry in _cw_terms.items():
+                if isinstance(_entry, dict):
+                    _bits.append(f"{_term}: {_entry.get('matched', 0)} "
+                                 f"matched, {_entry.get('new', 0)} new")
+            _cw_note = "; ".join(_bits) + "."
+            if cve_watch.get("rate_limited"):
+                _cw_note += (" NVD rate-limited this run — remaining "
+                             "terms wait for the next run.")
+            if cve_watch.get("alerts_capped"):
+                _cw_note += " Alert batch was capped at 5."
+    rows.append(_source_row(
+        "cve_watch", "CVE watch",
+        cve_watch.get("completed_at") or finished,
+        _cw_detail, _cw_status, _cw_note,
+        error=cve_watch.get("error") if _cw_status == "failed" else None))
+
     # --- OUI database (bundled IEEE list) --------------------------
     try:
         oui = oui_stats()
@@ -1348,10 +1553,15 @@ def _data_sources(last_run: dict | None,
         engines_blob = {}
     try:
         from backend.app.engines import ENGINE_SPECS
+        # 1.18.0: skip kind "ingest" (syslog_ingest) — a collector,
+        # not a runner; it already has its own dedicated receiver
+        # row above, and a "No Syslog ingest run yet" row here would
+        # be wrong (there is never a run to do).
         _engine_specs = [(slug, ENGINE_SPECS[slug]["label"],
                           ENGINE_SPECS[slug]["version"],
                           ENGINE_SPECS[slug]["note"])
-                         for slug in ENGINE_SPECS]
+                         for slug in ENGINE_SPECS
+                         if ENGINE_SPECS[slug].get("kind") != "ingest"]
     except Exception:
         _engine_specs = []
     for _slug, _label, _pinned, _note in _engine_specs:
@@ -1402,7 +1612,110 @@ def _data_sources(last_run: dict | None,
         "current",
         "The app image itself — rebuilt on every deploy. See Upgrade "
         "history below for when this version was deployed."))
+
+    # --- Syslog ingest receiver (1.18.0) ---------------------------
+    # Installed rsyslog version from the receiver heartbeat (written
+    # by the watchdog every 60 s), newest from the GitHub releases
+    # API for rsyslog/rsyslog (no key; cached 24 h in
+    # syslog_ingest_meta by read_status). Status: current /
+    # update_available / failed / never_run + heartbeat age + last
+    # aggregation — the same contract as the other rows.
+    syslog_facts = syslog_facts if isinstance(syslog_facts, dict) else {}
+    sys_enabled = bool(syslog_facts.get("enabled"))
+    sys_hb = syslog_facts.get("heartbeat") or {}
+    sys_agg = syslog_facts.get("last_aggregation") or {}
+    sys_check = syslog_facts.get("rsyslog_check") or {}
+    sys_version = sys_hb.get("rsyslog_version") if isinstance(sys_hb, dict) else None
+    sys_detail = (f"rsyslog {sys_version}" if sys_version else "rsyslog —")
+    sys_detail += f" · parser {syslog_facts.get('parser_version') or '—'}"
+    if isinstance(sys_agg, dict) and sys_agg.get("rows_aggregated") is not None:
+        sys_detail += (f" · last aggregation {sys_agg.get('rows_aggregated')} "
+                       f"rollup(s) in {sys_agg.get('seconds', '—')} s")
+    sys_last = None
+    if isinstance(sys_hb, dict) and sys_hb.get("at"):
+        sys_last = sys_hb.get("at")
+    elif isinstance(sys_agg, dict) and sys_agg.get("at"):
+        sys_last = sys_agg.get("at")
+    if not sys_enabled:
+        sys_status = "never_run"
+        sys_note = ("Syslog ingest is off — enable it in Settings to "
+                    "start the receiver (no sources are ingested while "
+                    "it is off).")
+    elif not sys_hb:
+        sys_status = "failed"
+        sys_note = ("No receiver heartbeat yet — the mosnic-syslog "
+                    "container has not reported in. Check the container "
+                    "on the server.")
+    else:
+        hb_age = None
+        try:
+            hb_age = (datetime.utcnow() - datetime.fromisoformat(
+                str(sys_hb.get("at")))).total_seconds()
+        except (TypeError, ValueError):
+            hb_age = None
+        if hb_age is not None and hb_age > 300:
+            sys_status = "failed"
+            sys_note = (f"Receiver heartbeat is stale ({int(hb_age // 60)} "
+                        "min old) — the receiver may be down. Aggregation "
+                        "continues from what is already staged.")
+        elif sys_check.get("update_available") is True:
+            sys_status = "update_available"
+            sys_note = (f"Newer rsyslog published: "
+                        f"{sys_check.get('newest_tag')} (installed "
+                        f"{sys_version or '?'}) — the receiver image is "
+                        "rebuilt on the next deploy that touches it.")
+        else:
+            sys_status = "current"
+            sys_note = ("Receiver alive; rollups land every minute. "
+                        "A newer rsyslog release shows here when one is "
+                        "published.")
+            if sys_check.get("checked_at"):
+                sys_note += (f" Last release check "
+                            f"{sys_check['checked_at']}.")
+    rows.append(_source_row(
+        "syslog_ingest", "Syslog ingest receiver", sys_last,
+        sys_detail, sys_status, sys_note,
+        error=None if sys_status != "failed" else
+        "Receiver heartbeat missing or stale"))
     return rows
+
+
+RSYSLOG_HUB_TAGS_URL = ("https://api.github.com/repos/rsyslog/rsyslog/"
+                        "releases/latest")
+RSYSLOG_CHECK_TTL_SECONDS = 24 * 3600
+
+
+def check_rsyslog_update(installed: str | None = None) -> dict:
+    """Newest rsyslog release on GitHub vs the installed version
+    (best-effort; any failure -> update_available None with the error
+    recorded, never a job failure). GitHub's unauthenticated rate
+    limit is 60 requests/hour — the caller caches the result 24 h."""
+    out: dict = {"installed": installed, "newest_tag": None,
+                 "update_available": None, "error": None,
+                 "checked_at": datetime.utcnow().isoformat()}
+    try:
+        req = urllib.request.Request(
+            RSYSLOG_HUB_TAGS_URL,
+            headers={"Accept": "application/vnd.github+json",
+                     "User-Agent": "MosNIC"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        newest = str(data.get("tag_name") or "").lstrip("v")
+        if not newest:
+            out["error"] = "GitHub releases API returned no tag"
+            return out
+        out["newest_tag"] = newest
+        if installed:
+            try:
+                from packaging.version import Version
+                out["update_available"] = (
+                    Version(newest) > Version(str(installed).lstrip("v")))
+            except Exception:
+                out["update_available"] = (newest != str(installed).lstrip("v"))
+        return out
+    except Exception as e:
+        out["error"] = str(e)[:300]
+        return out
 
 
 def read_status(db) -> dict:
@@ -1430,6 +1743,44 @@ def read_status(db) -> dict:
                 "snapshot_id": update.get("snapshot_id"),
                 "error": update.get("error"),
             }
+    # Syslog ingest receiver facts (1.18.0): heartbeat + last
+    # aggregation + enabled flag from the DB, rsyslog release check
+    # cached 24 h in syslog_ingest_meta (the GitHub API is
+    # unauthenticated, 60 requests/hour — never call it on every
+    # status read).
+    syslog_facts: dict = {}
+    try:
+        from backend.app.services import syslog_ingest as _si
+        syslog_facts = {
+            "enabled": _si.get_syslog_ingest_bool(
+                db, "syslog_ingest_enabled", False),
+            "heartbeat": _si.get_meta(db, "receiver_heartbeat") or {},
+            "last_aggregation": _si.get_meta(db, "last_aggregation") or {},
+            "parser_version": _si.PARSER_VERSION,
+        }
+        _cached = _si.get_meta(db, "rsyslog_update_check") or {}
+        _fresh = False
+        if isinstance(_cached, dict) and _cached.get("checked_at"):
+            try:
+                _age = (datetime.utcnow() - datetime.fromisoformat(
+                    str(_cached["checked_at"]))).total_seconds()
+                _fresh = _age < RSYSLOG_CHECK_TTL_SECONDS
+            except (TypeError, ValueError):
+                _fresh = False
+        if _fresh:
+            syslog_facts["rsyslog_check"] = _cached
+        else:
+            _hb = syslog_facts["heartbeat"]
+            _check = check_rsyslog_update(
+                _hb.get("rsyslog_version") if isinstance(_hb, dict) else None)
+            syslog_facts["rsyslog_check"] = _check
+            try:
+                _si.set_meta(db, "rsyslog_update_check", _check)
+            except Exception:
+                pass
+    except Exception as e:
+        logger.warning("Syslog ingest facts for Updates row failed: %s", e)
+        syslog_facts = {}
     return {
         "schedule": schedule_label(),
         "schedule_note": ("Nightly, Celery Beat. Change the time with "
@@ -1441,7 +1792,7 @@ def read_status(db) -> dict:
         "msf_last_check": msf_last_check,
         # "Data & engine updates" table (1.8.0): one row per source,
         # each a recorded fact — see _data_sources().
-        "sources": _data_sources(last_run, msf_last_check),
+        "sources": _data_sources(last_run, msf_last_check, syslog_facts),
         "notes": [
             "Nuclei templates refresh in place; a failed refresh keeps "
             "the old templates.",

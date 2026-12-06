@@ -202,7 +202,7 @@ def test_schedules_interval_and_cron(client, auth_headers):
     # Postgres failure "invalid input value for enum scheduletype: CRON"
     # (2026-11-28, Pass 2) came from migration 0002 adding lowercase
     # values while SQLAlchemy stores member NAMES (uppercase) — only a
-    # live Postgres check catches that.
+    # live Postgres check catches that. See the project notes.
     r = client.post("/api/v1/schedules", json={"name": "every-30", "targets": ["192.168.1.0/24"],
                                                "schedule_type": "interval", "interval_minutes": 30},
                     headers=auth_headers)

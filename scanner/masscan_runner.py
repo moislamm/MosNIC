@@ -15,7 +15,7 @@ Output: ``-oJ`` JSON array, one object per (host, port) event; banner
 records are separate objects for the same (ip, port) and must be
 merged. An all-closed scan writes a valid empty array. Schemas are
 from the 1.3.2 emitter source (out-json.c / out-xml.c) — NO genuine
-captured sample exists yet (raw sockets are denied on the build VM),
+captured sample exists yet (raw sockets are denied on the build environment),
 so the parser MUST be re-checked against a live LAN capture at
 deploy time; do not freeze it silently.
 

@@ -241,7 +241,7 @@ def test_widgets_tab_param(client, auth_headers):
     r = client.get("/api/v1/dashboard/widgets", headers=auth_headers)
     assert r.status_code == 200, r.text
     widgets = {w["key"]: w for w in r.json()["widgets"]}
-    assert len(widgets) == 34
+    assert len(widgets) == 42  # 25 built-ins (1.30.0 adds 3) + 13 engine-summary + 4 traffic (1.30.5)
     assert widgets["kpi-scans"]["scope"] == "global"
     assert widgets["activity-feed"]["scope"] == "all"
     assert widgets["engine-masscan-summary"]["scope"] == "masscan"
@@ -569,4 +569,4 @@ def test_dashboard_reads_tab_from_pathname():
     assert 'path="/dashboard"' in app, (
         "the /dashboard route (Global) is missing — the strip "
         "navigates there when Global is picked")
-    assert app.count('path="/dashboard/') == 13
+    assert app.count('path="/dashboard/') == 14  # 13 engine tabs + the Deep Discovery group tab (1.30.1 D2)

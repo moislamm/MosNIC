@@ -179,6 +179,11 @@ export const PERMISSION_LABELS: Record<string, { label: string; description: str
   // labels are only the offline fallback.
   'syslog.view': { label: 'View syslog destinations and delivery status', description: 'List syslog destinations and view delivery status and history.' },
   'syslog.manage': { label: 'Manage syslog destinations (create, edit, delete, test)', description: 'Create, edit, delete and test syslog destinations.' },
+  // 1.30.5 NetFlow traffic analysis: view for all roles incl. junior;
+  // manage is superadmin only. The server catalogue is the source of
+  // truth — these labels are only the offline fallback.
+  'traffic.view': { label: 'View traffic (NetFlow / sFlow / IPFIX)', description: 'See traffic rollups — top talkers, applications, domains, unidentified devices — and Traffic reports.' },
+  'traffic.manage': { label: 'Manage traffic collectors and rollups', description: 'Create and rotate collector tokens, run aggregation now, ignore unidentified devices, delete rollup rows. Superadmin only.' },
 }
 
 export function permissionLabel(key: string): string {
@@ -390,6 +395,14 @@ export const FALLBACK_CATALOGUE: PermissionGroup[] = [
       key, label: permissionLabel(key), description: permissionDescription(key),
     })),
   },
+  // 1.30.5 NetFlow traffic analysis (same grouping as the backend
+  // catalogue): view for every role incl. junior, manage superadmin.
+  {
+    group: 'Traffic (NetFlow)',
+    permissions: ['traffic.view', 'traffic.manage'].map((key) => ({
+      key, label: permissionLabel(key), description: permissionDescription(key),
+    })),
+  },
 ]
 
 /** Every permission key in the contract (the superadmin set). */
@@ -423,6 +436,8 @@ const JUNIOR_PERMISSIONS = [
   'arpsync.view',
   // 1.12.0 syslog / SIEM: view for all roles incl. junior.
   'syslog.view',
+  // 1.30.5 NetFlow traffic analysis: view for all roles incl. junior.
+  'traffic.view',
 ]
 
 const SENIOR_EXTRA = [

@@ -6,10 +6,18 @@ import {
   createArpSource,
   createEngineCredential,
   deleteArpSource,
+  deleteConfigDriftCredential,
   deleteEngineCredential,
   getErrorMessage,
+  getIocStatus,
   listArpSources,
+  listConfigDriftAssignments,
+  listConfigDriftCredentials,
+  listConfigDriftFamilies,
   listEngineCredentials,
+  rotateIocToken,
+  saveConfigDriftCredential,
+  setConfigDriftAssignment,
   syncArpSourceNow,
   testArpSource,
   testEngineCredential,
@@ -17,16 +25,19 @@ import {
   updateEngineCredential,
   type EngineCredential,
 } from '../api/client'
-import type { ArpSource, ArpSourceInput, ArpSourceKind, ArpSourceMethod, ArpTestResult } from '../api/types'
+import type { ArpSource, ArpSourceInput, ArpSourceKind, ArpSourceMethod, ArpTestResult, ConfigDriftAssignment, ConfigDriftCredential, ConfigDriftFamily, Device, IocStatus, TagInfo } from '../api/types'
 import { ARP_DEFAULT_PORTS, ARP_KIND_LABELS, ARP_KINDS, ARP_METHOD_LABELS, ARP_METHODS_BY_KIND } from '../api/types'
 import { SUBFINDER_SOURCES } from './engines/engineConfigs'
 import { Badge, Button, Card, ErrorBox, Field, Skeleton, formatDateTime, inputCls, useToast } from '../components/ui'
 import { ConfirmDialog } from '../components/ConfirmDialog'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
 
 import { useAuth } from '../context/AuthContext'
 import { PermissionNote } from '../components/Access'
 import TotpSection from '../components/TotpSection'
+import AppearancePicker from '../components/AppearancePicker'
+import { useCollapseAll } from '../components/useCollapseAll'
 
 /**
  * Real backend keys (GET/PUT /settings, all stored as strings):
@@ -38,10 +49,14 @@ import TotpSection from '../components/TotpSection'
  *   no longer shown or edited here.
  *   radius_enabled, radius_host, radius_port, radius_secret,
  *   radius_timeout, radius_retries, radius_role_map (JSON object).
+ *   ioc_enabled, ioc.feeds (JSON object per feed: enabled + optional
+ *   key), ioc_event_max_age_days, ioc_allowlist, ioc_blocklist_token
+ *   (masked "********" when set), abusech_auth_key (masked, same
+ *   rule), cve_watch_list (JSON list of vendor/product strings).
  *   smtp_provider (gmail | yahoo | custom, default yahoo),
  *   smtp_host, smtp_port, smtp_use_tls, smtp_user, smtp_password,
  *   smtp_from. Default provider is Yahoo Mail (smtp.mail.yahoo.com:587,
- *   STARTTLS, sending as user@example.com) — the user only
+ *   STARTTLS) — the user only
  *   enters a Yahoo app password. Gmail is the alternative.
  *   telegram_bot_token (system-level, Alembic 0025): the shared
  *   Telegram bot token for every user's alerts. netbox_url /
@@ -82,8 +97,12 @@ type SettingsSectionId =
   | 'engine-whatweb' | 'engine-nikto' | 'engine-gobuster'
   | 'engine-ffuf' | 'engine-snmp' | 'engine-zmap'
   | 'engine-prowler' | 'engine-massdns' | 'engine-subfinder' | 'engine-credentials'
+  | 'engine-neighbours' | 'engine-wmi' | 'engine-sweep' | 'engine-zeroconf'
+  | 'engine-banner' | 'traffic' | 'engine-firewall' | 'engine-ssh'
+  | 'discovery-correlation' | 'discovery-polling' | 'appearance'
   | 'radius' | 'email' | 'notifications' | 'netbox' | 'totp' | 'purge'
-  | 'arp-sources' | 'syslog'
+  | 'arp-sources' | 'syslog' | 'syslog-ingest' | 'threat-intel' | 'updates'
+  | 'config-drift'
 
 /** 1.10.0 engine settings (backend/app/engines.py ENGINE_SETTINGS):
  *  one toggle per engine (default OFF) plus each engine's defaults.
@@ -123,6 +142,72 @@ const ENGINE_SETTING_DEFAULTS: Record<string, string> = {
   snmp_timeout_seconds: '5',
   snmp_retries: '1',
   snmp_communities: '',
+  // 1.27.0 Deep Discovery — SNMP deep (extends the engine in place):
+  // MIB groups (JSON list, all on), v3 default user (vault ref), trap
+  // listener + port, poll interval.
+  snmp_mib_groups: '["system_entity","interfaces","ip_tcp_udp","arp","bridge_fdb","vlan_qbridge","stp","lacp","poe","lldp_cdp","ospf_bgp","host_resources","wireless"]',
+  snmp_v3_default_user: '',
+  snmp_trap_listener: 'false',
+  snmp_trap_port: '162',
+  snmp_poll_minutes: '5',
+  // 1.27.0 Deep Discovery methods (brief §8.2). Code default false;
+  // switched ON live at deploy verification (the 1.10.0 pattern).
+  neighbours_enabled: 'false',
+  neighbours_cdp: 'true',
+  neighbours_lldp: 'true',
+  neighbours_capture_helper: 'false',
+  neighbours_max_hops: '3',
+  neighbours_max_hosts: '256',
+  wmi_enabled: 'false',
+  wmi_domain: '',
+  wmi_username: '',
+  wmi_transport_preference: 'winrm,dcim,psremoting',
+  wmi_timeout_seconds: '20',
+  // 1.28.0 SSH collector (authenticated deep scan): off by default
+  // like every other engine. Connect 10 s, per-command 30 s (the
+  // brief §3.6 proposed defaults).
+  ssh_enabled: 'false',
+  ssh_command_timeout_seconds: '30',
+  ssh_connect_timeout_seconds: '10',
+  sweep_enabled: 'false',
+  sweep_arp: 'true',
+  sweep_icmp: 'true',
+  sweep_dns: 'true',
+  sweep_netbios: 'true',
+  sweep_dhcp: 'true',
+  sweep_seeds: '',
+  sweep_exclusions: '',
+  sweep_max_hosts: '1024',
+  zeroconf_enabled: 'false',
+  zeroconf_listen_seconds: '30',
+  banner_enabled: 'false',
+  banner_ssh_ports: '22',
+  banner_http_ports: '80,443,8080,8443',
+  // 1.30.5 NetFlow traffic analysis: ONE toggle (traffic_enabled)
+  // owns the UDP listener AND the aggregator — the old flow_enabled /
+  // flow_retention_days / flow_max_rows keys are dormant history in
+  // the settings table (migration 0046 copied their live values
+  // onto the traffic_* keys). The raw ring is 7 days / 1,000,000
+  // rows, so the raw defaults map onto it exactly (168h / 1M).
+  traffic_enabled: 'false',
+  flow_ports: '2055,6343,4739',
+  traffic_5m_retention_days: '90',
+  traffic_hourly_retention_days: '365',
+  traffic_raw_retention_hours: '168',
+  traffic_raw_cap_rows: '1000000',
+  traffic_ioc_matching: 'true',
+  correlation_enabled: 'false',
+  correlation_auto_resolve_dhcp_churn: 'false',
+  correlation_disappeared_polls: '3',
+  correlation_run_on_ingest: 'true',
+  firewall_enabled: 'false',
+  firewall_vendor: 'opnsense',
+  firewall_collection: 'api,snmp,ssh',
+  firewall_unused_days: '30',
+  firewall_poll_minutes: '60',
+  discovery_poll_enabled: 'false',
+  discovery_poll_interval_minutes: '5',
+  discovery_poll_targets: '',
   zmap_enabled: 'false',
   zmap_default_rate: '10000',
   zmap_timeout_seconds: '0',
@@ -144,6 +229,15 @@ const ENGINE_SETTING_DEFAULTS: Record<string, string> = {
   subfinder_recursive: 'false',
   subfinder_sources: '',
   subfinder_timeout_seconds: '0',
+  // 1.29.0 Config drift: ON by default (unlike every other engine —
+  // Mo wants drift collection running), nightly 03:30, 90-day
+  // retention. The hour/minute are read by the scheduler at import
+  // (worker/celery_app.py + scheduler/beat_schedule.py), so changing
+  // them needs a scheduler restart — the section says so.
+  config_drift_enabled: 'true',
+  config_drift_hour: '3',
+  config_drift_minute: '30',
+  config_drift_retention_days: '90',
 }
 const ENGINE_SETTING_KEYS = Object.keys(ENGINE_SETTING_DEFAULTS)
 
@@ -154,6 +248,11 @@ const ENGINE_SETTING_KEYS = Object.keys(ENGINE_SETTING_DEFAULTS)
  *  sections were removed 2026-11-29 with the public scope checks. */
 const SECTION_KEYS: Record<SettingsSectionId, string[]> = {
   'scan-defaults': ['max_concurrent_scans', 'scan_retention_days', 'default_timing', 'notifications_enabled', 'rogue_alerts_enabled', 'auto_classification_mode', 'max_scan_hosts', 'dns_search_domain', 'dns_server'],
+  // 1.30.1 D4: ssh_username / ssh_password are NOT settings keys —
+  // the SSH login lives in the vault (kind ssh_password), managed
+  // in the Credentials section below. Sending them to PUT /settings
+  // 400s ("Unknown setting key(s)"), so they must never appear in
+  // SECTION_KEYS or settingsPayload.
   'seed-discovery': ['snmp_community', 'snmp_use_default_community', 'wmi_username', 'wmi_password', 'wmi_domain'],
   // 1.10.1: one section per engine, each with its own Save (the user
   // could not find a save for the new capabilities). The key lists
@@ -165,8 +264,39 @@ const SECTION_KEYS: Record<SettingsSectionId, string[]> = {
   'engine-nikto': ['nikto_enabled', 'nikto_tuning', 'nikto_timeout_seconds'],
   'engine-gobuster': ['gobuster_enabled', 'gobuster_threads', 'gobuster_wordlist'],
   'engine-ffuf': ['ffuf_enabled', 'ffuf_threads', 'ffuf_auto_calibrate', 'ffuf_match_codes', 'ffuf_wordlist'],
-  'engine-snmp': ['snmp_enabled', 'snmp_version', 'snmp_timeout_seconds', 'snmp_retries', 'snmp_communities'],
+  'engine-snmp': ['snmp_enabled', 'snmp_version', 'snmp_timeout_seconds', 'snmp_retries', 'snmp_communities', 'snmp_mib_groups', 'snmp_v3_default_user', 'snmp_trap_listener', 'snmp_trap_port', 'snmp_poll_minutes'],
   'engine-zmap': ['zmap_enabled', 'zmap_default_rate', 'zmap_timeout_seconds', 'zmap_max_runtime_seconds', 'zmap_cooldown_seconds'],
+  // 1.27.0 Deep Discovery methods (brief §8.2) — one section per
+  // method, each with its own Save. correlation_auto_resolve_* stays
+  // in the list but defaults OFF (Rev. 3: nothing auto-resolves in v1).
+  'engine-neighbours': ['neighbours_enabled', 'neighbours_cdp', 'neighbours_lldp', 'neighbours_capture_helper', 'neighbours_max_hops', 'neighbours_max_hosts'],
+  'engine-wmi': ['wmi_enabled', 'wmi_domain', 'wmi_username', 'wmi_transport_preference', 'wmi_timeout_seconds'],
+  // 1.28.0 SSH collector: enable + timeouts only. The credential
+  // itself lives in the vault (kind ssh_password), managed from the
+  // Seed discovery section above — never duplicated here.
+  'engine-ssh': ['ssh_enabled', 'ssh_command_timeout_seconds', 'ssh_connect_timeout_seconds'],
+  // 1.28.0 patch tracking: the global kill-switch and the posture
+  // score toggle, both on by default. When the kill-switch is off
+  // the nightly advisory step is skipped, the /patches nav item
+  // hides and GET /patch/* returns 403.
+  updates: ['patch_tracking_enabled', 'patch_score_enabled'],
+  // 1.29.0 Config drift: the kill-switch (ON by default), the
+  // nightly time, and the retention window. Credentials and the
+  // per-device collector picks are NOT settings keys — they live in
+  // their own tables, managed from this section via the drift API
+  // (see loadDrift / saveDriftCredential below).
+  'config-drift': ['config_drift_enabled', 'config_drift_hour', 'config_drift_minute', 'config_drift_retention_days'],
+  'engine-sweep': ['sweep_enabled', 'sweep_arp', 'sweep_icmp', 'sweep_dns', 'sweep_netbios', 'sweep_dhcp', 'sweep_seeds', 'sweep_exclusions', 'sweep_max_hosts'],
+  'engine-zeroconf': ['zeroconf_enabled', 'zeroconf_listen_seconds'],
+  'engine-banner': ['banner_enabled', 'banner_ssh_ports', 'banner_http_ports'],
+  'traffic': ['traffic_enabled', 'flow_ports', 'traffic_5m_retention_days', 'traffic_hourly_retention_days', 'traffic_raw_retention_hours', 'traffic_raw_cap_rows', 'traffic_ioc_matching'],
+  'engine-firewall': ['firewall_enabled', 'firewall_vendor', 'firewall_collection', 'firewall_unused_days', 'firewall_poll_minutes'],
+  'discovery-correlation': ['correlation_enabled', 'correlation_auto_resolve_dhcp_churn', 'correlation_disappeared_polls', 'correlation_run_on_ingest'],
+  'discovery-polling': ['discovery_poll_enabled', 'discovery_poll_interval_minutes', 'discovery_poll_targets'],
+  // 1.27.0 appearance: per-user, saved to /my-settings by the picker
+  // itself — no /settings keys, so the section's Save is a no-op save
+  // that just confirms the picker's state (see AppearancePicker).
+  appearance: [],
   radius: ['radius_enabled', 'radius_host', 'radius_port', 'radius_secret', 'radius_timeout', 'radius_retries', 'radius_role_map'],
   email: ['smtp_provider', 'smtp_host', 'smtp_port', 'smtp_use_tls', 'smtp_user', 'smtp_password', 'smtp_from'],
   notifications: ['telegram_bot_token'],
@@ -174,6 +304,10 @@ const SECTION_KEYS: Record<SettingsSectionId, string[]> = {
   // 1.12.0 syslog / SIEM: the global kill-switch (off by default),
   // the hostname the SIEM sees, the optional PEN, and the queue cap.
   syslog: ['syslog_enabled', 'syslog_hostname', 'syslog_pen', 'syslog_max_queued'],
+  // 1.18.0 syslog ingest (INBOUND): the kill-switch, the owned
+  // networks (what counts as yours), retention + caps, alert
+  // thresholds, the per-source rate cap, and the DNS toggle.
+  'syslog-ingest': ['syslog_ingest_enabled', 'syslog_ingest_owned_networks', 'syslog_ingest_raw_retention_hours', 'syslog_ingest_raw_cap_rows', 'syslog_ingest_minute_retention_days', 'syslog_ingest_hourly_retention_days', 'syslog_ingest_rate_threshold', 'syslog_ingest_rate_window_minutes', 'syslog_ingest_flood_threshold', 'syslog_ingest_silent_minutes', 'syslog_ingest_alert_cooldown_minutes', 'syslog_ingest_global_rate_cap', 'syslog_ingest_dns_enabled'],
   totp: ['totp_required_roles'],
   // 1.14.0 engine pack: Prowler (cloud), massdns, subfinder.
   'engine-prowler': ['prowler_enabled', 'prowler_default_severity', 'prowler_providers', 'prowler_timeout_seconds'],
@@ -183,6 +317,11 @@ const SECTION_KEYS: Record<SettingsSectionId, string[]> = {
   // saved through their own API (POST/PUT /engine-credentials), so
   // the section's Save persists the open draft (see saveCredDraft).
   'engine-credentials': [],
+  // 1.23.0 threat intelligence feeds: the kill-switch, the per-feed
+  // list (JSON), the recency filter, the allowlist, the blocklist
+  // token (masked secret, same "********" rule as the others), the
+  // optional abuse.ch key (masked), and the CVE watch list (JSON).
+  'threat-intel': ['ioc_enabled', 'ioc.feeds', 'ioc_event_max_age_days', 'ioc_allowlist', 'ioc_blocklist_token', 'abusech_auth_key', 'cve_watch_list'],
   // 1.10.7 ARP sources: no /settings keys — sources are saved through
   // their own API (POST/PUT /arp-sources), so the section's Save
   // persists the open draft instead of PUT /settings (see saveArpDraft).
@@ -202,7 +341,7 @@ type SectionFeedback = { kind: 'success' | 'error'; text: string } | undefined
  *  1.17.13: `className` carries the grid span (full-width sections
  *  take `lg:col-span-2`); padding is p-5, page-scoped to Settings. */
 function SectionCard({
-  id, title, collapsed, onToggle, onSave, saving, saveDisabled, feedback, children, className = '',
+  id, title, collapsed, onToggle, onSave, saving, saveDisabled, feedback, hidden, children, className = '',
 }: {
   id: string
   title: string
@@ -212,9 +351,15 @@ function SectionCard({
   saving?: boolean
   saveDisabled?: boolean
   feedback?: SectionFeedback
+  /** 1.25.0 page filter: a hidden section renders nothing at all. */
+  hidden?: boolean
   children: ReactNode
   className?: string
 }) {
+  // 1.25.0: filtered-out sections are gone from the page, not just
+  // folded away — the count ("N of 14 sections shown") counts what
+  // is actually on screen.
+  if (hidden) return null
   // 1.17.0: every section is an anchor target (`#section-<id>`) so
   // the global search can deep-link to it. scroll-mt keeps the card
   // title clear of the sticky header when scrolled into view.
@@ -337,6 +482,91 @@ function EngineRow({
     </div>
   )
 }
+/** 1.23.0 threat-intelligence feeds: the per-feed config stored in
+ *  the `ioc.feeds` setting (JSON string). One entry per feed —
+ *  enabled flag plus an optional key (only ever a key Mo already
+ *  has; nothing is signed up for). Warning lists are always on and
+ *  are not a feed entry. Unknown keys are dropped on read so a
+ *  hand-edited value can never add a feed the UI does not know. */
+const IOC_FEED_KEYS = ['circl', 'botvrij', 'drop'] as const
+type IocFeedKey = (typeof IOC_FEED_KEYS)[number]
+type IocFeedConfig = { enabled: boolean; key?: string }
+const IOC_FEED_LABELS: Record<IocFeedKey, string> = {
+  circl: 'CIRCL threat feed',
+  botvrij: 'botvrij.eu',
+  drop: 'Spamhaus DROP',
+}
+const IOC_FEED_NOTES: Record<IocFeedKey, string> = {
+  circl: 'Published by CIRCL, Luxembourg’s national CERT — free, no account needed.',
+  botvrij: 'Public feed of known-bad domains — free, no account needed.',
+  drop: 'Network ranges Spamhaus lists as hijacked — an address inside a listed range is flagged as inside a hijacked range, never as a botnet itself.',
+}
+function defaultIocFeeds(): Record<IocFeedKey, IocFeedConfig> {
+  return {
+    circl: { enabled: true },
+    botvrij: { enabled: true },
+    drop: { enabled: true },
+  }
+}
+function parseIocFeeds(value: unknown): Record<IocFeedKey, IocFeedConfig> {
+  const out = defaultIocFeeds()
+  let obj: unknown = value
+  if (typeof value === 'string') {
+    try {
+      obj = value.trim() ? JSON.parse(value) : {}
+    } catch {
+      return out
+    }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return out
+  for (const k of IOC_FEED_KEYS) {
+    const entry = (obj as Record<string, unknown>)[k]
+    if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+      const e = entry as Record<string, unknown>
+      out[k] = {
+        enabled: e.enabled === undefined ? true : e.enabled === true,
+        ...(typeof e.key === 'string' && e.key ? { key: e.key } : {}),
+      }
+    } else if (typeof entry === 'boolean') {
+      out[k] = { enabled: entry }
+    }
+  }
+  return out
+}
+
+/** Parse the CVE watch list (`cve_watch_list`, JSON list of
+ *  vendor/product strings). Accepts a comma-separated string too
+ *  (defensive — a hand-edited value). */
+function parseCveWatchList(value: unknown): string[] {
+  if (Array.isArray(value)) return value.map(String).map((s) => s.trim()).filter(Boolean)
+  if (typeof value === 'string') {
+    try {
+      const parsed = value.trim() ? JSON.parse(value) : []
+      if (Array.isArray(parsed)) return parsed.map(String).map((s) => s.trim()).filter(Boolean)
+    } catch {
+      // Not JSON — fall through to comma-separated.
+    }
+    return value.split(',').map((s) => s.trim()).filter(Boolean)
+  }
+  return []
+}
+
+/** Plain-words label for a feed status from GET /ioc/status. */
+function iocFeedStatusLabel(status?: string | null): string {
+  if (status === 'current') return 'Current'
+  if (status === 'failed') return 'Last fetch failed'
+  if (status === 'never_run') return 'Never fetched'
+  if (status === 'stale') return 'Stale'
+  if (status === 'partial') return 'Partial'
+  return status ?? 'Unknown'
+}
+function iocFeedStatusColor(status?: string | null): 'green' | 'amber' | 'red' | 'slate' {
+  if (status === 'current') return 'green'
+  if (status === 'partial' || status === 'stale') return 'amber'
+  if (status === 'failed') return 'red'
+  return 'slate'
+}
+
 /** Roles a RADIUS group can map to (new RBAC names). Old names the
  *  backend may still return are mapped for display: admin -> superadmin,
  *  network_admin -> senior, readonly -> junior. */
@@ -400,7 +630,15 @@ function parseRoleMap(value: unknown): RoleMapRow[] {
  *  the field is blank (its masked "********" is never sent back).
  *  Provider is derived from the kind for Prowler; for subfinder it
  *  is the source the key belongs to. */
-type CredKind = 'prowler_aws' | 'prowler_azure' | 'prowler_gcp' | 'subfinder'
+type CredKind = 'prowler_aws' | 'prowler_azure' | 'prowler_gcp' | 'subfinder' | 'ssh_password' | 'firewall_api' | 'snmp_v1v2c' | 'snmp_v3' | 'wmi'
+
+/** 1.30.1 D4: one home for credentials. Scope — global (the
+ *  default for everything), device (one host), group (every
+ *  device carrying one tag — tags are the only device grouping
+ *  in MosNIC), engine (one engine's runs only, scope_ref_text
+ *  = the engine slug). Resolution is most-specific-wins:
+ *  run-form entry > device > group > engine > global. */
+type CredScope = 'global' | 'device' | 'group' | 'engine'
 
 interface CredDraft {
   id?: string
@@ -411,6 +649,20 @@ interface CredDraft {
   tenant_id: string
   client_id: string
   subscription_id: string
+  /** 1.28.0: the SSH login username (identifiers.username) — the
+   *  only identifier an ssh_password row carries. */
+  username: string
+  /** 1.28.1: the OPNsense base URL (identifiers.base_url) for a
+   *  firewall_api row — the API key id is `username`, the API
+   *  secret is the encrypted secret. */
+  base_url: string
+  /** 1.30.1 D4: the WMI domain (identifiers.domain, optional)
+   *  for a wmi row. */
+  domain: string
+  scope: CredScope
+  scope_ref: string
+  /** 1.30.1 D4: the engine slug for scope 'engine'. */
+  scope_ref_text: string
   secret: string
   session_token: string
 }
@@ -420,7 +672,28 @@ const CRED_KIND_LABELS: Record<CredKind, string> = {
   prowler_azure: 'Prowler — Azure',
   prowler_gcp: 'Prowler — GCP',
   subfinder: 'subfinder — API key',
+  ssh_password: 'SSH — password login',
+  firewall_api: 'OPNsense API — key + secret',
+  snmp_v1v2c: 'SNMP — community (v2c)',
+  snmp_v3: 'SNMP — user (v3)',
+  wmi: 'WMI — Windows login',
 }
+
+/** Engine slugs a credential can be scoped to. These are the
+ *  engines that resolve vault credentials; seed discovery is a
+ *  scan stage, not an engine — an engine-scoped row never
+ *  applies there. The backend validates the slug against
+ *  ENGINE_SPECS, so a stale entry here can only hide an option,
+ *  never create a bad row. */
+const CRED_ENGINE_SLUGS: { slug: string; label: string }[] = [
+  { slug: 'neighbours', label: 'Neighbours' },
+  { slug: 'snmp', label: 'SNMP' },
+  { slug: 'wmi', label: 'WMI' },
+  { slug: 'ssh', label: 'SSH' },
+  { slug: 'sweep', label: 'LAN sweep' },
+  { slug: 'banner', label: 'Banner' },
+  { slug: 'firewall', label: 'Firewall' },
+]
 
 function newCredDraft(): CredDraft {
   return {
@@ -431,6 +704,12 @@ function newCredDraft(): CredDraft {
     tenant_id: '',
     client_id: '',
     subscription_id: '',
+    username: '',
+    base_url: '',
+    domain: '',
+    scope: 'global',
+    scope_ref: '',
+    scope_ref_text: '',
     secret: '',
     session_token: '',
   }
@@ -446,6 +725,12 @@ function credDraftFromRow(c: EngineCredential): CredDraft {
   d.tenant_id = c.identifiers.tenant_id || ''
   d.client_id = c.identifiers.client_id || ''
   d.subscription_id = c.identifiers.subscription_id || ''
+  d.username = c.identifiers.username || ''
+  d.base_url = c.identifiers.base_url || ''
+  d.domain = c.identifiers.domain || ''
+  d.scope = (c.scope === 'device' || c.scope === 'group' || c.scope === 'engine' ? c.scope : 'global')
+  d.scope_ref = c.scope_ref || ''
+  d.scope_ref_text = c.scope_ref_text || ''
   return d
 }
 
@@ -588,17 +873,82 @@ export default function Settings() {
   const [syslogHostname, setSyslogHostname] = useState('mosnic')
   const [syslogPen, setSyslogPen] = useState('')
   const [syslogMaxQueued, setSyslogMaxQueued] = useState(10000)
+  // 1.18.0 syslog ingest (INBOUND): the kill-switch, owned networks
+  // (what counts as yours), retention + caps, alert thresholds, the
+  // per-source rate cap, and the DNS toggle. Owned networks are one
+  // entry per line — "Label: 192.168.1.0/24" or a bare network.
+  const [siEnabled, setSiEnabled] = useState(false)
+  const [siOwnedNetworks, setSiOwnedNetworks] = useState('')
+  const [siRawRetentionHours, setSiRawRetentionHours] = useState(24)
+  const [siRawCapRows, setSiRawCapRows] = useState(500000)
+  const [siMinuteRetentionDays, setSiMinuteRetentionDays] = useState(90)
+  const [siHourlyRetentionDays, setSiHourlyRetentionDays] = useState(365)
+  const [siRateThreshold, setSiRateThreshold] = useState(500)
+  const [siRateWindowMinutes, setSiRateWindowMinutes] = useState(5)
+  const [siFloodThreshold, setSiFloodThreshold] = useState(10000)
+  const [siSilentMinutes, setSiSilentMinutes] = useState(30)
+  const [siAlertCooldownMinutes, setSiAlertCooldownMinutes] = useState(15)
+  const [siGlobalRateCap, setSiGlobalRateCap] = useState(5000)
+  const [siDnsEnabled, setSiDnsEnabled] = useState(true)
+  const [siSources, setSiSources] = useState<{ id: string; name: string; kind: string; enabled: boolean; status: string }[]>([])
+  // 1.23.0 threat intelligence feeds: the kill-switch (off by
+  // default), the per-feed list, the recency filter, the allowlist,
+  // the optional abuse.ch key (masked like the other secrets), the
+  // blocklist token (masked — "********" when one is saved), and the
+  // CVE watch list. Feed status comes from GET /ioc/status, loaded
+  // for superadmins below. The rotated token is shown once and never
+  // stored anywhere — not in state that survives the page, and never
+  // in localStorage.
+  const [iocEnabled, setIocEnabled] = useState(false)
+  const [iocFeeds, setIocFeeds] = useState<Record<IocFeedKey, IocFeedConfig>>(defaultIocFeeds())
+  const [iocMaxAgeDays, setIocMaxAgeDays] = useState(730)
+  const [iocAllowlist, setIocAllowlist] = useState('')
+  const [abusechAuthKey, setAbusechAuthKey] = useState('')
+  const [iocBlocklistToken, setIocBlocklistToken] = useState('')
+  const [iocStatus, setIocStatus] = useState<IocStatus | null>(null)
+  const [cveWatchList, setCveWatchList] = useState<string[]>([])
+  const [cveWatchDraft, setCveWatchDraft] = useState('')
+  const [rotateBusy, setRotateBusy] = useState(false)
+  const [rotatedToken, setRotatedToken] = useState<string | null>(null)
+  const [tokenCopied, setTokenCopied] = useState(false)
   const [emailTestRecipient, setEmailTestRecipient] = useState('')
-  // Seed discovery credentials (Alembic 0022, A9): the SNMP community
-  // string and the Windows credentials the seed-discovery stage uses.
-  // Both secrets come back masked ("********") when stored; sending
-  // the mask (or "") back keeps the stored value (backend rule, same
+  // 1.30.1 D4: legacy seed-discovery credential values (Alembic
+  // 0022, A9). The inputs are gone — the vault is the home — but
+  // the state still loads the rows and the saves still echo them
+  // back unchanged, so the inert rows are never wiped by a save.
+  // Secrets come back masked ("********") when stored; sending the
+  // mask (or "") back keeps the stored value (backend rule, same
   // as the RADIUS secret / SMTP password above).
   const [snmpCommunity, setSnmpCommunity] = useState('')
   const [snmpUseDefaultCommunity, setSnmpUseDefaultCommunity] = useState(false)
   const [wmiUsername, setWmiUsername] = useState('')
   const [wmiPassword, setWmiPassword] = useState('')
   const [wmiDomain, setWmiDomain] = useState('')
+  // 1.28.0 SSH collector credentials (password-only in v1 — no key
+  // field). They live in the vault (kind ssh_password), managed in
+  // the Credentials section below — never duplicated here. (Before
+  // 1.30.1 D4 the Seed discovery section held its own SSH inputs
+  // and upserted the global "SSH default login" row; that is gone
+  // — the row itself survives as an ordinary vault row.)
+  // 1.28.0 patch tracking (Updates section): the kill-switch and the
+  // posture-score toggle, both on by default.
+  const [patchTrackingEnabled, setPatchTrackingEnabled] = useState(true)
+  const [patchScoreEnabled, setPatchScoreEnabled] = useState(true)
+  // 1.29.0 Config drift: dedicated credential rows (config.approve,
+  // manager+) + the per-device collector pick (Q13 — the pick IS
+  // the path; the suggestion is only a pre-fill). Secrets are never
+  // returned by the API — the draft's secret is blank unless the
+  // user types a replacement. Loaded for admins alongside the ARP
+  // sources; a failed load leaves the section empty, never the page.
+  const [driftCredentials, setDriftCredentials] = useState<ConfigDriftCredential[]>([])
+  const [driftFamilies, setDriftFamilies] = useState<ConfigDriftFamily[]>([])
+  const [driftAssignments, setDriftAssignments] = useState<ConfigDriftAssignment[]>([])
+  const [driftLoading, setDriftLoading] = useState(false)
+  const [driftError, setDriftError] = useState('')
+  const [driftCredDraft, setDriftCredDraft] = useState<{ id?: string; name: string; kind: string; family: string; scope: string; username: string; secret: string } | null>(null)
+  const [driftCredSaving, setDriftCredSaving] = useState(false)
+  const [driftCredDeleteTarget, setDriftCredDeleteTarget] = useState<ConfigDriftCredential | null>(null)
+  const [driftAssignBusy, setDriftAssignBusy] = useState<Record<string, boolean>>({})
   // 1.10.0 engines: one state object for all 30 engine keys
   // (ENGINE_SETTING_DEFAULTS above) instead of 30 useState hooks.
   // Values are the backend's strings ("true"/"false", numbers as
@@ -634,6 +984,14 @@ export default function Settings() {
   const [credSaving, setCredSaving] = useState(false)
   const [credTestBusy, setCredTestBusy] = useState<Record<string, boolean>>({})
   const [credDeleteTarget, setCredDeleteTarget] = useState<EngineCredential | null>(null)
+  // 1.28.0: devices for the credential scope picker (device-scoped
+  // rows apply to one host). Loaded with the vault list; a failed
+  // load leaves the picker empty, never the page.
+  const [credDevices, setCredDevices] = useState<Device[]>([])
+  // 1.30.1 D4: tags for the group scope picker (a group-scoped row
+  // applies to every device carrying the tag — tags are the only
+  // device grouping in MosNIC). Same load pattern as the devices.
+  const [credTags, setCredTags] = useState<TagInfo[]>([])
   // TOTP: roles that must have two-factor enabled (comma-separated
   // role names; empty = nobody is forced). Backend stores it as the
   // totp_required_roles setting (JSON list, default []).
@@ -643,13 +1001,19 @@ export default function Settings() {
   const [busy, setBusy] = useState(false)
   // Collapsible sections (1.8.1): per-section collapse remembered in
   // localStorage; per-section save state + feedback, keyed by section.
-  const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>(() => {
-    try {
-      const raw = localStorage.getItem(SETTINGS_COLLAPSED_KEY)
-      return raw ? (JSON.parse(raw) as Record<string, boolean>) : {}
-    } catch {
-      return {}
-    }
+  // 1.25.0: the state lives in the shared useCollapseAll hook
+  // (frontend/src/components/useCollapseAll.ts) so My Settings and
+  // Roles use the same behaviour. Engine rows default COLLAPSED —
+  // the hook's `toggle` flips the effective state, which also fixes
+  // the old first-click-no-op: toggling a never-touched engine row
+  // used to store `true` (still collapsed) instead of expanding it.
+  const {
+    isCollapsed,
+    toggle: toggleSection,
+    collapseAll: collapseAllIds,
+    expandAll: expandAllIds,
+  } = useCollapseAll(SETTINGS_COLLAPSED_KEY, {
+    defaultCollapsed: (id) => id.startsWith('engine-'),
   })
   const [sectionBusy, setSectionBusy] = useState<Record<string, boolean>>({})
   const [sectionFeedback, setSectionFeedback] = useState<Record<string, SectionFeedback>>({})
@@ -657,6 +1021,119 @@ export default function Settings() {
   // persisted (a persisted filter would hide engines on the next
   // visit). It matches the engine name and its one-line summary.
   const [engineFilter, setEngineFilter] = useState('')
+  // 1.25.0 page filter (settings-ux-brief.md §5, D6) — the same
+  // transient pattern, extended to the whole page. Matches section
+  // titles + field labels + setting key names, case-insensitive
+  // substring. The keys are taken from the same SECTION_KEYS map the
+  // saves use, so a renamed key cannot drift out of the filter; the
+  // titles and labels are listed once per section below (the JSX
+  // field labels are the source of truth — update this list with
+  // them when a section gains or renames a field).
+  const [pageFilter, setPageFilter] = useState('')
+  const pageQuery = pageFilter.trim().toLowerCase()
+  const filtering = pageQuery !== ''
+  const SECTION_SEARCH_TEXT: Record<string, string> = {
+    'scan-defaults': 'Scan defaults Max concurrent scans Default timing template Data retention Notifications enabled Rogue device alerts Auto-classification Max hosts per scan DNS search domain DNS server',
+    'seed-discovery': 'Seed discovery SNMP WMI SSH default community public',
+    'updates': 'Updates Patch tracking Patch tracking enabled Patch score enabled',
+    'config-drift': 'Config drift Config drift enabled Nightly hour Nightly minute Retention days Collector Credentials Assignment',
+    'engine-credentials': 'Credentials Name Kind Source Access key id Session token Tenant id Client id Subscription id SSH Username Scope Device Group Tag Engine Password SNMP community WMI',
+    radius: 'RADIUS authentication RADIUS server Port Shared secret Timeout Retries Test username Test password',
+    email: 'Email SMTP Provider SMTP host Port Username App password From address Test recipient',
+    notifications: 'Notifications system Telegram bot token',
+    netbox: 'NetBox system default NetBox URL NetBox API token',
+    syslog: 'Syslog SIEM Syslog hostname IANA PEN Queue cap Owned networks Per-source rate cap',
+    'syslog-ingest': 'Syslog ingest Owned networks Per-source rate cap Raw lines kept Raw lines cap Minute rollups kept Hourly rollups kept Rate alert threshold Rate window Flood threshold Silence threshold Alert cooldown',
+    'threat-intel': 'Threat intelligence feeds CIRCL botvrij Spamhaus DROP abuse.ch key listings from the last Allowlist CVE watch Vendor or product Firewall blocklists blocklist token',
+    totp: 'Two-factor authentication Roles that require two-factor authentication Your own setup authenticator QR code backup codes',
+    'arp-sources': 'ARP sources Name Device kind Method Host Port Sync interval Priority API key API secret SSH username SSH password SSH private key SNMP username community security level Auth protocol Privacy protocol Privacy password SNMP context SNMP engine ID TLS fingerprint',
+    'discovery-correlation': 'Correlation Auto-resolve Disappeared polls Run on ingest Conflicts Merge',
+    'discovery-polling': 'Discovery polling Poll interval Poll targets Seed list',
+    appearance: 'Appearance Theme Icon set Topology icons Midnight teal Daylight Graphite violet Cisco stencils',
+    purge: 'Data retention purge ARP sync runs to keep Older than Findings severity',
+  }
+  function sectionSearchText(id: string): string {
+    if (id === 'engines') {
+      return `Engines ${ENGINE_ROWS.map((r) => `${r.name} ${engineSummary(r.id)}`).join(' ')}`
+    }
+    const keys = (SECTION_KEYS as Record<string, string[]>)[id] ?? []
+    return `${SECTION_SEARCH_TEXT[id] ?? ''} ${keys.join(' ')}`
+  }
+  function matchesSection(id: string): boolean {
+    if (!filtering) return true
+    return sectionSearchText(id).toLowerCase().includes(pageQuery)
+  }
+
+  /** What the user sees: the stored collapse state, except while
+   *  the page filter is active — then a matching card is shown
+   *  expanded even if the user had it collapsed (D6). Temporary
+   *  and never persisted. */
+  function effectiveCollapsed(id: string): boolean {
+    return filtering ? false : isCollapsed(id)
+  }
+
+  // 1.25.0: these MUST sit above the filter block below — the
+  // visibleFilterableIds .filter() reads isAdmin / canPurge while
+  // the component renders, so declaring them after it throws
+  // "Cannot access before initialization" and the whole page
+  // crashes (found by the 1.25.0 browser pass).
+  const { hasPermission, isAdmin } = useAuth()
+  // Viewing settings needs settings.view (route guard); changing them
+  // needs settings.edit — without it the form is read-only.
+  const canEdit = hasPermission('settings.edit')
+  const canPurge = hasPermission('purge.run')
+  // 1.29.0 Config drift: credentials + collector picks need
+  // config.approve (manager+), like a baseline approval.
+  const canApproveDrift = hasPermission('config.approve')
+
+  /** The 12 engine rows in the Engines group (1.17.13, brief §3.2).
+   *  The summary says the engine's job in plain words plus its key
+   *  defaults — it is what the §3.6 filter matches on, so a summary
+   *  that only listed values could never be found by job.
+   *  1.25.2: this MUST sit above the filter block below — the
+   *  engines search text (sectionSearchText) maps over it while the
+   *  component renders, so declaring it after the block crashed
+   *  the page the moment the user typed in the filter ("Cannot
+   *  access '$f' before initialization", found by the 1.25.1
+   *  browser pass). A plain literal, no dependencies, so moving it
+   *  is safe. */
+  const ENGINE_ROWS: { id: SettingsSectionId; name: string; enabledKey: string }[] = [
+    { id: 'engine-harvester', name: 'theHarvester', enabledKey: 'harvester_enabled' },
+    { id: 'engine-masscan', name: 'Masscan', enabledKey: 'masscan_enabled' },
+    { id: 'engine-amass', name: 'Amass', enabledKey: 'amass_enabled' },
+    { id: 'engine-whatweb', name: 'WhatWeb', enabledKey: 'whatweb_enabled' },
+    { id: 'engine-nikto', name: 'Nikto', enabledKey: 'nikto_enabled' },
+    { id: 'engine-gobuster', name: 'Gobuster', enabledKey: 'gobuster_enabled' },
+    { id: 'engine-ffuf', name: 'ffuf', enabledKey: 'ffuf_enabled' },
+    { id: 'engine-snmp', name: 'SNMP', enabledKey: 'snmp_enabled' },
+    { id: 'engine-zmap', name: 'ZMap', enabledKey: 'zmap_enabled' },
+    { id: 'engine-prowler', name: 'Prowler', enabledKey: 'prowler_enabled' },
+    { id: 'engine-massdns', name: 'massdns', enabledKey: 'massdns_enabled' },
+    { id: 'engine-subfinder', name: 'subfinder', enabledKey: 'subfinder_enabled' },
+    // 1.27.0 Deep Discovery methods.
+    { id: 'engine-neighbours', name: 'Neighbours', enabledKey: 'neighbours_enabled' },
+    { id: 'engine-wmi', name: 'WMI', enabledKey: 'wmi_enabled' },
+    // 1.28.0 SSH collector — the Linux equivalent of WMI.
+    { id: 'engine-ssh', name: 'SSH', enabledKey: 'ssh_enabled' },
+    { id: 'engine-sweep', name: 'LAN sweep', enabledKey: 'sweep_enabled' },
+    { id: 'engine-zeroconf', name: 'mDNS / SSDP', enabledKey: 'zeroconf_enabled' },
+    { id: 'engine-banner', name: 'Banner', enabledKey: 'banner_enabled' },
+    { id: 'traffic', name: 'Traffic (NetFlow)', enabledKey: 'traffic_enabled' },
+    { id: 'engine-firewall', name: 'Firewall', enabledKey: 'firewall_enabled' },
+  ]
+
+  /** Every collapsible unit on the page (1.25.0): the 17 section
+   *  cards plus the Engines container. Engine rows are appended
+   *  separately (they default collapsed). */
+  const SECTION_IDS: string[] = ['scan-defaults', 'seed-discovery', 'engine-credentials', 'radius', 'email', 'notifications', 'netbox', 'syslog', 'syslog-ingest', 'threat-intel', 'updates', 'config-drift', 'arp-sources', 'totp', 'purge', 'discovery-correlation', 'discovery-polling', 'appearance']
+  /** The filterable units this user can see (ARP sources only for
+   *  admins, purge only for users who may purge) and how many of
+   *  them match — the "N of M sections shown" count. */
+  const FILTERABLE_IDS = [...SECTION_IDS, 'engines']
+  const visibleFilterableIds = FILTERABLE_IDS.filter(
+    (id) => (id === 'arp-sources' ? isAdmin : id === 'purge' ? canPurge : true),
+  )
+  const matchingSectionCount = visibleFilterableIds.filter(matchesSection).length
   const { push } = useToast()
   // Data retention purges reuse the same purge endpoints as the list
   // pages (scans/reports/devices/findings/logs) and need purge.run.
@@ -739,12 +1216,6 @@ export default function Settings() {
       push('error', getErrorMessage(err))
     }
   }
-  const { hasPermission, isAdmin } = useAuth()
-  // Viewing settings needs settings.view (route guard); changing them
-  // needs settings.edit — without it the form is read-only.
-  const canEdit = hasPermission('settings.edit')
-  const canPurge = hasPermission('purge.run')
-
   // 1.10.7: the ARP sources section is superadmin-only, so the list
   // is only fetched for superadmins. Same for the 1.14.0 engine
   // credentials vault (settings.edit is superadmin-only).
@@ -752,6 +1223,30 @@ export default function Settings() {
     if (isAdmin) {
       void loadArpSources()
       void loadCredentials()
+      // 1.29.0: Config drift credentials, families and assignments.
+      void loadDrift()
+      // 1.28.0: devices for the credential scope picker (a failed
+      // load leaves the picker empty, never the page).
+      api
+        .get<Device[]>('/devices?skip=0&limit=500')
+        .then((rows) => setCredDevices(asArray<Device>(rows)))
+        .catch(() => setCredDevices([]))
+      // 1.30.1 D4: tags for the group scope picker — same pattern.
+      api.getTags()
+        .then((rows) => setCredTags(asArray<TagInfo>(rows)))
+        .catch(() => setCredTags([]))
+      // 1.18.0: the syslog ingest sources list in the section below
+      // (read-only here — sources are managed on the Syslog ingest
+      // page). A failure leaves the list empty, never the page.
+      api.listSyslogIngestSources()
+        .then((rows) => setSiSources(rows.map((s) => ({ id: s.id, name: s.name, kind: s.kind, enabled: s.enabled, status: s.status }))))
+        .catch(() => setSiSources([]))
+      // 1.23.0: the threat-feed status for the section below
+      // (read-only here — a failure leaves the status lines blank,
+      // never the page).
+      getIocStatus()
+        .then(setIocStatus)
+        .catch(() => setIocStatus(null))
     }
     // loadArpSources / loadCredentials are hoisted function
     // declarations below.
@@ -803,13 +1298,54 @@ export default function Settings() {
     if (has('syslog_hostname')) setSyslogHostname(typeof s.syslog_hostname === 'string' && s.syslog_hostname ? s.syslog_hostname : 'mosnic')
     if (has('syslog_pen')) setSyslogPen(typeof s.syslog_pen === 'string' ? s.syslog_pen : '')
     if (has('syslog_max_queued')) setSyslogMaxQueued(toNum(s.syslog_max_queued, 10000))
-    // Seed discovery (Alembic 0022, A9): the SNMP community and WMI
-    // credentials. Secrets arrive masked ("********") when stored.
+    // 1.18.0 syslog ingest (INBOUND): off by default. The owned
+    // networks value is stored as text (one entry per line, or a
+    // JSON object/list) — keep it verbatim in the editor. A value
+    // that arrives as a list/object is shown one entry per line.
+    if (has('syslog_ingest_enabled')) setSiEnabled(s.syslog_ingest_enabled === undefined ? false : String(s.syslog_ingest_enabled) === 'true')
+    if (has('syslog_ingest_owned_networks')) {
+      const v = s.syslog_ingest_owned_networks
+      if (typeof v === 'string') setSiOwnedNetworks(v)
+      else if (Array.isArray(v)) setSiOwnedNetworks(v.map((e) => typeof e === 'string' ? e : JSON.stringify(e)).join('\n'))
+      else if (v && typeof v === 'object') setSiOwnedNetworks(Object.entries(v as Record<string, string>).map(([k, net]) => `${k}: ${net}`).join('\n'))
+      else setSiOwnedNetworks('')
+    }
+    if (has('syslog_ingest_raw_retention_hours')) setSiRawRetentionHours(toNum(s.syslog_ingest_raw_retention_hours, 24))
+    if (has('syslog_ingest_raw_cap_rows')) setSiRawCapRows(toNum(s.syslog_ingest_raw_cap_rows, 500000))
+    if (has('syslog_ingest_minute_retention_days')) setSiMinuteRetentionDays(toNum(s.syslog_ingest_minute_retention_days, 90))
+    if (has('syslog_ingest_hourly_retention_days')) setSiHourlyRetentionDays(toNum(s.syslog_ingest_hourly_retention_days, 365))
+    if (has('syslog_ingest_rate_threshold')) setSiRateThreshold(toNum(s.syslog_ingest_rate_threshold, 500))
+    if (has('syslog_ingest_rate_window_minutes')) setSiRateWindowMinutes(toNum(s.syslog_ingest_rate_window_minutes, 5))
+    if (has('syslog_ingest_flood_threshold')) setSiFloodThreshold(toNum(s.syslog_ingest_flood_threshold, 10000))
+    if (has('syslog_ingest_silent_minutes')) setSiSilentMinutes(toNum(s.syslog_ingest_silent_minutes, 30))
+    if (has('syslog_ingest_alert_cooldown_minutes')) setSiAlertCooldownMinutes(toNum(s.syslog_ingest_alert_cooldown_minutes, 15))
+    if (has('syslog_ingest_global_rate_cap')) setSiGlobalRateCap(toNum(s.syslog_ingest_global_rate_cap, 5000))
+    if (has('syslog_ingest_dns_enabled')) setSiDnsEnabled(s.syslog_ingest_dns_enabled === undefined ? true : String(s.syslog_ingest_dns_enabled) === 'true')
+    // 1.23.0 threat intelligence feeds: off by default. The feeds
+    // value is a JSON string; the blocklist token and the abuse.ch
+    // key arrive masked ("********") when stored — sending that back
+    // keeps the stored value (backend rule, same as the others).
+    if (has('ioc_enabled')) setIocEnabled(s.ioc_enabled === undefined ? false : String(s.ioc_enabled) === 'true')
+    if (has('ioc.feeds')) setIocFeeds(parseIocFeeds(s['ioc.feeds']))
+    if (has('ioc_event_max_age_days')) setIocMaxAgeDays(toNum(s.ioc_event_max_age_days, 730))
+    if (has('ioc_allowlist')) setIocAllowlist(typeof s.ioc_allowlist === 'string' ? s.ioc_allowlist : '')
+    if (has('ioc_blocklist_token')) setIocBlocklistToken(typeof s.ioc_blocklist_token === 'string' ? s.ioc_blocklist_token : '')
+    if (has('abusech_auth_key')) setAbusechAuthKey(typeof s.abusech_auth_key === 'string' ? s.abusech_auth_key : '')
+    if (has('cve_watch_list')) setCveWatchList(parseCveWatchList(s.cve_watch_list))
+    // Seed discovery legacy credentials (Alembic 0022, A9): loaded
+    // only so saves echo them back unchanged (see the state
+    // comment above). Secrets arrive masked ("********") when stored.
     if (has('snmp_community')) setSnmpCommunity(typeof s.snmp_community === 'string' ? s.snmp_community : '')
     if (has('snmp_use_default_community')) setSnmpUseDefaultCommunity(s.snmp_use_default_community === undefined ? false : String(s.snmp_use_default_community) === 'true')
     if (has('wmi_username')) setWmiUsername(typeof s.wmi_username === 'string' ? s.wmi_username : '')
     if (has('wmi_password')) setWmiPassword(typeof s.wmi_password === 'string' ? s.wmi_password : '')
     if (has('wmi_domain')) setWmiDomain(typeof s.wmi_domain === 'string' ? s.wmi_domain : '')
+    // 1.30.1 D4: SSH collector credentials live in the vault, not
+    // in settings — they are managed in the Credentials section
+    // below, never from GET /settings.
+    // 1.28.0 patch tracking toggles (Updates section) — on by default.
+    if (has('patch_tracking_enabled')) setPatchTrackingEnabled(s.patch_tracking_enabled === undefined ? true : String(s.patch_tracking_enabled) === 'true')
+    if (has('patch_score_enabled')) setPatchScoreEnabled(s.patch_score_enabled === undefined ? true : String(s.patch_score_enabled) === 'true')
     // 1.10.0 engines: merge every engine key the backend returned
     // into the single engineSettings object (missing keys keep the
     // defaults from ENGINE_SETTING_DEFAULTS).
@@ -881,16 +1417,9 @@ export default function Settings() {
     if (!hash.startsWith('#section-')) return
     const id = hash.slice('#section-'.length)
     if (!id) return
-    setCollapsedSections((prev) => {
-      if (prev[id] === false) return prev
-      const next = { ...prev, [id]: false }
-      try {
-        localStorage.setItem(SETTINGS_COLLAPSED_KEY, JSON.stringify(next))
-      } catch {
-        // Storage unavailable — the expand still applies this visit.
-      }
-      return next
-    })
+    // 1.25.0: expand via the shared hook (persists the expansion,
+    // so the section stays open on the next visit too).
+    expandAllIds([id])
     const t = window.setTimeout(() => {
       document.getElementById(`section-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
     }, 100)
@@ -961,14 +1490,53 @@ export default function Settings() {
       syslog_hostname: syslogHostname.trim() || 'mosnic',
       syslog_pen: syslogPen.trim(),
       syslog_max_queued: String(syslogMaxQueued),
-      // Seed discovery (Alembic 0022, A9): the SNMP community and WMI
-      // credentials. Sending "********" (or "") back keeps the stored
-      // secret (backend rule, same as the other secrets).
+      // Syslog ingest (1.18.0, INBOUND): the kill-switch, owned
+      // networks (one entry per line), retention + caps, alert
+      // thresholds, the global rate cap, and the DNS toggle.
+      // Turning it on with an empty owned list seeds /24s from the
+      // inventory (backend hook) — the seeded list comes back on
+      // the next load.
+      syslog_ingest_enabled: String(siEnabled),
+      syslog_ingest_owned_networks: siOwnedNetworks.trim(),
+      syslog_ingest_raw_retention_hours: String(siRawRetentionHours),
+      syslog_ingest_raw_cap_rows: String(siRawCapRows),
+      syslog_ingest_minute_retention_days: String(siMinuteRetentionDays),
+      syslog_ingest_hourly_retention_days: String(siHourlyRetentionDays),
+      syslog_ingest_rate_threshold: String(siRateThreshold),
+      syslog_ingest_rate_window_minutes: String(siRateWindowMinutes),
+      syslog_ingest_flood_threshold: String(siFloodThreshold),
+      syslog_ingest_silent_minutes: String(siSilentMinutes),
+      syslog_ingest_alert_cooldown_minutes: String(siAlertCooldownMinutes),
+      syslog_ingest_global_rate_cap: String(siGlobalRateCap),
+      syslog_ingest_dns_enabled: String(siDnsEnabled),
+      // Threat intelligence feeds (1.23.0): the kill-switch, the
+      // per-feed list, the recency filter, the allowlist, the
+      // blocklist token and the abuse.ch key (sending "********"
+      // back keeps the stored secret), and the CVE watch list.
+      ioc_enabled: String(iocEnabled),
+      'ioc.feeds': JSON.stringify(iocFeeds),
+      ioc_event_max_age_days: String(iocMaxAgeDays),
+      ioc_allowlist: iocAllowlist.trim(),
+      ioc_blocklist_token: iocBlocklistToken,
+      abusech_auth_key: abusechAuthKey,
+      cve_watch_list: JSON.stringify(cveWatchList),
+      // Seed discovery legacy credentials (Alembic 0022, A9): echoed
+      // back unchanged so the inert rows survive a save — the UI no
+      // longer edits them (1.30.1 D4). Sending "********" (or "")
+      // back keeps the stored secret (backend rule, same as the
+      // other secrets).
       snmp_community: snmpCommunity,
       snmp_use_default_community: String(snmpUseDefaultCommunity),
       wmi_username: wmiUsername.trim(),
       wmi_password: wmiPassword,
       wmi_domain: wmiDomain.trim(),
+      // 1.30.1 D4: SSH logins are NOT sent here — they live in the
+      // vault (kind ssh_password), managed in the Credentials
+      // section below. PUT /settings 400s on ssh_username /
+      // ssh_password (they are not settings keys).
+      // 1.28.0 patch tracking toggles (Updates section).
+      patch_tracking_enabled: String(patchTrackingEnabled),
+      patch_score_enabled: String(patchScoreEnabled),
       // Roles that must have TOTP enabled (empty list = nobody forced).
       totp_required_roles: JSON.stringify(
         totpRequiredRoles.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean),
@@ -1003,50 +1571,24 @@ export default function Settings() {
     }
   }
 
-  function toggleSection(id: string) {
-    setCollapsedSections((prev) => {
-      const next = { ...prev, [id]: !prev[id] }
-      try {
-        localStorage.setItem(SETTINGS_COLLAPSED_KEY, JSON.stringify(next))
-      } catch {
-        // Storage unavailable (private mode) — collapse still works
-        // for this visit, it just is not remembered.
-      }
-      return next
-    })
-  }
-
-  /** Props shared by every saveable section card. */
+  /** Props shared by every saveable section card. While the page
+   *  filter is active a matching card is shown EXPANDED even if the
+   *  user had it collapsed — otherwise the matched field would sit
+   *  hidden inside a collapsed card and the filter would look
+   *  broken. Temporary and never persisted: clearing the filter
+   *  restores the stored collapse state exactly. */
   function sectionProps(id: SettingsSectionId) {
     return {
       id,
-      collapsed: !!collapsedSections[id],
+      collapsed: effectiveCollapsed(id),
       onToggle: toggleSection,
       onSave: () => void saveSection(id),
       saving: !!sectionBusy[id],
       saveDisabled: !canEdit,
       feedback: sectionFeedback[id],
+      hidden: filtering && !matchesSection(id),
     }
   }
-
-  /** The 12 engine rows in the Engines group (1.17.13, brief §3.2).
-   *  The summary says the engine's job in plain words plus its key
-   *  defaults — it is what the §3.6 filter matches on, so a summary
-   *  that only listed values could never be found by job. */
-  const ENGINE_ROWS: { id: SettingsSectionId; name: string; enabledKey: string }[] = [
-    { id: 'engine-harvester', name: 'theHarvester', enabledKey: 'harvester_enabled' },
-    { id: 'engine-masscan', name: 'Masscan', enabledKey: 'masscan_enabled' },
-    { id: 'engine-amass', name: 'Amass', enabledKey: 'amass_enabled' },
-    { id: 'engine-whatweb', name: 'WhatWeb', enabledKey: 'whatweb_enabled' },
-    { id: 'engine-nikto', name: 'Nikto', enabledKey: 'nikto_enabled' },
-    { id: 'engine-gobuster', name: 'Gobuster', enabledKey: 'gobuster_enabled' },
-    { id: 'engine-ffuf', name: 'ffuf', enabledKey: 'ffuf_enabled' },
-    { id: 'engine-snmp', name: 'SNMP', enabledKey: 'snmp_enabled' },
-    { id: 'engine-zmap', name: 'ZMap', enabledKey: 'zmap_enabled' },
-    { id: 'engine-prowler', name: 'Prowler', enabledKey: 'prowler_enabled' },
-    { id: 'engine-massdns', name: 'massdns', enabledKey: 'massdns_enabled' },
-    { id: 'engine-subfinder', name: 'subfinder', enabledKey: 'subfinder_enabled' },
-  ]
 
   function engineSummary(id: SettingsSectionId): string {
     switch (id) {
@@ -1074,6 +1616,22 @@ export default function Settings() {
         return `Bulk DNS resolution — resolves many names at once, ${eng('massdns_record_types')} records`
       case 'engine-subfinder':
         return 'Passive subdomain discovery — finds subdomains without touching the target'
+      case 'engine-neighbours':
+        return 'CDP / LLDP neighbours — confirmed links in the topology, via SNMP (raw capture needs the host helper)'
+      case 'engine-wmi':
+        return 'Windows inventory — WMI / WinRM / CIM, read-only'
+      case 'engine-ssh':
+        return 'Linux inventory — SSH collector, read-only'
+      case 'engine-sweep':
+        return 'LAN sweep — ARP + ICMP + DNS + NetBIOS + DHCP census'
+      case 'engine-zeroconf':
+        return 'mDNS / SSDP — advertised services, needs the host capture helper to see multicast'
+      case 'engine-banner':
+        return 'SSH + HTTP(S) banners and host-key fingerprints — no login, ever'
+      case 'traffic':
+        return 'NetFlow / sFlow / IPFIX traffic analysis — 5-minute rollups, top talkers, apps, domains'
+      case 'engine-firewall':
+        return 'OPNsense firewall discovery — rules, NAT, objects, VPN, read-only'
       default:
         return ''
     }
@@ -1083,9 +1641,12 @@ export default function Settings() {
    *  keeps all engines expanded today sees 12 collapsed rows
    *  instead). A stored `false` still expands the row, so a user
    *  who already opened an engine keeps it open. Other sections
-   *  keep today's default: expanded unless stored collapsed. */
+   *  keep today's default: expanded unless stored collapsed.
+   *  1.25.0: via the shared hook — `toggle` flips the effective
+   *  state, so the first click on a never-touched row expands it
+   *  (before this hook it stored `true` and the row stayed shut). */
   function isEngineCollapsed(id: string): boolean {
-    return collapsedSections[id] !== false
+    return isCollapsed(id)
   }
 
   /** Props shared by every engine row (same Save semantics as the
@@ -1119,38 +1680,23 @@ export default function Settings() {
    *  all 12 rows). */
   const visibleEngineIds = new Set(visibleEngineRows.map((r) => r.id))
 
+  const ALL_COLLAPSE_IDS = [...SECTION_IDS, 'engines', ...ENGINE_ROWS.map((r) => r.id)]
+
   /** Collapse every section and every engine row (1.17.13, §3.3). */
   function collapseAllSections() {
-    const all: Record<string, boolean> = {}
-    const ids: string[] = ['scan-defaults', 'seed-discovery', 'engine-credentials', 'radius', 'email', 'notifications', 'netbox', 'syslog', 'arp-sources', 'totp', 'purge']
-    for (const id of [...ids, ...ENGINE_ROWS.map((r) => r.id)]) all[id] = true
-    try {
-      localStorage.setItem(SETTINGS_COLLAPSED_KEY, JSON.stringify(all))
-    } catch {
-      // Storage unavailable — the collapse still applies this visit.
-    }
-    setCollapsedSections(all)
+    collapseAllIds(ALL_COLLAPSE_IDS)
   }
 
   /** Expand every section. While a filter is active, only the
    *  matching engine rows expand — expanding rows the user cannot
    *  see would be invisible work with visible side effects (§3.6).
-   *  Hidden rows keep the collapse state they had. */
+   *  Hidden rows keep the collapse state they had. The filter-time
+   *  expand is not persisted; the unfiltered expand is. */
   function expandAllSections() {
-    const all: Record<string, boolean> = {}
-    const ids: string[] = ['scan-defaults', 'seed-discovery', 'engine-credentials', 'radius', 'email', 'notifications', 'netbox', 'syslog', 'arp-sources', 'totp', 'purge']
-    for (const id of ids) all[id] = false
     if (engineFilter.trim()) {
-      for (const row of visibleEngineRows) all[row.id] = false
-      setCollapsedSections((prev) => ({ ...prev, ...all }))
+      expandAllIds([...SECTION_IDS, ...visibleEngineRows.map((r) => r.id)], false)
     } else {
-      for (const row of ENGINE_ROWS) all[row.id] = false
-      try {
-        localStorage.setItem(SETTINGS_COLLAPSED_KEY, JSON.stringify(all))
-      } catch {
-        // Storage unavailable — the expand still applies this visit.
-      }
-      setCollapsedSections(all)
+      expandAllIds(ALL_COLLAPSE_IDS)
     }
   }
 
@@ -1214,6 +1760,56 @@ export default function Settings() {
     }
   }
 
+  /** 1.23.0: rotate the blocklist token. The new token is shown
+   *  once, right here — copy it now, because it is never shown
+   *  again and never stored in the browser. */
+  async function rotateBlocklistToken() {
+    setRotateBusy(true)
+    setTokenCopied(false)
+    try {
+      const res = await rotateIocToken()
+      setRotatedToken(res.token)
+      // A token exists now (the settings value still reads masked).
+      setIocBlocklistToken(MASKED_SECRET)
+      push('success', 'Blocklist token rotated — copy the new token now, it will not be shown again.')
+    } catch (err) {
+      push('error', getErrorMessage(err))
+    } finally {
+      setRotateBusy(false)
+    }
+  }
+
+  async function copyRotatedToken() {
+    if (!rotatedToken) return
+    try {
+      await navigator.clipboard.writeText(rotatedToken)
+      setTokenCopied(true)
+    } catch {
+      // Clipboard unavailable (old browser, no permission) — the
+      // token is still on screen to copy by hand.
+      push('error', 'Could not copy automatically — select the token and copy it by hand.')
+    }
+  }
+
+  /** 1.23.0: one blocklist file's address, with the token in it
+   *  when a fresh one was just rotated (shown once); otherwise the
+   *  placeholder form, since the stored token is never shown back. */
+  function blocklistUrl(file: string): string {
+    const base = `${window.location.origin}/api/v1/ioc/${file}`
+    return rotatedToken ? `${base}?token=${rotatedToken}` : `${base}?token=<token>`
+  }
+
+  function addCveWatchEntry() {
+    const value = cveWatchDraft.trim()
+    if (!value) return
+    if (cveWatchList.some((e) => e.toLowerCase() === value.toLowerCase())) {
+      push('info', `"${value}" is already on the watch list`)
+      return
+    }
+    setCveWatchList([...cveWatchList, value])
+    setCveWatchDraft('')
+  }
+
   /* ---------- 1.10.7 ARP sources (superadmin only) ----------
    * One source = one device + one method. Methods are filtered by
    * kind (ARP_METHODS_BY_KIND) — ASA never offers SNMP. The
@@ -1232,18 +1828,110 @@ export default function Settings() {
     }
   }
 
+  /* ---------- 1.29.0 Config drift (manager+ for credentials/picks) --
+   * Dedicated credential rows + the per-device collector pick (Q13).
+   * The pick is the only thing that decides collection: a box with
+   * no pick gets NO collector until someone sets one here. The
+   * suggestion from discovery data is shown as the pre-filled value
+   * in the dropdown — picking it is still the user's decision. */
+
+  async function loadDrift() {
+    setDriftLoading(true)
+    setDriftError('')
+    try {
+      const [creds, fams, assigns] = await Promise.all([
+        listConfigDriftCredentials(),
+        listConfigDriftFamilies(),
+        listConfigDriftAssignments(),
+      ])
+      setDriftCredentials(asArray<ConfigDriftCredential>(creds))
+      setDriftFamilies(asArray<ConfigDriftFamily>(fams))
+      setDriftAssignments(asArray<ConfigDriftAssignment>(assigns))
+    } catch (err) {
+      setDriftError(getErrorMessage(err))
+    } finally {
+      setDriftLoading(false)
+    }
+  }
+
+  async function saveDriftCredential() {
+    if (!driftCredDraft) return
+    if (!driftCredDraft.name.trim()) {
+      push('error', 'A credential needs a name')
+      return
+    }
+    if (!driftCredDraft.id && !driftCredDraft.secret.trim()) {
+      push('error', 'A new credential needs a secret')
+      return
+    }
+    setDriftCredSaving(true)
+    try {
+      const saved = await saveConfigDriftCredential({
+        id: driftCredDraft.id,
+        name: driftCredDraft.name.trim(),
+        kind: driftCredDraft.kind,
+        family: driftCredDraft.family || null,
+        scope: driftCredDraft.scope.trim() || null,
+        username: driftCredDraft.username.trim() || null,
+        // The masked placeholder keeps the stored secret (backend
+        // rule); a blank secret on an edit keeps it too.
+        secret: driftCredDraft.secret,
+      })
+      setDriftCredentials((prev) => {
+        const rest = prev.filter((c) => c.id !== saved.id)
+        return [...rest, saved].sort((a, b) => a.name.localeCompare(b.name))
+      })
+      setDriftCredDraft(null)
+      push('success', 'Config credential saved')
+    } catch (err) {
+      push('error', getErrorMessage(err))
+    } finally {
+      setDriftCredSaving(false)
+    }
+  }
+
+  async function deleteDriftCredential() {
+    if (!driftCredDeleteTarget) return
+    try {
+      await deleteConfigDriftCredential(driftCredDeleteTarget.id)
+      setDriftCredentials((prev) => prev.filter((c) => c.id !== driftCredDeleteTarget.id))
+      setDriftCredDeleteTarget(null)
+      push('success', 'Config credential deleted')
+    } catch (err) {
+      push('error', getErrorMessage(err))
+    }
+  }
+
+  async function setDriftPick(deviceId: string, family: string | null) {
+    setDriftAssignBusy((prev) => ({ ...prev, [deviceId]: true }))
+    try {
+      const updated = await setConfigDriftAssignment(deviceId, family)
+      setDriftAssignments((prev) =>
+        prev.map((a) => (a.device_id === deviceId ? { ...a, collector_family: updated.collector_family, method: updated.method } : a)),
+      )
+      push('success', family ? `Collector set to ${family}` : 'Collector pick cleared — this box will not be collected')
+    } catch (err) {
+      push('error', getErrorMessage(err))
+    } finally {
+      setDriftAssignBusy((prev) => ({ ...prev, [deviceId]: false }))
+    }
+  }
+
   /* ---------- 1.14.0 engine credentials (superadmin only) ----------
    * Read-only cloud keys for Prowler and API keys for subfinder's
    * keyed sources. Secrets are encrypted in the vault and never
    * returned — the list shows names, providers and the last test. */
 
-  async function loadCredentials() {
+  async function loadCredentials(): Promise<EngineCredential[]> {
     setCredLoading(true)
     setCredError('')
     try {
-      setCredentials(asArray<EngineCredential>(await listEngineCredentials()))
+      const rows = asArray<EngineCredential>(await listEngineCredentials())
+      setCredentials(rows)
+      return rows
     } catch (err) {
       setCredError(getErrorMessage(err))
+      return []
     } finally {
       setCredLoading(false)
     }
@@ -1253,10 +1941,35 @@ export default function Settings() {
     setSectionFeedback((prev) => ({ ...prev, 'engine-credentials': { kind: 'error', text } }))
   }
 
+  /** Hostname (or IP) for a device-scoped credential row; falls
+   *  back to the raw id when the device list did not load. */
+  function credDeviceLabel(id: string | null | undefined): string {
+    if (!id) return ''
+    const d = credDevices.find((x) => String(x.id) === String(id))
+    return d ? (d.hostname || d.ip) : id
+  }
+
+  /** Tag name for a group-scoped credential row; falls back to the
+   *  raw id when the tag list did not load (or the tag was deleted
+   *  — the row then matches nothing until it is re-scoped). */
+  function credTagLabel(id: string | null | undefined): string {
+    if (!id) return ''
+    const t = credTags.find((x) => String(x.id) === String(id))
+    return t ? t.name : id
+  }
+
+  /** Plain-language scope for one vault row, for the list. */
+  function credScopeLabel(c: EngineCredential): string {
+    if (c.scope === 'device') return `device: ${credDeviceLabel(c.scope_ref)}`
+    if (c.scope === 'group') return `group: ${credTagLabel(c.scope_ref)}`
+    if (c.scope === 'engine') return `engine: ${c.scope_ref_text || ''}`
+    return 'global'
+  }
+
   function onCredKindChange(kind: CredKind) {
     setCredDraft((prev) => {
       if (!prev) return prev
-      const provider = kind === 'prowler_aws' ? 'aws' : kind === 'prowler_azure' ? 'azure' : kind === 'prowler_gcp' ? 'gcp' : prev.provider || SUBFINDER_SOURCES[0]
+      const provider = kind === 'prowler_aws' ? 'aws' : kind === 'prowler_azure' ? 'azure' : kind === 'prowler_gcp' ? 'gcp' : kind === 'ssh_password' ? 'ssh' : kind === 'firewall_api' ? 'firewall' : kind === 'snmp_v1v2c' || kind === 'snmp_v3' ? 'snmp' : kind === 'wmi' ? 'wmi' : prev.provider || SUBFINDER_SOURCES[0]
       return { ...prev, kind, provider, secret: '' }
     })
   }
@@ -1290,6 +2003,28 @@ export default function Settings() {
       setCredFeedback('Pick the source this API key belongs to.')
       return
     }
+    if (credDraft.kind === 'ssh_password' || credDraft.kind === 'snmp_v3' || credDraft.kind === 'wmi') {
+      const label = credDraft.kind === 'ssh_password' ? 'an SSH login' : credDraft.kind === 'snmp_v3' ? 'an SNMPv3 user' : 'a WMI login'
+      if (!credDraft.username.trim()) { setCredFeedback(`Username is required for ${label}.`); return }
+      identifiers.username = credDraft.username.trim()
+      if (credDraft.kind === 'wmi' && credDraft.domain.trim()) identifiers.domain = credDraft.domain.trim()
+    }
+    // 1.30.1 D4: every kind takes a scope now — the picker is in
+    // the form for all kinds, not just SSH.
+    if ((credDraft.scope === 'device' || credDraft.scope === 'group') && !credDraft.scope_ref) {
+      setCredFeedback(credDraft.scope === 'device' ? 'Pick the device this credential belongs to, or switch the scope to “Global”.' : 'Pick the tag this credential belongs to, or switch the scope to “Global”.')
+      return
+    }
+    if (credDraft.scope === 'engine' && !credDraft.scope_ref_text) {
+      setCredFeedback('Pick the engine this credential belongs to, or switch the scope to “Global”.')
+      return
+    }
+    if (credDraft.kind === 'firewall_api') {
+      if (!credDraft.username.trim()) { setCredFeedback('API key id is required for an OPNsense API credential.'); return }
+      identifiers.username = credDraft.username.trim()
+      if (!credDraft.base_url.trim()) { setCredFeedback('Base URL is required for an OPNsense API credential.'); return }
+      identifiers.base_url = credDraft.base_url.trim()
+    }
     setCredSaving(true)
     try {
       const payload: Parameters<typeof createEngineCredential>[0] = {
@@ -1299,6 +2034,11 @@ export default function Settings() {
         identifiers,
         secret: credDraft.secret.trim(),
         session_token: credDraft.kind === 'prowler_aws' && credDraft.session_token.trim() ? credDraft.session_token.trim() : undefined,
+        // 1.30.1 D4: scope on every kind — global carries no ref,
+        // device/group carry scope_ref, engine carries scope_ref_text.
+        scope: credDraft.scope,
+        scope_ref: credDraft.scope === 'device' || credDraft.scope === 'group' ? credDraft.scope_ref : null,
+        scope_ref_text: credDraft.scope === 'engine' ? credDraft.scope_ref_text : null,
       }
       if (credDraft.id) {
         const { secret, ...rest } = payload
@@ -1479,7 +2219,9 @@ export default function Settings() {
   if (loading) {
     return (
       <div>
-        <PageHeader title="System settings" sub="Application and scanning defaults — system-wide, superadmin only. Your own settings live in My settings." />
+        <PageHeader title="System settings" sub="Application and scanning defaults — system-wide, superadmin only. Your own settings live in My settings."
+          actions={<HelpGuideLink guideId="system-settings" />}
+        />
         <Skeleton className="h-80" />
       </div>
     )
@@ -1509,6 +2251,31 @@ export default function Settings() {
             sub="Application, scan and retention settings — system-wide, superadmin only. Your own settings live in My settings."
             actions={
               <div className="flex flex-wrap items-center gap-3">
+                <HelpGuideLink guideId="system-settings" />
+                {/* 1.25.0 page filter (brief §5, D6): filter by feature
+                    or setting — section titles, field labels, setting
+                    keys. Transient, never persisted. */}
+                <span className="relative">
+                  <input
+                    type="search"
+                    className={`${inputCls} w-56 py-1 text-sm`}
+                    placeholder="Filter by feature or setting…"
+                    value={pageFilter}
+                    onChange={(e) => setPageFilter(e.target.value)}
+                    aria-label="Filter settings"
+                  />
+                  {pageFilter !== '' && (
+                    <button
+                      type="button"
+                      className="absolute top-1/2 right-2 -translate-y-1/2 rounded px-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                      onClick={() => setPageFilter('')}
+                      aria-label="Clear settings filter"
+                      title="Clear filter"
+                    >
+                      ×
+                    </button>
+                  )}
+                </span>
                 <Button type="button" variant="secondary" onClick={collapseAllSections}>
                   Collapse all
                 </Button>
@@ -1522,6 +2289,11 @@ export default function Settings() {
               </div>
             }
           />
+          {filtering && (
+            <p className="mt-1 text-sm text-slate-500 dark:text-slate-400" role="status">
+              {matchingSectionCount} of {visibleFilterableIds.length} sections shown
+            </p>
+          )}
         </div>
         {!canEdit && (
           <div className="mb-4 max-w-3xl">
@@ -1534,7 +2306,7 @@ export default function Settings() {
             min-width: min-content, and a long select option forced
             the page to 561px wide at 390px. */}
         <fieldset disabled={!canEdit} className="grid min-w-0 gap-4 border-0 p-0 lg:grid-cols-2 [&>*]:min-w-0">
-        <SectionCard title="Scan defaults" {...sectionProps('scan-defaults')} className="lg:col-span-2">
+        <SectionCard title="Scan defaults" {...sectionProps('scan-defaults')}>
           {/* 1.17.13: the fields sit in a two-column grid inside the
               full-width card — the same pattern Seed discovery
               already uses. Hints stay. */}
@@ -1617,31 +2389,28 @@ export default function Settings() {
         </SectionCard>
         <SectionCard title="Seed discovery — SNMP & WMI" {...sectionProps('seed-discovery')}>
           <p className="mb-4 text-sm text-slate-500 dark:text-slate-400">
-            Credentials for the seed-discovery options on the New Scan form. SNMP asks devices for their description over SNMP (read-only); WMI asks
-            Windows hosts about themselves. Turning a protocol on in a scan is not enough on its own — SNMP probes nothing without a community
-            string here (or the default-community switch below), and WMI probes nothing without a username and password here.
+            The seed-discovery options on the New Scan form. SNMP asks devices for their description over SNMP (read-only); WMI asks
+            Windows hosts about themselves; SSH asks Linux hosts about themselves (packages, services, configs — read-only). Turning a protocol on in a scan is not enough on its own — SNMP probes nothing without a community,
+            and WMI probes nothing without a Windows login.
           </p>
-          <div className="grid gap-4 sm:grid-cols-2 [&>*]:min-w-0">
-            <Field dense label="SNMP community string" htmlFor="set-snmp-community" hint="Read-only community, e.g. public. Stored as a secret — shown masked once saved. Leave empty to disable SNMP discovery.">
-              <input id="set-snmp-community" type="password" autoComplete="new-password" className={inputCls} value={snmpCommunity} onChange={(e) => setSnmpCommunity(e.target.value)} placeholder="Leave empty if not using SNMP" />
-            </Field>
-            <Field dense label="WMI username" htmlFor="set-wmi-username" hint="Windows account for WMI queries, e.g. administrator. Leave empty to disable WMI discovery.">
-              <input id="set-wmi-username" className={inputCls} value={wmiUsername} onChange={(e) => setWmiUsername(e.target.value)} placeholder="e.g. administrator" />
-            </Field>
-            <Field dense label="WMI password" htmlFor="set-wmi-password" hint="Password for the WMI account. Stored as a secret — shown masked once saved.">
-              <input id="set-wmi-password" type="password" autoComplete="new-password" className={inputCls} value={wmiPassword} onChange={(e) => setWmiPassword(e.target.value)} placeholder="Leave empty if not using WMI" />
-            </Field>
-            <Field dense label="WMI domain (optional)" htmlFor="set-wmi-domain" hint="Windows/AD domain for the WMI account. Leave empty for a local account on the target.">
-              <input id="set-wmi-domain" className={inputCls} value={wmiDomain} onChange={(e) => setWmiDomain(e.target.value)} placeholder="e.g. HOME" />
-            </Field>
-          </div>
+          <p className="mb-4 text-sm text-slate-500 dark:text-slate-400">
+            Credentials live in <a className="font-medium text-teal-700 underline dark:text-teal-300" href="#section-engine-credentials">Credentials</a> below — this section holds no logins any more. The stored community and Windows login moved there at 1.30.1 (their old settings rows are kept, inert, and the stored values were copied into the vault on startup).
+          </p>
+          <p className="mb-4 text-sm text-slate-500 dark:text-slate-400">
+            Which credential wins: a login entered on the run form first, then a credential scoped to that device, then one scoped to the device&apos;s tag, then one scoped to the engine, then the global credential. Seed discovery is a scan stage, not an engine, so no engine-scoped credential applies here — device, then tag, then global.
+          </p>
+          <p className="mt-3 text-sm text-slate-600 dark:text-slate-300">
+            The SSH account only needs to read — list packages, list services, read the configs it can read. It should not be an admin account:
+            sudo is only needed for two steps (reading the SSH server config and listing listening services), and without it those steps are
+            reported as “not collected — needs sudo”, never silently missing. The collector never asks for, stores, or uses a root password directly.
+          </p>
           <label className="mt-4 flex items-start gap-2 text-sm">
             <input type="checkbox" className="mt-0.5 h-4 w-4 accent-teal-600" checked={snmpUseDefaultCommunity} onChange={(e) => setSnmpUseDefaultCommunity(e.target.checked)} />
             <span>
-              Use the default SNMP community “public” when no community is set above
+              Use the default SNMP community “public” when no vault credential exists
               <span className="block text-xs text-slate-500 dark:text-slate-400">
                 Off by default. Only turn this on if your devices actually use the factory-default community — “public” is a well-known value and
-                should not be enabled on networks you do not trust.
+                should not be enabled on networks you do not trust. It only applies when no SNMP credential is stored in Credentials (and no legacy community row survives).
               </span>
             </span>
           </label>
@@ -1654,9 +2423,39 @@ export default function Settings() {
             full-width Engines card (brief §3.2). Each row keeps its
             own expand state (the old section-collapse keys) and its
             own Save; the enable toggle lives in the row header. */}
+        {(!filtering || matchesSection('engines')) && (
         <Card id="section-engines" className="scroll-mt-20 p-5 lg:col-span-2">
+          {/* 1.25.0 (D2a): the Engines container itself collapses now
+              (id 'engines', in the collapse-all lists). Collapsing it
+              hides the whole block including the filter; the engine
+              rows keep their own stored state underneath, untouched. */}
+          <div className="mb-3 flex items-start gap-3">
+            <button
+              type="button"
+              onClick={() => toggleSection('engines')}
+              aria-expanded={!effectiveCollapsed('engines')}
+              aria-label={effectiveCollapsed('engines') ? 'Expand Engines' : 'Collapse Engines'}
+              title={effectiveCollapsed('engines') ? 'Expand Engines' : 'Collapse Engines'}
+              className="flex min-w-0 items-center gap-2 text-left"
+            >
+              <svg
+                className={`h-4 w-4 shrink-0 text-slate-500 transition-transform dark:text-slate-400 ${effectiveCollapsed('engines') ? '' : 'rotate-90'}`}
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                strokeWidth={2}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M9 6l6 6-6 6" />
+              </svg>
+              <h2 className="text-base font-semibold">Engines</h2>
+            </button>
+          </div>
+          {!effectiveCollapsed('engines') && (
+          <>
           <div className="mb-3">
-            <h2 className="text-base font-semibold">Engines</h2>
             <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
               Each engine is off until you enable it — its page shows an “enable it in Settings” notice while it is off. Defaults below are the
               values a run starts with; the run form can change them per run. There are no caps anywhere. SNMP communities are a masked
@@ -1825,10 +2624,37 @@ export default function Settings() {
               <Field dense label="Retries" htmlFor="set-snmp-retries" hint="0–10.">
                 <input id="set-snmp-retries" type="number" min={0} max={10} className={inputCls} value={eng('snmp_retries')} onChange={(e) => setEng('snmp_retries', e.target.value)} />
               </Field>
-              <Field dense label="Saved communities" htmlFor="set-snmp-communities" hint="Comma-separated community strings the SNMP page can use. Masked secret — never shown back in full.">
-                <input id="set-snmp-communities" type="password" autoComplete="new-password" className={inputCls} value={eng('snmp_communities')} onChange={(e) => setEng('snmp_communities', e.target.value)} placeholder="Leave empty if not saving any" />
+              <div className="rounded-lg border border-slate-200 px-3 py-2 text-sm dark:border-slate-700">
+                <span className="font-medium">Saved communities</span>
+                <span className="block text-xs text-slate-500 dark:text-slate-400">
+                  Managed in <a className="font-medium text-teal-700 underline dark:text-teal-300" href="#section-engine-credentials">Credentials</a> below (kind “SNMP — community (v2c)”) — the old list here is kept, inert, and was copied into the vault on startup.
+                </span>
+              </div>
+              <Field dense label="MIB groups" htmlFor="set-snmp-mib" hint="JSON list of the §2.1 groups the deep walk covers. All on by default — edit the list on the SNMP page's MIB groups tab instead.">
+                <input id="set-snmp-mib" className={`${inputCls} font-mono text-xs`} value={eng('snmp_mib_groups')} onChange={(e) => setEng('snmp_mib_groups', e.target.value)} />
               </Field>
+              <Field dense label="SNMPv3 default user (vault ref)" htmlFor="set-snmp-v3" hint="The vault reference for the default v3 user (username, auth/priv protocols, security level, context, engine ID). The secret itself lives only in the vault.">
+                <input id="set-snmp-v3" className={inputCls} value={eng('snmp_v3_default_user')} onChange={(e) => setEng('snmp_v3_default_user', e.target.value)} placeholder="Vault credential name" />
+              </Field>
+              <Field dense label="Poll interval (minutes)" htmlFor="set-snmp-poll" hint="How often SNMP polling re-reads interfaces, routes, ARP, FDB and VLANs. Default 5.">
+                <input id="set-snmp-poll" type="number" min={1} className={inputCls} value={eng('snmp_poll_minutes')} onChange={(e) => setEng('snmp_poll_minutes', e.target.value)} />
+              </Field>
+              <Field dense label="Trap port" htmlFor="set-snmp-trap-port" hint="UDP port the trap listener binds (162). Traps are informational in v1 — they create timeline events, not findings.">
+                <input id="set-snmp-trap-port" type="number" min={1} max={65535} className={inputCls} value={eng('snmp_trap_port')} onChange={(e) => setEng('snmp_trap_port', e.target.value)} />
+              </Field>
+              <label className="flex items-center gap-2 self-end text-sm">
+                <input type="checkbox" className="h-4 w-4 accent-teal-600" checked={engBool('snmp_trap_listener')} onChange={(e) => setEngBool('snmp_trap_listener', e.target.checked)} />
+                SNMP trap listener on
+              </label>
             </div>
+            <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
+              Deep discovery extends this engine in place — same nav entry, same tables, same credentials. “Timeout:
+              No Response” is a completed run with 0 results for that host, never an error. A host that answers with
+              a default community is a high-severity finding.
+            </p>
+            <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
+              Which credential wins: a community entered on the run form is tried first, then the well-known defaults (only if the run asked for them), then the vault communities for that host — device-scoped, then tag-scoped, then engine-scoped (“snmp”), then global (only if the run asked for them). The neighbours engine tries the same list, with engine scope “neighbours” instead of “snmp” — and its “Also use saved communities” is on by default.
+            </p>
                         </EngineRow>
               )}
               {visibleEngineIds.has('engine-zmap') && (
@@ -1923,7 +2749,7 @@ export default function Settings() {
                 <input type="checkbox" className="h-4 w-4 accent-teal-600" checked={engBool('subfinder_recursive')} onChange={(e) => setEngBool('subfinder_recursive', e.target.checked)} />
                 Recursive enumeration by default
               </label>
-              <Field dense label="Default sources" htmlFor="set-subfinder-sources" hint="Comma-separated source names. Leave blank for the fast set. 12 sources work without a key; the rest need one in Engine credentials below.">
+              <Field dense label="Default sources" htmlFor="set-subfinder-sources" hint="Comma-separated source names. Leave blank for the fast set. 12 sources work without a key; the rest need one in Credentials below.">
                 <input id="set-subfinder-sources" className={inputCls} value={eng('subfinder_sources')} onChange={(e) => setEng('subfinder_sources', e.target.value)} placeholder="crtsh, anubis, waybackarchive" />
               </Field>
               <Field dense label="Timeout (seconds)" htmlFor="set-subfinder-timeout" hint="0 = no time limit (the default) — MosNIC never stops a subfinder run.">
@@ -1932,20 +2758,280 @@ export default function Settings() {
             </div>
                         </EngineRow>
               )}
+              {visibleEngineIds.has('engine-neighbours') && (
+                <EngineRow {...engineRowProps({ id: 'engine-neighbours', name: 'Neighbours', enabledKey: 'neighbours_enabled' })}>
+            <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+              CDP / LLDP neighbours — what each device says about the device plugged into it. Neighbour links are
+              CONFIRMED in the topology. When off, the Neighbours page disappears from the sidebar and its API returns 403.
+            </p>
+            <div className="mt-3 grid gap-4 sm:grid-cols-2 [&>*]:min-w-0">
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" className="h-4 w-4 accent-teal-600" checked={engBool('neighbours_cdp')} onChange={(e) => setEngBool('neighbours_cdp', e.target.checked)} />
+                CDP (Cisco)
+              </label>
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" className="h-4 w-4 accent-teal-600" checked={engBool('neighbours_lldp')} onChange={(e) => setEngBool('neighbours_lldp', e.target.checked)} />
+                LLDP
+              </label>
+              <Field dense label="Max hops" htmlFor="set-neighbours-hops" hint="How many hops out from a seed device to follow neighbours.">
+                <input id="set-neighbours-hops" type="number" min={1} max={10} className={inputCls} value={eng('neighbours_max_hops')} onChange={(e) => setEng('neighbours_max_hops', e.target.value)} />
+              </Field>
+              <Field dense label="Max hosts" htmlFor="set-neighbours-hosts" hint="Cap on hosts followed in one run.">
+                <input id="set-neighbours-hosts" type="number" min={1} className={inputCls} value={eng('neighbours_max_hosts')} onChange={(e) => setEng('neighbours_max_hosts', e.target.value)} />
+              </Field>
+            </div>
+            <label className="mt-3 flex items-start gap-2 text-sm">
+              <input type="checkbox" className="mt-0.5 h-4 w-4 accent-teal-600" checked={engBool('neighbours_capture_helper')} onChange={(e) => setEngBool('neighbours_capture_helper', e.target.checked)} />
+              <span>
+                Host capture helper installed
+                <span className="block text-xs text-slate-500 dark:text-slate-400">
+                  Off until the helper daemon is installed on server-01. Raw CDP/LLDP frames cannot reach the
+                  scanner from the Docker network — until it is installed, neighbours come from SNMP only and the
+                  Neighbours page says so.
+                </span>
+              </span>
+            </label>
+                        </EngineRow>
+              )}
+              {visibleEngineIds.has('engine-wmi') && (
+                <EngineRow {...engineRowProps({ id: 'engine-wmi', name: 'WMI', enabledKey: 'wmi_enabled' })}>
+            <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+              Windows inventory over WMI / WinRM / CIM / PowerShell remoting — read-only. Needs a Windows account
+              from the vault: a domain account in no admin group, or a local account with remote WMI rights only.
+              When off, the WMI page disappears and its API returns 403.
+            </p>
+            <div className="mt-3 grid gap-4 sm:grid-cols-2 [&>*]:min-w-0">
+              <div className="rounded-lg border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 sm:col-span-2">
+                <span className="font-medium">Windows login</span>
+                <span className="block text-xs text-slate-500 dark:text-slate-400">
+                  Managed in <a className="font-medium text-teal-700 underline dark:text-teal-300" href="#section-engine-credentials">Credentials</a> below (kind “WMI — Windows login”, username + optional domain) — the old fields here are kept, inert. Which login wins: the run form first, then device-scoped, then tag-scoped, then engine-scoped (“wmi”), then global.
+                </span>
+              </div>
+              <Field dense label="Transport preference" htmlFor="set-wmi-transport" hint="Tried in order; the transport that answered is recorded on the run.">
+                <input id="set-wmi-transport" className={`${inputCls} font-mono`} value={eng('wmi_transport_preference')} onChange={(e) => setEng('wmi_transport_preference', e.target.value)} />
+              </Field>
+              <Field dense label="Timeout (seconds)" htmlFor="set-wmi-timeout" hint="Per-host timeout.">
+                <input id="set-wmi-timeout" type="number" min={1} max={120} className={inputCls} value={eng('wmi_timeout_seconds')} onChange={(e) => setEng('wmi_timeout_seconds', e.target.value)} />
+              </Field>
+            </div>
+                        </EngineRow>
+              )}
+              {visibleEngineIds.has('engine-ssh') && (
+                <EngineRow {...engineRowProps({ id: 'engine-ssh', name: 'SSH', enabledKey: 'ssh_enabled' })}>
+            <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+              Linux inventory over SSH — OS and patch level, installed packages, running services, SSH server config and listening services.
+              Read-only: it never installs anything or changes a config. The SSH username and password live in Credentials below (password-only
+              in v1 — no key login). When off, the SSH page disappears and its API returns 403.
+            </p>
+            <div className="mt-3 grid gap-4 sm:grid-cols-2 [&>*]:min-w-0">
+              <Field dense label="Connect timeout (seconds)" htmlFor="set-ssh-connect-timeout" hint="How long to wait for the SSH login to answer.">
+                <input id="set-ssh-connect-timeout" type="number" min={1} max={120} className={inputCls} value={eng('ssh_connect_timeout_seconds')} onChange={(e) => setEng('ssh_connect_timeout_seconds', e.target.value)} />
+              </Field>
+              <Field dense label="Per-command timeout (seconds)" htmlFor="set-ssh-command-timeout" hint="How long one command (package list, service list) may run before it is cut off and recorded as failed.">
+                <input id="set-ssh-command-timeout" type="number" min={1} max={300} className={inputCls} value={eng('ssh_command_timeout_seconds')} onChange={(e) => setEng('ssh_command_timeout_seconds', e.target.value)} />
+              </Field>
+            </div>
+            <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">
+              Steps that need sudo — reading the SSH server config and listing listening services — run with sudo where the account has it;
+              without sudo they are reported as “not collected — needs sudo”, never silently missing.
+            </p>
+                        </EngineRow>
+              )}
+              {visibleEngineIds.has('engine-sweep') && (
+                <EngineRow {...engineRowProps({ id: 'engine-sweep', name: 'LAN sweep', enabledKey: 'sweep_enabled' })}>
+            <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+              The fast census: ARP + ICMP + DNS + NetBIOS + DHCP. ARP data comes from polling ARP tables over SNMP —
+              a direct ARP sweep cannot reach the home LAN from the scanner container — and every ARP row is labelled
+              with its source. When off, the sweep page disappears and its API returns 403.
+            </p>
+            <div className="mt-3 grid gap-4 sm:grid-cols-2 [&>*]:min-w-0">
+              <Field dense label="Seed targets" htmlFor="set-sweep-seeds" hint="IPs, ranges or CIDRs to census, one per line.">
+                <textarea id="set-sweep-seeds" rows={2} className={inputCls} value={eng('sweep_seeds')} onChange={(e) => setEng('sweep_seeds', e.target.value)} placeholder="192.168.1.0/24" />
+              </Field>
+              <Field dense label="Exclusions" htmlFor="set-sweep-exclusions" hint="Addresses to leave out, one per line.">
+                <textarea id="set-sweep-exclusions" rows={2} className={inputCls} value={eng('sweep_exclusions')} onChange={(e) => setEng('sweep_exclusions', e.target.value)} />
+              </Field>
+              <Field dense label="Max hosts" htmlFor="set-sweep-max" hint="The house cap is 1024 hosts per sweep.">
+                <input id="set-sweep-max" type="number" min={1} max={1024} className={inputCls} value={eng('sweep_max_hosts')} onChange={(e) => setEng('sweep_max_hosts', e.target.value)} />
+              </Field>
+            </div>
+            <div className="mt-3 flex flex-wrap gap-4">
+              {(['sweep_arp', 'sweep_icmp', 'sweep_dns', 'sweep_netbios', 'sweep_dhcp'] as const).map((k) => (
+                <label key={k} className="flex items-center gap-2 text-sm">
+                  <input type="checkbox" className="h-4 w-4 accent-teal-600" checked={engBool(k)} onChange={(e) => setEngBool(k, e.target.checked)} />
+                  {k.replace('sweep_', '').toUpperCase()}
+                </label>
+              ))}
+            </div>
+                        </EngineRow>
+              )}
+              {visibleEngineIds.has('engine-zeroconf') && (
+                <EngineRow {...engineRowProps({ id: 'engine-zeroconf', name: 'mDNS / SSDP', enabledKey: 'zeroconf_enabled' })}>
+            <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+              Advertised services (mDNS / Bonjour, SSDP / UPnP) — a timed listen, not a scan. Multicast does not
+              reach the scanner container, so without the host capture helper this reports “not visible from this
+              container” and offers no results. When off, the page disappears and its API returns 403.
+            </p>
+            <div className="mt-3 grid gap-4 sm:grid-cols-2 [&>*]:min-w-0">
+              <Field dense label="Listen time (seconds)" htmlFor="set-zeroconf-listen" hint="How long each run listens for advertisements. Default 30.">
+                <input id="set-zeroconf-listen" type="number" min={5} max={600} className={inputCls} value={eng('zeroconf_listen_seconds')} onChange={(e) => setEng('zeroconf_listen_seconds', e.target.value)} />
+              </Field>
+            </div>
+                        </EngineRow>
+              )}
+              {visibleEngineIds.has('engine-banner') && (
+                <EngineRow {...engineRowProps({ id: 'engine-banner', name: 'Banner', enabledKey: 'banner_enabled' })}>
+            <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+              SSH banner + host-key fingerprint and HTTP(S) banner + favicon hash — fingerprinting without logging
+              in. No login is ever attempted here. When off, the page disappears and its API returns 403.
+            </p>
+            <div className="mt-3 grid gap-4 sm:grid-cols-2 [&>*]:min-w-0">
+              <Field dense label="SSH ports" htmlFor="set-banner-ssh" hint="Comma-separated.">
+                <input id="set-banner-ssh" className={inputCls} value={eng('banner_ssh_ports')} onChange={(e) => setEng('banner_ssh_ports', e.target.value)} />
+              </Field>
+              <Field dense label="HTTP ports" htmlFor="set-banner-http" hint="Comma-separated.">
+                <input id="set-banner-http" className={inputCls} value={eng('banner_http_ports')} onChange={(e) => setEng('banner_http_ports', e.target.value)} />
+              </Field>
+            </div>
+                        </EngineRow>
+              )}
+              {visibleEngineIds.has('traffic') && (
+                <EngineRow {...engineRowProps({ id: 'traffic', name: 'Traffic (NetFlow)', enabledKey: 'traffic_enabled' })}>
+            <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+              NetFlow / sFlow / IPFIX traffic analysis — the UDP listener and the 5-minute rollup aggregator share
+              this one toggle, so they can never disagree. Flows enrich the topology; they never replace
+              SNMP/CDP/LLDP truth. The Traffic page shows the exact collector address to configure on exporters.
+              When off, the Traffic page greys out and its API returns 403; rollups already made stay as history.
+            </p>
+            <div className="mt-3 grid gap-4 sm:grid-cols-2 [&>*]:min-w-0">
+              <Field dense label="Ports" htmlFor="set-traffic-ports" hint="Comma-separated: NetFlow 2055, sFlow 6343, IPFIX 4739 by default.">
+                <input id="set-traffic-ports" className={inputCls} value={eng('flow_ports')} onChange={(e) => setEng('flow_ports', e.target.value)} />
+              </Field>
+              <Field dense label="5-minute rollup retention (days)" htmlFor="set-traffic-5m" hint="How long the 5-minute rollups are kept.">
+                <input id="set-traffic-5m" type="number" min={1} className={inputCls} value={eng('traffic_5m_retention_days')} onChange={(e) => setEng('traffic_5m_retention_days', e.target.value)} />
+              </Field>
+              <Field dense label="Hourly rollup retention (days)" htmlFor="set-traffic-hourly" hint="How long the hourly rollups are kept.">
+                <input id="set-traffic-hourly" type="number" min={1} className={inputCls} value={eng('traffic_hourly_retention_days')} onChange={(e) => setEng('traffic_hourly_retention_days', e.target.value)} />
+              </Field>
+              <Field dense label="Raw ring retention (hours)" htmlFor="set-traffic-raw-hours" hint="Raw flow records are a bounded ring — 168 hours (7 days) by default, matching the live ring.">
+                <input id="set-traffic-raw-hours" type="number" min={1} className={inputCls} value={eng('traffic_raw_retention_hours')} onChange={(e) => setEng('traffic_raw_retention_hours', e.target.value)} />
+              </Field>
+              <Field dense label="Raw ring cap (rows)" htmlFor="set-traffic-raw-cap" hint="Ring cap — 1,000,000 rows by default; whichever comes first, hours or rows.">
+                <input id="set-traffic-raw-cap" type="number" min={1000} className={inputCls} value={eng('traffic_raw_cap_rows')} onChange={(e) => setEng('traffic_raw_cap_rows', e.target.value)} />
+              </Field>
+              <Field dense label="IOC matching on flows" htmlFor="set-traffic-ioc" hint="Match flow destinations against the threat-feed cache — only when the threat-intel feature itself is on.">
+                <select id="set-traffic-ioc" className={inputCls} value={eng('traffic_ioc_matching')} onChange={(e) => setEng('traffic_ioc_matching', e.target.value)}>
+                  <option value="true">On</option>
+                  <option value="false">Off</option>
+                </select>
+              </Field>
+            </div>
+                        </EngineRow>
+              )}
+              {visibleEngineIds.has('engine-firewall') && (
+                <EngineRow {...engineRowProps({ id: 'engine-firewall', name: 'Firewall', enabledKey: 'firewall_enabled' })}>
+            <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+              OPNsense firewall discovery — rules, NAT, objects and VPN, read-only. MosNIC NEVER pushes, edits,
+              deletes or reorders a rule. Rule contents are senior/manager/superadmin only (firewall.rules).
+              When off, the Firewall pages disappear and the API returns 403.
+            </p>
+            <div className="mt-3 grid gap-4 sm:grid-cols-2 [&>*]:min-w-0">
+              <Field dense label="Vendor" htmlFor="set-firewall-vendor" hint="OPNsense only in v1. Other vendors are a future list, not a setting.">
+                <select id="set-firewall-vendor" className={inputCls} value={eng('firewall_vendor')} onChange={(e) => setEng('firewall_vendor', e.target.value)}>
+                  <option value="opnsense">OPNsense</option>
+                </select>
+              </Field>
+              <Field dense label="Collection methods" htmlFor="set-firewall-collection" hint="Tried in order: API, then SNMP, then read-only SSH.">
+                <input id="set-firewall-collection" className={inputCls} value={eng('firewall_collection')} onChange={(e) => setEng('firewall_collection', e.target.value)} />
+              </Field>
+              <Field dense label="Unused rule window (days)" htmlFor="set-firewall-unused" hint="A rule with 0 hits in this window is flagged unused.">
+                <input id="set-firewall-unused" type="number" min={1} className={inputCls} value={eng('firewall_unused_days')} onChange={(e) => setEng('firewall_unused_days', e.target.value)} />
+              </Field>
+              <Field dense label="Poll interval (minutes)" htmlFor="set-firewall-poll" hint="Rules change rarely — hourly, not every 5 minutes.">
+                <input id="set-firewall-poll" type="number" min={5} className={inputCls} value={eng('firewall_poll_minutes')} onChange={(e) => setEng('firewall_poll_minutes', e.target.value)} />
+              </Field>
+            </div>
+                        </EngineRow>
+              )}
             </div>
           )}
+          </>
+          )}
         </Card>
-        <SectionCard title="Engine credentials" {...sectionProps('engine-credentials')} onSave={() => void saveCredDraft()} saveDisabled={!credDraft} className="lg:col-span-2">
+        )}
+        <SectionCard title="Correlation" {...sectionProps('discovery-correlation')}>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Read-only cloud keys for Prowler and API keys for subfinder’s keyed sources. Secrets are encrypted
-            in the vault and are never shown back — not even to a superadmin. A credential that has never been
-            tested shows “not tested”; Test runs a real probe from the scanner queue.
+            The Correlation Engine cross-checks IP, MAC, hostname, vendor/OS and neighbours from every engine, and
+            can do the same on its own from its own MAC/ARP suck, SNMP and CDP/LLDP. Merge key, in order: MAC,
+            then IP, then hostname. Nothing auto-resolves in v1 — every disagreement waits in the review queue
+            for a human (Accept new / Keep old / Merge / Dismiss).
+          </p>
+          <div className="mt-3 grid gap-4 sm:grid-cols-2 [&>*]:min-w-0">
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" className="h-4 w-4 accent-teal-600" checked={engBool('correlation_enabled')} onChange={(e) => setEngBool('correlation_enabled', e.target.checked)} />
+              Correlation enabled (runs on every ingest)
+            </label>
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" className="h-4 w-4 accent-teal-600" checked={engBool('correlation_run_on_ingest')} onChange={(e) => setEngBool('correlation_run_on_ingest', e.target.checked)} />
+              Run on every ingest
+            </label>
+            <Field dense label="Device disappeared after (polls)" htmlFor="set-corr-disappeared" hint="A device not seen for this many polls is a “device disappeared” conflict — never on a single missed poll.">
+              <input id="set-corr-disappeared" type="number" min={1} max={20} className={inputCls} value={eng('correlation_disappeared_polls')} onChange={(e) => setEng('correlation_disappeared_polls', e.target.value)} />
+            </Field>
+            <label className="flex items-start gap-2 text-sm">
+              <input type="checkbox" className="mt-0.5 h-4 w-4 accent-teal-600" checked={engBool('correlation_auto_resolve_dhcp_churn')} onChange={(e) => setEngBool('correlation_auto_resolve_dhcp_churn', e.target.checked)} />
+              <span>
+                Auto-resolve DHCP churn (mac_moved_ip)
+                <span className="block text-xs text-slate-500 dark:text-slate-400">
+                  OFF in v1 — Mo’s decision is “ask every time”. Leave this off unless he asks for it.
+                </span>
+              </span>
+            </label>
+          </div>
+        </SectionCard>
+        <SectionCard title="Discovery polling" {...sectionProps('discovery-polling')}>
+          <p className="text-sm text-slate-500 dark:text-slate-400">
+            Continuous discovery polling: re-polls the seed targets on a schedule, snapshots interfaces/VLANs/
+            routes/neighbours, and writes one change row per difference (new device, port up/down, VLAN change,
+            neighbour change, firmware change, firewall rule change, VPN down). Traps and flow anomalies may
+            suggest a change, but a change is only recorded when a poll confirms it.
+          </p>
+          <div className="mt-3 grid gap-4 sm:grid-cols-2 [&>*]:min-w-0">
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" className="h-4 w-4 accent-teal-600" checked={engBool('discovery_poll_enabled')} onChange={(e) => setEngBool('discovery_poll_enabled', e.target.checked)} />
+              Discovery polling enabled (off by default)
+            </label>
+            <Field dense label="Poll interval (minutes)" htmlFor="set-poll-interval" hint="How often the seed targets are re-polled. Default 5.">
+              <input id="set-poll-interval" type="number" min={1} className={inputCls} value={eng('discovery_poll_interval_minutes')} onChange={(e) => setEng('discovery_poll_interval_minutes', e.target.value)} />
+            </Field>
+            <Field dense label="Poll targets" htmlFor="set-poll-targets" hint="Seed list — defaults to the sweep seeds. One target per line.">
+              <textarea id="set-poll-targets" rows={2} className={inputCls} value={eng('discovery_poll_targets')} onChange={(e) => setEng('discovery_poll_targets', e.target.value)} placeholder="192.168.1.1&#10;192.168.1.0/24" />
+            </Field>
+          </div>
+        </SectionCard>
+        <SectionCard title="Appearance" {...sectionProps('appearance')} onSave={() => setSectionFeedback((prev) => ({ ...prev, appearance: { kind: 'success', text: 'Appearance is saved by the picker itself (your own settings).' } }))}>
+          <p className="mb-3 text-sm text-slate-500 dark:text-slate-400">
+            Your theme and topology icon set — yours only, never another user’s. The theme picker applies to the
+            whole of MosNIC, not just Deep Discovery pages.
+          </p>
+          <AppearancePicker />
+        </SectionCard>
+        <SectionCard title="Credentials" {...sectionProps('engine-credentials')} onSave={() => void saveCredDraft()} saveDisabled={!credDraft}>
+          <p className="text-sm text-slate-500 dark:text-slate-400">
+            The one home for every credential: read-only cloud keys for Prowler, API keys for subfinder’s keyed sources, SSH password logins
+            for the Linux collector, SNMP communities and SNMPv3 users, WMI Windows logins, and the OPNsense API credential. Secrets are encrypted in the vault and are never shown back — not even
+            to a superadmin. The old homes (the community and Windows login in Seed discovery, the saved-communities list in SNMP) are gone from the UI — their stored values were copied into the vault on startup and the old rows are kept, inert. A credential that has never
+            been tested shows “not tested”; Test runs a real probe from the scanner queue (no probe exists
+            for SSH, SNMP or WMI logins yet, so their Test is off).
+          </p>
+          <p className="mt-2 text-sm text-slate-500 dark:text-slate-400">
+            Which credential wins: a credential entered on the run form is tried first, then a credential scoped to that device, then one scoped to the device’s tag, then one scoped to the engine, then the global credential. Seed discovery is a scan stage, not an engine, so no engine-scoped credential applies there. A “group” is a tag — tags are the only way MosNIC groups devices, so a group-scoped credential applies to every device carrying that tag.
           </p>
           {credError && <ErrorBox message={credError} />}
           {credLoading ? (
             <Skeleton className="mt-3 h-10 w-full" />
           ) : credentials.length === 0 ? (
-            <p className="mt-3 text-sm text-slate-500">No engine credentials yet — add the first one below. Without a credential, Prowler cannot run at all.</p>
+            <p className="mt-3 text-sm text-slate-500">No credentials yet — add the first one below. Without a credential, Prowler cannot run at all.</p>
           ) : (
             <ul className="mt-3 space-y-2">
               {credentials.map((c) => (
@@ -1953,12 +3039,13 @@ export default function Settings() {
                   <div className="min-w-0 flex-1">
                     <span className="font-medium">{c.name}</span>
                     <span className="ml-2 text-sm text-slate-500">{CRED_KIND_LABELS[c.kind as CredKind] ?? c.kind} · {c.provider}</span>
+                    <span className="ml-2 text-sm text-slate-500">{credScopeLabel(c)}</span>
                     <span className="ml-2 text-xs text-slate-400">
                       {c.last_used_at ? (c.last_used_ok ? `last test passed ${formatDateTime(c.last_used_at)}` : `last test failed ${formatDateTime(c.last_used_at)}`) : 'not tested'}
                     </span>
                     {c.fingerprint && <span className="ml-2 font-mono text-xs text-slate-400">…{c.fingerprint}</span>}
                   </div>
-                  <Button type="button" variant="secondary" disabled={credTestBusy[c.id]} onClick={() => void testCredential(c)}>
+                  <Button type="button" variant="secondary" disabled={credTestBusy[c.id] || c.kind === 'ssh_password' || c.kind === 'firewall_api' || c.kind === 'snmp_v1v2c' || c.kind === 'snmp_v3' || c.kind === 'wmi'} title={c.kind === 'ssh_password' ? 'No connection probe exists for SSH logins yet' : c.kind === 'firewall_api' ? 'No connection probe exists for firewall API credentials yet — run a firewall discovery to test it' : c.kind === 'snmp_v1v2c' || c.kind === 'snmp_v3' ? 'No connection probe exists for SNMP credentials yet — run an SNMP discovery to test it' : c.kind === 'wmi' ? 'No connection probe exists for WMI logins yet — run a WMI discovery to test it' : undefined} onClick={() => void testCredential(c)}>
                     {credTestBusy[c.id] ? 'Testing…' : 'Test'}
                   </Button>
                   <Button type="button" variant="secondary" onClick={() => setCredDraft(credDraftFromRow(c))}>Edit</Button>
@@ -2013,8 +3100,78 @@ export default function Settings() {
                     </Field>
                   </>
                 )}
+                {(credDraft.kind === 'ssh_password' || credDraft.kind === 'snmp_v3' || credDraft.kind === 'wmi') && (
+                  <>
+                    <Field dense label="Username" htmlFor="cred-username" hint={credDraft.kind === 'ssh_password' ? 'The Linux account (an identifier, not a secret).' : credDraft.kind === 'snmp_v3' ? 'The SNMPv3 user name (an identifier, not a secret).' : 'The Windows account (an identifier, not a secret).'}>
+                      <input id="cred-username" className={inputCls} value={credDraft.username} onChange={(e) => setCredDraft({ ...credDraft, username: e.target.value })} autoComplete="off" placeholder={credDraft.kind === 'wmi' ? 'e.g. administrator' : 'e.g. mosnic'} />
+                    </Field>
+                    {credDraft.kind === 'wmi' && (
+                      <Field dense label="Domain (optional)" htmlFor="cred-domain" hint="Windows/AD domain for the WMI account. Leave empty for a local account on the target.">
+                        <input id="cred-domain" className={inputCls} value={credDraft.domain} onChange={(e) => setCredDraft({ ...credDraft, domain: e.target.value })} autoComplete="off" placeholder="e.g. HOME" />
+                      </Field>
+                    )}
+                  </>
+                )}
+                {credDraft.kind === 'snmp_v3' && (
+                  <p className="rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-500 dark:border-slate-700 dark:text-slate-400 sm:col-span-2">
+                    SNMPv3 users are stored here, but the runners still take v3 users from the run form for now — a v3 login also needs its auth/priv protocols and security level, which the vault row does not model yet.
+                  </p>
+                )}
+                {credDraft.kind === 'snmp_v1v2c' && (
+                  <p className="rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-500 dark:border-slate-700 dark:text-slate-400 sm:col-span-2">
+                    One community string per row — add a row per community. The secret below is the community itself.
+                  </p>
+                )}
+                <Field dense label="Scope" htmlFor="cred-scope" hint="Global = the default for everything. Device = only one host. Group = every device carrying one tag. Engine = only that engine's runs. Most specific wins.">
+                  <select id="cred-scope" className={inputCls} value={credDraft.scope} onChange={(e) => setCredDraft({ ...credDraft, scope: e.target.value as CredScope, scope_ref: '', scope_ref_text: '' })}>
+                    <option value="global">Global — default for everything</option>
+                    <option value="device">One device</option>
+                    <option value="group">One group (tag)</option>
+                    <option value="engine">One engine</option>
+                  </select>
+                </Field>
+                {credDraft.scope === 'device' && (
+                  <Field dense label="Device" htmlFor="cred-device" hint="The host this credential applies to.">
+                    <select id="cred-device" className={inputCls} value={credDraft.scope_ref} onChange={(e) => setCredDraft({ ...credDraft, scope_ref: e.target.value })}>
+                      <option value="">Pick a device…</option>
+                      {credDevices.map((d) => (
+                        <option key={String(d.id)} value={String(d.id)}>{d.hostname ? `${d.hostname} (${d.ip})` : d.ip}</option>
+                      ))}
+                    </select>
+                  </Field>
+                )}
+                {credDraft.scope === 'group' && (
+                  <Field dense label="Group (tag)" htmlFor="cred-tag" hint="Every device carrying this tag. Tags are the only device grouping in MosNIC.">
+                    <select id="cred-tag" className={inputCls} value={credDraft.scope_ref} onChange={(e) => setCredDraft({ ...credDraft, scope_ref: e.target.value })}>
+                      <option value="">Pick a tag…</option>
+                      {credTags.map((t) => (
+                        <option key={String(t.id)} value={String(t.id)}>{t.name} ({t.device_count})</option>
+                      ))}
+                    </select>
+                  </Field>
+                )}
+                {credDraft.scope === 'engine' && (
+                  <Field dense label="Engine" htmlFor="cred-engine" hint="Only this engine's runs use this credential.">
+                    <select id="cred-engine" className={inputCls} value={credDraft.scope_ref_text} onChange={(e) => setCredDraft({ ...credDraft, scope_ref_text: e.target.value })}>
+                      <option value="">Pick an engine…</option>
+                      {CRED_ENGINE_SLUGS.map((e) => (
+                        <option key={e.slug} value={e.slug}>{e.label}</option>
+                      ))}
+                    </select>
+                  </Field>
+                )}
+                {credDraft.kind === 'firewall_api' && (
+                  <>
+                    <Field dense label="API key id" htmlFor="cred-username" hint="The OPNsense API key id (an identifier, not a secret).">
+                      <input id="cred-username" className={inputCls} value={credDraft.username} onChange={(e) => setCredDraft({ ...credDraft, username: e.target.value })} autoComplete="off" placeholder="e.g. 9f2c…" />
+                    </Field>
+                    <Field dense label="Base URL" htmlFor="cred-base-url" hint="The firewall's web address, e.g. https://192.168.1.1 — the API is called here.">
+                      <input id="cred-base-url" className={inputCls} value={credDraft.base_url} onChange={(e) => setCredDraft({ ...credDraft, base_url: e.target.value })} autoComplete="off" placeholder="https://192.168.1.1" />
+                    </Field>
+                  </>
+                )}
                 <Field
-                  label={credDraft.kind === 'prowler_aws' ? 'Secret access key' : credDraft.kind === 'prowler_azure' ? 'Client secret' : credDraft.kind === 'prowler_gcp' ? 'Service account JSON' : 'API key'}
+                  label={credDraft.kind === 'prowler_aws' ? 'Secret access key' : credDraft.kind === 'prowler_azure' ? 'Client secret' : credDraft.kind === 'prowler_gcp' ? 'Service account JSON' : credDraft.kind === 'ssh_password' ? 'Password' : credDraft.kind === 'firewall_api' ? 'API secret' : credDraft.kind === 'snmp_v1v2c' ? 'Community string' : credDraft.kind === 'snmp_v3' ? 'Auth password' : credDraft.kind === 'wmi' ? 'Password' : 'API key'}
                   htmlFor="cred-secret"
                   hint={credDraft.id ? 'Leave blank to keep the stored secret.' : 'Stored encrypted in the vault — never shown back.'}
                 >
@@ -2041,13 +3198,13 @@ export default function Settings() {
           <ConfirmDialog
             open={credDeleteTarget !== null}
             title="Delete credential?"
-            message={credDeleteTarget ? `Delete "${credDeleteTarget.name}"? Prowler or subfinder runs using it will fail — the credential cannot be recovered.` : ''}
+            message={credDeleteTarget ? `Delete "${credDeleteTarget.name}"? ${credDeleteTarget.kind === 'ssh_password' ? 'SSH runs using this login will fail' : credDeleteTarget.kind === 'firewall_api' ? 'Firewall runs using this credential will fall back to SNMP/SSH collection' : credDeleteTarget.kind === 'snmp_v1v2c' || credDeleteTarget.kind === 'snmp_v3' ? 'SNMP runs using this credential will fail' : credDeleteTarget.kind === 'wmi' ? 'WMI runs using this login will fail' : 'Prowler or subfinder runs using it will fail'} — the credential cannot be recovered.` : ''}
             confirmLabel="Delete"
             onClose={() => setCredDeleteTarget(null)}
             onConfirm={() => { if (credDeleteTarget) void deleteCredential(credDeleteTarget) }}
           />
         </SectionCard>
-        <SectionCard title="RADIUS authentication" {...sectionProps('radius')} className="lg:col-span-2">
+        <SectionCard title="RADIUS authentication" {...sectionProps('radius')}>
           <label className="flex items-center gap-2 text-sm">
             <input type="checkbox" className="h-4 w-4 accent-teal-600" checked={radiusEnabled} onChange={(e) => setRadiusEnabled(e.target.checked)} />
             Enable RADIUS authentication
@@ -2129,7 +3286,7 @@ export default function Settings() {
             )}
           </div>
         </SectionCard>
-        <SectionCard title="Email / SMTP" {...sectionProps('email')} className="lg:col-span-2">
+        <SectionCard title="Email / SMTP" {...sectionProps('email')}>
           <p className="mb-4 text-sm text-slate-500 dark:text-slate-400">
             Scan and vulnerability alerts are sent from this mailbox. Yahoo is the default — host, port
             and sending address are pre-filled, so the only thing to enter is a Yahoo app password.
@@ -2273,28 +3430,499 @@ export default function Settings() {
             </Field>
           </div>
         </SectionCard>
-        {/* 1.17.14: TOTP sits here (after Syslog) so the two-column grid packs it beside Syslog instead of leaving a half-empty row. It was after ARP sources. */}
-        <SectionCard title="Two-factor authentication (roles)" {...sectionProps('totp')}>
+        {/* 1.18.0 Syslog ingest (INBOUND): your own devices send logs
+            TO MosNIC. Sources are managed on the Syslog ingest page;
+            this section holds the kill-switch, what counts as yours,
+            retention, caps and alert thresholds. Turning it on with an
+            empty owned list seeds /24s from the inventory. */}
+        <SectionCard title="Syslog ingest" {...sectionProps('syslog-ingest')}>
           <p className="mb-4 text-sm text-slate-500 dark:text-slate-400">
-            Roles listed here must have two-factor authentication (TOTP) enabled before they can
-            finish signing in — a user in a listed role without TOTP gets a setup prompt at
-            sign-in instead of a session. Leave it empty and TOTP stays opt-in for everyone.
-            Your own two-factor setup lives in the section below this form, not here.
+            Collect syslog from your own devices (OPNsense, Suricata, Unbound, AegisFW, or anything that speaks
+            syslog) into per-minute rollups — raw lines are never kept past a day. Sources are managed on the{' '}
+            <a href="/syslog-ingest" className="font-medium text-teal-600 hover:underline">Syslog ingest page</a>.
+            Your devices send to port 5514 (UDP or TCP) or 6514 (TLS); the receiver listens on your home network only.
           </p>
-          <Field dense label="Roles that require two-factor authentication" htmlFor="set-totp-roles" hint="Comma-separated role names, e.g. superadmin, senior. Leave empty to require it for nobody.">
-            <input id="set-totp-roles" className={inputCls} value={totpRequiredRoles} onChange={(e) => setTotpRequiredRoles(e.target.value)} placeholder="superadmin, senior" />
-          </Field>
+          <label className="flex items-start gap-2 text-sm">
+            <input type="checkbox" className="mt-0.5 h-4 w-4 accent-teal-600" checked={siEnabled} onChange={(e) => setSiEnabled(e.target.checked)} />
+            <span>
+              Enable syslog ingest
+              <span className="block text-xs text-slate-500 dark:text-slate-400">
+                Off by default — while off, the receiver listens but drops everything and nothing is kept.
+              </span>
+            </span>
+          </label>
+          <div className="mt-4 grid gap-4 sm:grid-cols-2 [&>*]:min-w-0">
+            <Field dense label="Owned networks" htmlFor="set-si-owned" hint="What counts as yours — one entry per line, e.g. Home: 192.168.1.0/24 or a bare 192.168.1.0/24. An address inside one of these is owned; outside them it is external; an address that matches neither is unknown, never shown as owned or external. Leave empty when turning it on and MosNIC seeds /24s from your inventory.">
+              <textarea id="set-si-owned" className={inputCls} rows={4} value={siOwnedNetworks} onChange={(e) => setSiOwnedNetworks(e.target.value)} placeholder={'Home: 192.168.1.0/24\nOffice: 10.0.0.0/24'} disabled={!siEnabled} />
+            </Field>
+            <Field dense label="Global rate cap (messages/min)" htmlFor="set-si-cap" hint="Enforced per listener — rsyslog ratelimit.interval 60s, burst this value (0 = no cap). There is no per-source cap: rsyslog 8.2302.0 has no per-action rate limiting.">
+              <input id="set-si-cap" type="number" min={0} className={inputCls} value={siGlobalRateCap} onChange={(e) => setSiGlobalRateCap(Number(e.target.value))} disabled={!siEnabled} />
+            </Field>
+            <Field dense label="Raw lines kept (hours)" htmlFor="set-si-raw-hours" hint="Raw log lines are kept at most this long, then dropped. Rollups are the record.">
+              <input id="set-si-raw-hours" type="number" min={1} max={168} className={inputCls} value={siRawRetentionHours} onChange={(e) => setSiRawRetentionHours(Number(e.target.value))} disabled={!siEnabled} />
+            </Field>
+            <Field dense label="Raw lines cap (rows)" htmlFor="set-si-raw-cap" hint="At most this many raw rows in any 24 hours — over the cap the oldest are dropped first.">
+              <input id="set-si-raw-cap" type="number" min={0} className={inputCls} value={siRawCapRows} onChange={(e) => setSiRawCapRows(Number(e.target.value))} disabled={!siEnabled} />
+            </Field>
+            <Field dense label="Minute rollups kept (days)" htmlFor="set-si-min-days" hint="Per-minute rollups are kept this long.">
+              <input id="set-si-min-days" type="number" min={1} className={inputCls} value={siMinuteRetentionDays} onChange={(e) => setSiMinuteRetentionDays(Number(e.target.value))} disabled={!siEnabled} />
+            </Field>
+            <Field dense label="Hourly rollups kept (days)" htmlFor="set-si-hour-days" hint="Hourly rollups are kept this long (a year by default).">
+              <input id="set-si-hour-days" type="number" min={1} className={inputCls} value={siHourlyRetentionDays} onChange={(e) => setSiHourlyRetentionDays(Number(e.target.value))} disabled={!siEnabled} />
+            </Field>
+            <Field dense label="Rate alert threshold (msgs/min)" htmlFor="set-si-rate" hint="A source over this many messages a minute for the window below raises a rate alert.">
+              <input id="set-si-rate" type="number" min={0} className={inputCls} value={siRateThreshold} onChange={(e) => setSiRateThreshold(Number(e.target.value))} disabled={!siEnabled} />
+            </Field>
+            <Field dense label="Rate window (minutes)" htmlFor="set-si-rate-window" hint="How long a source must stay over the rate threshold before the alert fires.">
+              <input id="set-si-rate-window" type="number" min={1} className={inputCls} value={siRateWindowMinutes} onChange={(e) => setSiRateWindowMinutes(Number(e.target.value))} disabled={!siEnabled} />
+            </Field>
+            <Field dense label="Flood threshold (msgs/min)" htmlFor="set-si-flood" hint="A source over this many messages a minute is flooding — it is throttled and an alert is raised.">
+              <input id="set-si-flood" type="number" min={0} className={inputCls} value={siFloodThreshold} onChange={(e) => setSiFloodThreshold(Number(e.target.value))} disabled={!siEnabled} />
+            </Field>
+            <Field dense label="Silence threshold (minutes)" htmlFor="set-si-silent" hint="A source that has sent nothing for this long raises a silent alert.">
+              <input id="set-si-silent" type="number" min={0} className={inputCls} value={siSilentMinutes} onChange={(e) => setSiSilentMinutes(Number(e.target.value))} disabled={!siEnabled} />
+            </Field>
+            <Field dense label="Alert cooldown (minutes)" htmlFor="set-si-cooldown" hint="At most one notification per alert per this long — a noisy source does not spam you.">
+              <input id="set-si-cooldown" type="number" min={0} className={inputCls} value={siAlertCooldownMinutes} onChange={(e) => setSiAlertCooldownMinutes(Number(e.target.value))} disabled={!siEnabled} />
+            </Field>
+            <label className="flex items-start gap-2 text-sm">
+              <input type="checkbox" className="mt-0.5 h-4 w-4 accent-teal-600" checked={siDnsEnabled} onChange={(e) => setSiDnsEnabled(e.target.checked)} disabled={!siEnabled} />
+              <span>
+                Allow on-demand DNS lookups
+                <span className="block text-xs text-slate-500 dark:text-slate-400">
+                  Nothing is resolved automatically — only when you click Resolve. Turning this off disables even that.
+                </span>
+              </span>
+            </label>
+          </div>
+          <div className="mt-4">
+            <h3 className="text-sm font-semibold">Sources</h3>
+            {siSources.length === 0
+              ? <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">No sources yet — add one on the <a href="/syslog-ingest" className="font-medium text-teal-600 hover:underline">Syslog ingest page</a>.</p>
+              : (
+                <ul className="mt-2 space-y-1">
+                  {siSources.map((s) => (
+                    <li key={s.id} className="flex flex-wrap items-center gap-2 text-sm">
+                      <span className="font-medium">{s.name}</span>
+                      <Badge color={s.enabled ? 'green' : 'slate'}>{s.enabled ? 'Enabled' : 'Disabled'}</Badge>
+                      <Badge color={s.status === 'ok' ? 'green' : s.status === 'never' ? 'slate' : s.status === 'quarantined' ? 'red' : 'amber'}>{s.status}</Badge>
+                      <span className="text-slate-500 dark:text-slate-400">{s.kind}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+          </div>
+        </SectionCard>
+        {/* 1.23.0 Threat intelligence feeds: public lists of known-bad
+            addresses and domains, checked nightly against MosNIC's own
+            data. A match becomes a finding (source "Known bad
+            addresses") and feeds the firewall blocklists below. No
+            MISP server is installed — MosNIC only reads the public
+            feeds, and nothing about your network is ever sent to a
+            feed provider. */}
+        <SectionCard title="Threat intelligence feeds" {...sectionProps('threat-intel')} className="lg:col-span-2">
+          <p className="mb-4 text-sm text-slate-500 dark:text-slate-400">
+            Public lists of addresses and domains already seen in real attacks. Every night MosNIC downloads the
+            enabled feeds and checks them against its own data — findings, scan results and device names. A match
+            becomes a finding on that device, and the listed addresses feed the firewall blocklists below. Nothing
+            about your network is ever sent to a feed provider — the feeds are downloaded, and the matching happens
+            here.
+          </p>
+          <label className="flex items-start gap-2 text-sm">
+            <input type="checkbox" className="mt-0.5 h-4 w-4 accent-teal-600" checked={iocEnabled} onChange={(e) => setIocEnabled(e.target.checked)} />
+            <span>
+              Enable threat intelligence feeds
+              <span className="block text-xs text-slate-500 dark:text-slate-400">
+                Off by default. Enabling it starts the next nightly update including the threat-feed step — and the
+                blocklists below start serving the fetched lists.
+              </span>
+            </span>
+          </label>
+          <div className="mt-4">
+            <h3 className="mb-2 text-sm font-medium">Feeds</h3>
+            <ul className="space-y-3">
+              {IOC_FEED_KEYS.map((key) => {
+                const feedStatus = iocStatus?.feeds?.find((f) => f.key === key)
+                return (
+                  <li key={key} className="rounded-lg border border-slate-200 px-3 py-2 dark:border-slate-700">
+                    <label className="flex items-start gap-2 text-sm">
+                      <input
+                        type="checkbox"
+                        className="mt-0.5 h-4 w-4 accent-teal-600"
+                        checked={iocFeeds[key].enabled}
+                        disabled={!iocEnabled}
+                        onChange={(e) => setIocFeeds({ ...iocFeeds, [key]: { ...iocFeeds[key], enabled: e.target.checked } })}
+                      />
+                      <span>
+                        <span className="font-medium">{IOC_FEED_LABELS[key]}</span>
+                        <span className="block text-xs text-slate-500 dark:text-slate-400">{IOC_FEED_NOTES[key]}</span>
+                        <span className="mt-1 flex flex-wrap items-center gap-2 text-xs">
+                          {feedStatus ? (
+                            <>
+                              <Badge color={iocFeedStatusColor(feedStatus.status)}>{iocFeedStatusLabel(feedStatus.status)}</Badge>
+                              <span className="text-slate-500 dark:text-slate-400">
+                                {feedStatus.fetched_at ? `Last fetched ${formatDateTime(feedStatus.fetched_at)}` : 'Never fetched'}
+                                {feedStatus.count != null ? ` · ${feedStatus.count.toLocaleString('en-GB')} known-bad addresses` : ''}
+                              </span>
+                              {feedStatus.error && <span className="text-red-600 dark:text-red-400">{feedStatus.error}</span>}
+                              {feedStatus.note && !feedStatus.error && <span className="text-slate-500 dark:text-slate-400">{feedStatus.note}</span>}
+                            </>
+                          ) : (
+                            <span className="text-slate-500 dark:text-slate-400">Feed status not reported yet — run an update on the Updates page.</span>
+                          )}
+                        </span>
+                      </span>
+                    </label>
+                  </li>
+                )
+              })}
+            </ul>
+            <p className="mt-2 text-sm text-slate-500 dark:text-slate-400">
+              Known-good lists (public DNS resolvers, your own network ranges, well-known sites) are always on — they
+              stop a listed address that is actually harmless from ever becoming a finding.
+            </p>
+          </div>
+          <div className="mt-4 grid gap-4 sm:grid-cols-2 [&>*]:min-w-0">
+            <Field dense label="Optional abuse.ch key" htmlFor="set-abusech-key" hint="Only fill this in with a key you already have — nothing is signed up for. With a key, the abuse.ch feeds can be added later; without one they stay out. Shown as ******** once saved; leave it as-is to keep it.">
+              <input id="set-abusech-key" type="password" className={inputCls} value={abusechAuthKey} onChange={(e) => setAbusechAuthKey(e.target.value)} placeholder="Leave empty unless you already have one" autoComplete="off" disabled={!iocEnabled} />
+            </Field>
+            <Field dense label="Only use listings from the last (days)" htmlFor="set-ioc-max-age" hint="Listings older than this are ignored — an address listed years ago has usually been reassigned by now, and matching it would be a false positive. Default 730 days (2 years).">
+              <input id="set-ioc-max-age" type="number" min={1} className={inputCls} value={iocMaxAgeDays} onChange={(e) => setIocMaxAgeDays(Number(e.target.value))} disabled={!iocEnabled} />
+            </Field>
+            <Field dense label="Allowlist — addresses judged “not bad”" htmlFor="set-ioc-allowlist" hint="Comma-separated IPs or domains you have judged clean. An allowlisted address never matches again — takes effect at the next nightly update. Existing findings for a newly allowlisted address are archived, never deleted.">
+              <textarea id="set-ioc-allowlist" rows={3} className={inputCls} value={iocAllowlist} onChange={(e) => setIocAllowlist(e.target.value)} placeholder="e.g. 203.0.113.45, example.com" disabled={!iocEnabled} />
+            </Field>
+          </div>
+          <div className="mt-6 border-t border-slate-200 pt-4 dark:border-slate-700">
+            <h3 className="mb-2 text-sm font-medium">Firewall blocklists</h3>
+            <p className="mb-2 text-sm text-slate-500 dark:text-slate-400">
+              The nightly update rebuilds three lists from the enabled feeds. Your firewall fetches them with a
+              token — not with your MosNIC sign-in — so the token below is the only secret the firewall needs.
+            </p>
+            <p className="mb-3 text-sm">
+              {iocBlocklistToken ? (
+                <span>
+                  <Badge color="green">Token saved</Badge>{' '}
+                  <span className="text-slate-500 dark:text-slate-400">A blocklist token is saved. Rotating replaces it — update the firewall addresses below with the new one.</span>
+                </span>
+              ) : (
+                <span className="text-slate-500 dark:text-slate-400">No blocklist token yet — one is made when the feeds are first enabled. Rotate below to make one now.</span>
+              )}
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <Button type="button" variant="secondary" disabled={rotateBusy} onClick={() => void rotateBlocklistToken()}>
+                {rotateBusy ? 'Rotating…' : iocBlocklistToken ? 'Rotate token' : 'Make a token'}
+              </Button>
+            </div>
+            {rotatedToken && (
+              <div className="mt-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 dark:border-amber-800 dark:bg-amber-950" role="status">
+                <p className="text-sm font-medium">New token — shown once, copy it now</p>
+                <p className="mt-1 break-all font-mono text-sm">{rotatedToken}</p>
+                <Button type="button" variant="secondary" className="mt-2" onClick={() => void copyRotatedToken()}>
+                  {tokenCopied ? 'Copied' : 'Copy token'}
+                </Button>
+                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  This token will not be shown again. The addresses below already include it — copy them while it is on screen.
+                </p>
+              </div>
+            )}
+            <ul className="mt-3 space-y-2 text-sm">
+              <li>
+                <span className="font-medium">Blocked addresses (IPs and ranges): </span>
+                <span className="break-all font-mono text-xs">{blocklistUrl('blocklist.txt')}</span>
+              </li>
+              <li>
+                <span className="font-medium">Blocked domains: </span>
+                <span className="break-all font-mono text-xs">{blocklistUrl('blocklist-domains.txt')}</span>
+              </li>
+              <li>
+                <span className="font-medium">Suricata rules (manual import): </span>
+                <span className="break-all font-mono text-xs">{blocklistUrl('suricata.rules')}</span>
+              </li>
+            </ul>
+            <p className="mt-2 text-sm text-slate-500 dark:text-slate-400">
+              The addresses above carry the token in the address itself. OPNsense 25.1 and later can use HTTP Basic
+              auth instead — the token as the password — entered in the alias&apos;s Authorization field. Older
+              releases need the address with the token in it.
+            </p>
+            <div className="mt-3 text-sm text-slate-600 dark:text-slate-300">
+              <p className="font-medium text-slate-700 dark:text-slate-200">Setting it up on OPNsense</p>
+              <ol className="mt-1 list-decimal space-y-1 pl-5">
+                <li>Firewall &gt; Aliases &gt; add: name <span className="font-mono text-xs">MosNIC_Blocklist</span>, type URL Table (IPs), content the blocked-addresses address above, refresh every hour.</li>
+                <li>Firewall &gt; Rules &gt; WAN: block, direction in, source <span className="font-mono text-xs">MosNIC_Blocklist</span>, at the top. Firewall &gt; Rules &gt; LAN: block, destination <span className="font-mono text-xs">MosNIC_Blocklist</span>.</li>
+                <li>Services &gt; Unbound DNS &gt; Blocklists: add the blocked-domains address — domains go through Unbound, not through an alias.</li>
+                <li>Suricata: the .rules file is a download for manual import into the IDS user-defined rules.</li>
+                <li>Check it worked under Firewall &gt; Diagnostics &gt; Aliases — the resolved entry count must match the count at the top of the file.</li>
+              </ol>
+            </div>
+          </div>
+          <div className="mt-6 border-t border-slate-200 pt-4 dark:border-slate-700">
+            <h3 className="mb-2 text-sm font-medium">CVE watch list</h3>
+            <p className="mb-2 text-sm text-slate-500 dark:text-slate-400">
+              Vendors and products to watch. The nightly update checks NVD for new CVEs matching these and alerts you
+              — the same alerts as any other new finding. Matching a CVE against the exact version on one of your
+              devices is a later step, not this one.
+            </p>
+            {cveWatchList.length === 0 ? (
+              <p className="text-sm text-slate-500 dark:text-slate-400">Nothing watched yet — add a vendor or product below.</p>
+            ) : (
+              <ul className="mb-2 space-y-1">
+                {cveWatchList.map((entry) => (
+                  <li key={entry} className="flex flex-wrap items-center gap-2 text-sm">
+                    <span className="font-mono text-xs">{entry}</span>
+                    <Button type="button" variant="ghost" onClick={() => setCveWatchList(cveWatchList.filter((e) => e !== entry))}>
+                      Remove
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <div className="flex flex-wrap items-end gap-2">
+              <div className="min-w-48 flex-1">
+                <Field dense label="Vendor or product" htmlFor="set-cve-watch-draft" hint="e.g. “Cisco IOS” or “Apache HTTP Server” — the name as NVD lists it.">
+                  <input
+                    id="set-cve-watch-draft"
+                    className={inputCls}
+                    value={cveWatchDraft}
+                    onChange={(e) => setCveWatchDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault()
+                        addCveWatchEntry()
+                      }
+                    }}
+                    placeholder="e.g. Cisco IOS"
+                    disabled={!iocEnabled}
+                  />
+                </Field>
+              </div>
+              <Button type="button" variant="secondary" disabled={!cveWatchDraft.trim()} onClick={addCveWatchEntry}>
+                Add to watch list
+              </Button>
+            </div>
+          </div>
+        </SectionCard>
+        {/* 1.28.0 Updates — patch tracking (the nightly 03:00 advisory
+            refresh and the Patch tracking page). No Updates section
+            existed before this build; the patch brief §12.2 assumed
+            one, so this is the new home for the two patch toggles. */}
+        <SectionCard title="Updates" {...sectionProps('updates')}>
+          <p className="mb-4 text-sm text-slate-500 dark:text-slate-400">
+            Patch tracking judges the versions MosNIC already holds against NVD advisories, refreshed nightly at 03:00. Turning it off stops the
+            refresh, hides Patch tracking from the sidebar, and closes the patch endpoints. The posture-score toggle decides whether a vulnerable
+            version moves a device&apos;s security posture score.
+          </p>
+          <div className="space-y-3">
+            <label className="flex items-start gap-2 text-sm">
+              <input type="checkbox" className="mt-0.5 h-4 w-4 accent-teal-600" checked={patchTrackingEnabled} onChange={(e) => setPatchTrackingEnabled(e.target.checked)} />
+              <span>
+                Patch tracking enabled
+                <span className="block text-xs text-slate-500 dark:text-slate-400">
+                  On by default. Off: no advisories are refreshed, the Patch tracking page shows “Patch tracking is off”, and the patch
+                  endpoints answer 403.
+                </span>
+              </span>
+            </label>
+            <label className="flex items-start gap-2 text-sm">
+              <input type="checkbox" className="mt-0.5 h-4 w-4 accent-teal-600" checked={patchScoreEnabled} onChange={(e) => setPatchScoreEnabled(e.target.checked)} />
+              <span>
+                Patch status feeds the posture score
+                <span className="block text-xs text-slate-500 dark:text-slate-400">
+                  On by default. Off: a vulnerable version still shows on the Patch tracking page and the device card, but it does not move the
+                  device&apos;s posture score.
+                </span>
+              </span>
+            </label>
+          </div>
+          <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">
+            Advisory health (products covered, advisories cached, last and next refresh) lives on the{' '}
+            <a href="/updates" className="font-medium text-teal-600 hover:underline">Updates</a> page.
+          </p>
+        </SectionCard>
+        <SectionCard title="Config drift" {...sectionProps('config-drift')} className="lg:col-span-2">
+          <p className="mb-4 text-sm text-slate-500 dark:text-slate-400">
+            Nightly collection of your network gear&apos;s running config, compared against the approved baseline. Drift never feeds the
+            posture score and nothing is ever written back to a device — read-only only. The drift page is under Discovery; approving a
+            change as the new baseline happens there, by a manager.
+          </p>
+          <div className="space-y-3">
+            <label className="flex items-start gap-2 text-sm">
+              <input type="checkbox" className="mt-0.5 h-4 w-4 accent-teal-600" checked={engBool('config_drift_enabled')} onChange={(e) => setEngBool('config_drift_enabled', e.target.checked)} />
+              <span>
+                Config drift enabled
+                <span className="block text-xs text-slate-500 dark:text-slate-400">
+                  On by default. Off: no configs are collected, the Config drift page shows “Config drift is off”, and the drift
+                  endpoints answer 403.
+                </span>
+              </span>
+            </label>
+            {/* 1.30.0 audit (worker flakiness): the nightly time is
+                CONFIG_DRIFT_HOUR / CONFIG_DRIFT_MINUTE in .env, read
+                by the scheduler at import — the old
+                config_drift_hour/minute settings keys are no longer
+                read for scheduling (an import-time DB query shared
+                one Postgres socket across forked Celery children and
+                wedged the worker). The inputs are gone on purpose:
+                a field that cannot change the schedule must not sit
+                here promising that it does. The keys stay in the
+                settings table (API-compatible, inert). */}
+            <div className="grid gap-3 sm:grid-cols-3">
+              <label className="text-sm">
+                <span className="mb-1 block font-medium">Keep configs (days)</span>
+                <input type="number" min={1} max={3650} aria-label="Retention days" className={inputCls} value={eng('config_drift_retention_days')} onChange={(e) => setEng('config_drift_retention_days', e.target.value)} />
+              </label>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              The nightly run is at 03:30 by default (CONFIG_DRIFT_HOUR / CONFIG_DRIFT_MINUTE in .env — changing
+              the time needs a scheduler restart before it takes effect). Old configs are purged after {eng('config_drift_retention_days') || 90} days —
+              never a current baseline, and never a config a still-open finding points at.
+            </p>
+          </div>
+
+          {/* Dedicated config credentials (§5.4 Option A): separate
+              from the SSH vault rows. OPNsense reuses the firewall
+              engine's firewall_api vault kind instead — no row needed
+              here for it. */}
+          <h3 className="mb-2 mt-6 text-sm font-semibold">Config credentials</h3>
+          {driftLoading ? (
+            <Skeleton className="h-24" />
+          ) : driftError ? (
+            <ErrorBox message={driftError} onRetry={() => void loadDrift()} />
+          ) : !canApproveDrift ? (
+            <p className="text-sm text-slate-500 dark:text-slate-400">
+              Credentials are managed by a manager or superadmin (config.approve). {driftCredentials.length} credential{driftCredentials.length === 1 ? '' : 's'} stored.
+            </p>
+          ) : (
+            <>
+              {driftCredentials.length === 0 ? (
+                <p className="mb-3 text-sm text-slate-500 dark:text-slate-400">
+                  No config credentials yet. Add one per login the collectors need — one row can cover a whole family, or one box (scope = its IP).
+                </p>
+              ) : (
+                <div className="mb-3 space-y-2">
+                  {driftCredentials.map((c) => (
+                    <div key={c.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 p-3 dark:border-slate-700">
+                      <div className="min-w-0 text-sm">
+                        <span className="font-semibold">{c.name}</span>
+                        <span className="ml-2 text-slate-500 dark:text-slate-400">{c.kind}{c.family ? ` · ${c.family}` : ''}{c.scope ? ` · scope ${c.scope}` : ''}</span>
+                        {c.username ? <span className="block text-xs text-slate-500 dark:text-slate-400">Login: {c.username}</span> : null}
+                        {c.fingerprint ? <span className="block text-xs text-slate-500 dark:text-slate-400">Secret fingerprint: {c.fingerprint}</span> : null}
+                      </div>
+                      <div className="flex gap-2">
+                        <Button variant="secondary" onClick={() => setDriftCredDraft({ id: c.id, name: c.name, kind: c.kind, family: c.family || '', scope: c.scope || '', username: c.username || '', secret: MASKED_SECRET })}>Edit</Button>
+                        <Button variant="danger" onClick={() => setDriftCredDeleteTarget(c)}>Delete</Button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {driftCredDraft ? (
+                <div className="mb-3 rounded-lg border border-slate-200 p-4 dark:border-slate-700">
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <Field label="Name">
+                      <input aria-label="Credential name" className={inputCls} value={driftCredDraft.name} onChange={(e) => setDriftCredDraft({ ...driftCredDraft, name: e.target.value })} placeholder="e.g. cisco-switches" />
+                    </Field>
+                    <Field label="Kind">
+                      <select aria-label="Credential kind" className={inputCls} value={driftCredDraft.kind} onChange={(e) => setDriftCredDraft({ ...driftCredDraft, kind: e.target.value })}>
+                        <option value="ssh">SSH login</option>
+                        <option value="api_key">API key</option>
+                        <option value="api_key_secret">API key + secret</option>
+                        <option value="cloud">Cloud account</option>
+                      </select>
+                    </Field>
+                    <Field label="Family (optional — blank = any)">
+                      <select aria-label="Credential family" className={inputCls} value={driftCredDraft.family} onChange={(e) => setDriftCredDraft({ ...driftCredDraft, family: e.target.value })}>
+                        <option value="">Any family</option>
+                        {driftFamilies.map((f) => (
+                          <option key={f.key} value={f.key}>{f.label}</option>
+                        ))}
+                      </select>
+                    </Field>
+                    <Field label="Scope — one IP, or blank for any box">
+                      <input aria-label="Credential scope" className={inputCls} value={driftCredDraft.scope} onChange={(e) => setDriftCredDraft({ ...driftCredDraft, scope: e.target.value })} placeholder="192.168.1.1" />
+                    </Field>
+                    <Field label="Username">
+                      <input aria-label="Credential username" className={inputCls} value={driftCredDraft.username} onChange={(e) => setDriftCredDraft({ ...driftCredDraft, username: e.target.value })} />
+                    </Field>
+                    <Field label="Secret (blank keeps the stored one when editing)">
+                      <input aria-label="Credential secret" type="password" className={inputCls} value={driftCredDraft.secret} onChange={(e) => setDriftCredDraft({ ...driftCredDraft, secret: e.target.value })} placeholder={driftCredDraft.id ? 'Stored — leave blank to keep it' : 'Password / key / token'} />
+                    </Field>
+                  </div>
+                  <div className="mt-3 flex gap-2">
+                    <Button disabled={driftCredSaving} onClick={() => void saveDriftCredential()}>{driftCredSaving ? 'Saving…' : 'Save credential'}</Button>
+                    <Button variant="secondary" onClick={() => setDriftCredDraft(null)}>Cancel</Button>
+                  </div>
+                </div>
+              ) : (
+                <Button variant="secondary" onClick={() => setDriftCredDraft({ name: '', kind: 'ssh', family: '', scope: '', username: '', secret: '' })}>Add credential</Button>
+              )}
+              <ConfirmDialog
+                open={driftCredDeleteTarget !== null}
+                title="Delete config credential?"
+                message={driftCredDeleteTarget ? `Delete “${driftCredDeleteTarget.name}”? Collectors using it will fail until a replacement is added. This cannot be undone.` : ''}
+                confirmLabel="Delete"
+                onClose={() => setDriftCredDeleteTarget(null)}
+                onConfirm={() => void deleteDriftCredential()}
+              />
+            </>
+          )}
+
+          {/* Per-device collector pick (Q13): the pick IS the path.
+              A box with no pick gets NO collector until someone sets
+              one here. The suggestion is pre-filled in the dropdown
+              — it never collects on its own. */}
+          <h3 className="mb-2 mt-6 text-sm font-semibold">Collector per device</h3>
+          {driftLoading ? (
+            <Skeleton className="h-24" />
+          ) : driftError ? (
+            <ErrorBox message={driftError} onRetry={() => void loadDrift()} />
+          ) : driftAssignments.length === 0 ? (
+            <p className="text-sm text-slate-500 dark:text-slate-400">No devices in the inventory yet.</p>
+          ) : (
+            <div className="max-h-96 space-y-2 overflow-y-auto pr-1">
+              {driftAssignments.map((a) => (
+                <div key={a.device_id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 p-3 dark:border-slate-700">
+                  <div className="min-w-0 text-sm">
+                    <span className="font-mono font-medium">{a.ip || a.hostname || a.device_id}</span>
+                    {a.hostname && a.ip ? <span className="ml-2 text-slate-500 dark:text-slate-400">{a.hostname}</span> : null}
+                    {a.device_type ? <span className="block text-xs text-slate-500 dark:text-slate-400">{a.device_type}{a.mac_vendor ? ` · ${a.mac_vendor}` : ''}</span> : null}
+                  </div>
+                  <label className="flex items-center gap-2 text-sm">
+                    <span className="text-slate-500 dark:text-slate-400">Collector</span>
+                    <select
+                      aria-label={`Collector for ${a.ip || a.hostname || a.device_id}`}
+                      className={inputCls}
+                      value={a.collector_family || ''}
+                      disabled={!canApproveDrift || driftAssignBusy[a.device_id]}
+                      onChange={(e) => void setDriftPick(a.device_id, e.target.value === '' ? null : e.target.value)}
+                    >
+                      <option value="">No collector — not collected</option>
+                      {driftFamilies.map((f) => (
+                        <option key={f.key} value={f.key}>
+                          {f.label}{f.key === a.suggestion ? ' (suggested)' : ''}{f.collector_registered ? '' : ' — collector not built yet'}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              ))}
+            </div>
+          )}
+          {!canApproveDrift && driftAssignments.length > 0 ? (
+            <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">Collector picks are set by a manager or superadmin (config.approve).</p>
+          ) : null}
         </SectionCard>
         {isAdmin && (
           <SectionCard
             title="ARP sources"
             id="arp-sources"
-            collapsed={!!collapsedSections['arp-sources']}
+            collapsed={effectiveCollapsed('arp-sources')}
             onToggle={toggleSection}
             onSave={() => void saveArpDraft()}
             saving={arpSaving}
             saveDisabled={!arpDraft}
             feedback={sectionFeedback['arp-sources']}
+            hidden={filtering && !matchesSection('arp-sources')}
             className="lg:col-span-2"
           >
             <p className="mb-4 text-sm text-slate-500 dark:text-slate-400">
@@ -2339,7 +3967,7 @@ export default function Settings() {
                             </p>
                           )}
                           {s.tls_fingerprint && (
-                            <p className="mt-1 font-mono text-xs text-slate-500 dark:text-slate-400">
+                            <p className="mt-1 break-all font-mono text-xs text-slate-500 dark:text-slate-400">
                               TLS fingerprint: {s.tls_fingerprint}
                             </p>
                           )}
@@ -2588,9 +4216,81 @@ export default function Settings() {
         )}
         </fieldset>
       </form>
-      <div className="mt-4 max-w-3xl">
-        <TotpSection />
+      {/* 1.25.0 (D1): one "Two-factor authentication" card with two
+          labelled halves — the system policy (which roles must use
+          it, saved via saveSection('totp')) and the signed-in user's
+          own setup (TotpSection, unchanged). The halves keep their
+          separate save paths and gates: the policy half only renders
+          for users who may edit settings. The card reuses collapse
+          id 'totp', so a stored preference for the old roles card
+          carries over, and it joins the collapse-all lists through
+          SECTION_IDS. It sits outside the form (half of it is
+          per-user, not a system setting) and must not be submitted
+          by the page-level Save settings. */}
+      {(!filtering || matchesSection('totp')) && (
+      <div className="mt-4">
+        <Card id="section-totp" className="scroll-mt-20 p-5">
+          <div className="mb-4 flex items-start gap-3">
+            <button
+              type="button"
+              onClick={() => toggleSection('totp')}
+              aria-expanded={!effectiveCollapsed('totp')}
+              aria-label={effectiveCollapsed('totp') ? 'Expand Two-factor authentication' : 'Collapse Two-factor authentication'}
+              title={effectiveCollapsed('totp') ? 'Expand Two-factor authentication' : 'Collapse Two-factor authentication'}
+              className="flex min-w-0 items-center gap-2 text-left"
+            >
+              <svg
+                className={`h-4 w-4 shrink-0 text-slate-500 transition-transform dark:text-slate-400 ${effectiveCollapsed('totp') ? '' : 'rotate-90'}`}
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                strokeWidth={2}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M9 6l6 6-6 6" />
+              </svg>
+              <h2 className="text-base font-semibold">Two-factor authentication</h2>
+            </button>
+          </div>
+          {!effectiveCollapsed('totp') && (
+            <div className="space-y-6">
+              {canEdit && (
+                <div>
+                  <h3 className="mb-2 text-sm font-semibold">Who has to use it</h3>
+                  <p className="mb-4 text-sm text-slate-500 dark:text-slate-400">
+                    Roles listed here must have two-factor authentication (TOTP) enabled before they can
+                    finish signing in — a user in a listed role without TOTP gets a setup prompt at
+                    sign-in instead of a session. Leave it empty and TOTP stays opt-in for everyone.
+                  </p>
+                  <Field dense label="Roles that require two-factor authentication" htmlFor="set-totp-roles" hint="Comma-separated role names, e.g. superadmin, senior. Leave empty to require it for nobody.">
+                    <input id="set-totp-roles" className={inputCls} value={totpRequiredRoles} onChange={(e) => setTotpRequiredRoles(e.target.value)} placeholder="superadmin, senior" />
+                  </Field>
+                  <div className="mt-3 flex items-center gap-3">
+                    <Button type="button" variant="secondary" disabled={!!sectionBusy['totp']} onClick={() => void saveSection('totp')}>
+                      {sectionBusy['totp'] ? 'Saving…' : 'Save'}
+                    </Button>
+                    {sectionFeedback['totp'] && (
+                      <p
+                        role={sectionFeedback['totp'].kind === 'error' ? 'alert' : 'status'}
+                        className={sectionFeedback['totp'].kind === 'error' ? 'text-sm text-red-600 dark:text-red-400' : 'text-sm text-emerald-700 dark:text-emerald-400'}
+                      >
+                        {sectionFeedback['totp'].text}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              )}
+              <div>
+                <h3 className="mb-2 text-sm font-semibold">Your own setup</h3>
+                <TotpSection bare />
+              </div>
+            </div>
+          )}
+        </Card>
       </div>
+      )}
       <ConfirmDialog
         open={purgeTarget !== null}
         onClose={() => setPurgeTarget(null)}

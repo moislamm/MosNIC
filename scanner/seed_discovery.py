@@ -18,10 +18,11 @@ What each protocol does, honestly:
 
 SNMP — read-only SNMPv2c GET of sysDescr / sysName / sysObjectID
 (UDP 161) on each discovered host, pure-stdlib BER encode/decode
-(no net-snmp dependency). The community string comes from Settings
-(`snmp_community`, stored like the other secrets — masked on GET,
-never logged, never returned); when no community is stored the stage
-probes NOTHING unless the user explicitly enabled "use the default
+(no net-snmp dependency). The community string comes from the vault
+(kind snmp_v1v2c, Settings → Credentials — 1.30.1 D4; the legacy
+`snmp_community` setting is the fallback only when the vault holds
+no snmp_v1v2c row); when no community is stored the stage probes
+NOTHING unless the user explicitly enabled "use the default
 community public" (`snmp_use_default_community`, default false).
 One attempt per host, 1.5 s timeout, at most 32 hosts per scan.
 
@@ -46,8 +47,9 @@ CDP / LLDP — what a containerised scanner CAN observe:
 WMI — Windows Management Instrumentation over DCOM (TCP 135/445),
 via impacket (lazy import; without it the stage records "impacket
 not installed" and probes nothing). CREDENTIAL-GATED: without a
-username + password in Settings (`wmi_username` / `wmi_password`)
-the stage sends NO packets at all — the toggle alone is not enough.
+username + password in the vault (kind `wmi`, Settings →
+Credentials — 1.30.1 D4) the stage sends NO packets at all — the
+toggle alone is not enough.
 With credentials it queries Win32_OperatingSystem (Caption) and
 Win32_ComputerSystem (Name) on hosts where nmap found TCP 135 or
 445 open, one attempt per host, 20 s bound per host (thread join
@@ -116,16 +118,25 @@ SEED_PROTOCOLS = ("snmp", "cdp", "lldp", "wmi")
 
 
 # --------------------------------------------------------------------------
-# Settings (the settings table is the source of truth; env vars are NOT
-# read here — the community string and WMI password must only ever live
-# in the settings table, masked on read like the other secrets).
+# Settings (the legacy credential rows live here; env vars are NOT
+# read here — the community string and WMI password must only ever
+# live in the vault since 1.30.1 D4, masked on read like the other
+# secrets; the settings rows are the fallback only).
 # --------------------------------------------------------------------------
 
 def load_seed_config(db) -> dict:
     """Read the seed-discovery settings. Returns
     {snmp_community, snmp_use_default_community, wmi_username,
     wmi_password, wmi_domain}. Missing rows mean "not configured".
-    Callers must NEVER log the returned secrets."""
+    Callers must NEVER log the returned secrets.
+
+    1.30.1 D4: these rows are LEGACY — the UI no longer edits
+    them and the vault is the home (snmp_v1v2c / wmi rows). The
+    loader stays because the resolvers
+    (services/credentials) read the rows as a last-resort
+    fallback until a vault row exists, and because
+    snmp_use_default_community is still a live toggle (it only
+    applies when no vault row and no stored community exist)."""
     from backend.app.models import Setting
 
     cfg = {"snmp_community": "", "snmp_use_default_community": False,
@@ -146,7 +157,13 @@ def load_seed_config(db) -> dict:
 def effective_snmp_community(cfg: dict) -> str | None:
     """The community to use, or None when SNMP must not probe:
     a stored community wins; otherwise "public" ONLY when the user
-    explicitly enabled snmp_use_default_community."""
+    explicitly enabled snmp_use_default_community.
+
+    1.30.1 D4: the LEGACY path — resolve_seed_snmp_community in
+    services/credentials is the live one (vault first, this
+    function only for the stored-community / default-switch
+    fallback). Kept pure and unchanged so its tests still pin
+    the switch semantics."""
     if cfg.get("snmp_community"):
         return cfg["snmp_community"]
     if cfg.get("snmp_use_default_community"):
@@ -313,7 +330,7 @@ def decode_snmp_response(data: bytes, expect_request_id: int | None = None):
 def _make_udp_socket():
     """One UDP socket for SNMP. A module-level factory (not an inline
     socket.socket call) so tests can substitute a fake transport: the
-    build VM's sandbox blocks UDP sendto, so the fake-agent tests
+    build environment's sandbox blocks UDP sendto, so the fake-agent tests
     monkeypatch this instead of opening a real socket. Production
     always uses a real socket."""
     return socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -554,14 +571,20 @@ def run_seed_discovery_stage(db, scan, hosts: list[dict]) -> dict:
                 "attempts": attempts, "notes": notes}
 
     from backend.app.models import Device
+    from backend.app.services.credentials import (
+        resolve_seed_snmp_community, wmi_credential_for_host)
 
     cfg = load_seed_config(db)
-    community = effective_snmp_community(cfg) if flags["snmp"] else None
+    # 1.30.1 D4: the community resolves per host from the vault
+    # (device > group > global; seed discovery is a scan stage,
+    # not an engine, so no engine tier) with the legacy settings
+    # as fallback. The host=None value gates the stage.
+    community = resolve_seed_snmp_community(db) if flags["snmp"] else None
     snmp_available = False
     if flags["snmp"]:
         if community is None:
             notes.append("SNMP is on but no community string is configured "
-                         "(Settings → Seed discovery) — no SNMP packets sent. "
+                         "(Settings → Credentials) — no SNMP packets sent. "
                          "Enter a community, or enable 'use the default "
                          "community public'.")
         else:
@@ -586,8 +609,12 @@ def run_seed_discovery_stage(db, scan, hosts: list[dict]) -> dict:
             device = db.query(Device).filter(Device.ip == ip).first()
             if device is None:
                 continue
+            # 1.30.1 D4: per-host community — a device- or
+            # group-scoped vault row beats the global one.
+            host_community = (resolve_seed_snmp_community(db, host=ip)
+                              or community)
             try:
-                vals = snmp_get(ip, community, [OID_SYSDESCR, OID_SYSNAME,
+                vals = snmp_get(ip, host_community, [OID_SYSDESCR, OID_SYSNAME,
                                                  OID_SYSOBJECTID])
             except Exception as e:  # noqa: BLE001 — per-host, noted only
                 notes.append(f"SNMP {ip}: no answer ({e})")
@@ -605,7 +632,7 @@ def run_seed_discovery_stage(db, scan, hosts: list[dict]) -> dict:
             if flags["cdp"]:
                 attempts["cdp"] += 1
                 try:
-                    walked = snmp_walk(ip, community, OID_CDP_BASE)
+                    walked = snmp_walk(ip, host_community, OID_CDP_BASE)
                     rows = _table_rows(walked, OID_CDP_BASE)
                     found = []
                     for _suffix, cols in rows.items():
@@ -627,7 +654,7 @@ def run_seed_discovery_stage(db, scan, hosts: list[dict]) -> dict:
             if flags["lldp"]:
                 attempts["lldp"] += 1
                 try:
-                    walked = snmp_walk(ip, community, OID_LLDP_BASE)
+                    walked = snmp_walk(ip, host_community, OID_LLDP_BASE)
                     rows = _table_rows(walked, OID_LLDP_BASE)
                     found = []
                     for _suffix, cols in rows.items():
@@ -649,9 +676,13 @@ def run_seed_discovery_stage(db, scan, hosts: list[dict]) -> dict:
 
     # --- WMI (credential-gated) ---
     if flags["wmi"]:
-        if not cfg.get("wmi_username") or not cfg.get("wmi_password"):
+        # 1.30.1 D4: the login comes from the vault (kind wmi) with
+        # the legacy settings as fallback; seed discovery is a scan
+        # stage, not an engine, so no engine tier.
+        seed_wmi = wmi_credential_for_host(db, engine=None)
+        if seed_wmi is None:
             notes.append("WMI is on but no Windows credentials are configured "
-                         "(Settings → Seed discovery) — no WMI packets sent.")
+                         "(Settings → Credentials) — no WMI packets sent.")
         else:
             try:
                 import impacket  # noqa: F401 — presence check only
@@ -674,10 +705,14 @@ def run_seed_discovery_stage(db, scan, hosts: list[dict]) -> dict:
                     device = db.query(Device).filter(Device.ip == ip).first()
                     if device is None:
                         continue
+                    # 1.30.1 D4: per-host login — a device- or
+                    # group-scoped vault row beats the global one.
+                    host_wmi = (wmi_credential_for_host(db, host=ip, engine=None)
+                                or seed_wmi)
                     try:
-                        info = _wmi_query_host(ip, cfg["wmi_username"],
-                                               cfg["wmi_password"],
-                                               cfg.get("wmi_domain") or "")
+                        info = _wmi_query_host(ip, host_wmi["username"],
+                                               host_wmi["password"],
+                                               host_wmi.get("domain") or "")
                     except Exception as e:  # noqa: BLE001 — per-host, noted only
                         notes.append(f"WMI {ip}: query failed ({e})")
                         continue

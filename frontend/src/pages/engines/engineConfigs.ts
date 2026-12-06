@@ -433,7 +433,7 @@ export const prowlerConfig: EngineConfig = {
       key: 'credential_set_id',
       label: 'Credential set',
       kind: 'credential_set',
-      help: 'The read-only credential for this provider, from Settings → Engine credentials. Prowler never runs with ambient credentials — no credential set, no run.',
+      help: 'The read-only credential for this provider, from Settings → Credentials. Prowler never runs with ambient credentials — no credential set, no run.',
     },
     {
       key: 'checks',
@@ -573,7 +573,7 @@ export const subfinderConfig: EngineConfig = {
       key: 'sources',
       label: 'Sources',
       kind: 'sources',
-      help: 'Which passive sources to query. Leave all unpicked for the fast set. Sources marked with a key need API keys in Settings → Engine credentials; without a key they are skipped and the run says so.',
+      help: 'Which passive sources to query. Leave all unpicked for the fast set. Sources marked with a key need API keys in Settings → Credentials; without a key they are skipped and the run says so.',
       defaultValue: [],
       options: SUBFINDER_SOURCES.map((s) => ({ value: s, label: s })),
     },
@@ -604,6 +604,279 @@ export const subfinderConfig: EngineConfig = {
   resultKinds: ['host'],
 }
 
+export const neighboursConfig: EngineConfig = {
+  slug: 'neighbours',
+  title: 'Neighbours',
+  subtitle: 'CDP / LLDP neighbours — confirmed links in the topology',
+  description:
+    'Neighbours reads CDP and LLDP advertisements — what each device says about the device plugged into it — over SNMP. A neighbour advertisement is a statement by the device itself, so these links are CONFIRMED in the topology. Raw CDP/LLDP frames cannot reach this scanner from the Docker network; without the host capture helper, neighbours come from SNMP only.',
+  versionNote: 'Deep Discovery 1.27.0 · SNMP MIB path first, raw capture via host helper',
+  isScanEngine: false,
+  targetLabel: 'Seed IPs / ranges / CIDR',
+  targetPlaceholder: '192.168.1.1\n192.168.1.0/24',
+  targetHelp: 'Your own network only — seed devices whose neighbour tables are read (switches and routers first).',
+  fields: [
+    {
+      key: 'protocols',
+      label: 'Protocols',
+      kind: 'sources',
+      help: 'Which neighbour protocols to read.',
+      defaultValue: ['cdp', 'lldp'],
+      options: [
+        { value: 'cdp', label: 'CDP (Cisco)' },
+        { value: 'lldp', label: 'LLDP' },
+      ],
+    },
+    {
+      key: 'use_default_communities',
+      label: 'Also try well-known defaults',
+      kind: 'checkbox',
+      help: 'Try public / private as well as your list. A hit on one of these is a high-severity finding.',
+      defaultValue: false,
+    },
+    {
+      key: 'use_saved_communities',
+      label: 'Also use saved communities',
+      kind: 'checkbox',
+      help: 'Also try the communities saved in Settings (masked secret).',
+      // Neighbours differs from SNMP here: the neighbours form has
+      // no community field of its own, so saved communities are the
+      // only communities a run has by default (1.28.3 fix) — the
+      // default is true, and unticking is what opts out.
+      defaultValue: true,
+    },
+  ],
+  notes: [
+    'Neighbour links are CONFIRMED in the topology — a CDP/LLDP advertisement is the device speaking for itself, not an inference.',
+    'Raw frame capture needs the host capture helper (not installed in this build) — until then the UI says neighbours come from SNMP only and never fakes capture results.',
+    'Communities saved in Settings are tried unless "Also use saved communities" is unticked.',
+  ],
+  importHelp: 'Import a neighbour table export (JSON, 10 MB max).',
+  importAccept: '.json',
+  handoffs: 'scan',
+  wordlists: false,
+  resultKinds: ['neighbour', 'advertisement'],
+}
+
+export const wmiConfig: EngineConfig = {
+  slug: 'wmi',
+  title: 'WMI',
+  subtitle: 'Windows inventory — WMI / WinRM / CIM / PowerShell remoting',
+  description:
+    'WMI reads a Windows host from the inside: OS and build, hardware, network cards, installed software, services, shares, users and patches. WinRM/CIM is tried first, then WMI over DCOM, then PowerShell remoting — the transport that actually answered is recorded on the run. Read-only throughout.',
+  versionNote: 'Deep Discovery 1.27.0 · pywinrm + impacket DCOM',
+  isScanEngine: false,
+  targetLabel: 'Target host',
+  targetPlaceholder: '192.168.1.45',
+  targetHelp: 'A Windows host on your own network. Needs a Windows account from the vault — a domain account in no admin group, or a local account with remote WMI rights only.',
+  fields: [
+    {
+      key: 'credential_set_id',
+      label: 'Credential set',
+      kind: 'credential_set',
+      help: 'The Windows credential for this host, from Settings → Credentials. One Windows credential covers DCOM, WinRM and PowerShell remoting.',
+    },
+    {
+      key: 'transport',
+      label: 'Transport preference',
+      kind: 'select',
+      defaultValue: 'winrm,dcim,psremoting',
+      options: [
+        { value: 'winrm,dcim,psremoting', label: 'WinRM first, then DCOM, then PowerShell remoting' },
+        { value: 'winrm', label: 'WinRM / CIM only' },
+        { value: 'dcim', label: 'WMI over DCOM only' },
+      ],
+    },
+  ],
+  notes: [
+    'A host that answers no transport says so plainly — check the account, the WinRM service state, and the DCOM ports (135 + 445 + ephemeral RPC).',
+    'No plaintext password is ever logged, stored on a run row, or shown in a report.',
+  ],
+  importHelp: 'Import a WMI CSV export (10 MB max).',
+  importAccept: '.csv',
+  handoffs: 'none',
+  wordlists: false,
+  resultKinds: ['os', 'hardware', 'nic', 'software', 'service', 'share', 'user', 'patch'],
+}
+
+export const sweepConfig: EngineConfig = {
+  slug: 'sweep',
+  title: 'LAN sweep',
+  subtitle: 'ARP + ICMP + DNS + NetBIOS + DHCP — the fast census',
+  description:
+    'The LAN sweep is the fast census: who is alive, what answers, what names resolve, which DHCP leases exist. ARP data comes from polling ARP tables over SNMP on the router/switches (a direct ARP sweep cannot reach the home LAN from the scanner container) — every ARP row is labelled with its source so an empty sweep is never misread.',
+  versionNote: 'Deep Discovery 1.27.0 · ARP via SNMP tables, ICMP over L3',
+  isScanEngine: false,
+  targetLabel: 'IPs / ranges / CIDR',
+  targetPlaceholder: '192.168.1.0/24',
+  targetHelp: 'Your own network only — the range to census. Ranges larger than the 1024-host cap are refused.',
+  fields: [],
+  notes: [
+    'A bare ICMP reply with no other data is recorded as “alive, unidentified” — it is not a device, and is offered for a follow-up Nmap / SNMP / WMI run.',
+    'DHCP lease polling reads the lease table where the server exposes one; MosNIC never runs a DHCP server and never modifies a lease.',
+  ],
+  importHelp: 'Import a sweep CSV export (10 MB max).',
+  importAccept: '.csv',
+  handoffs: 'scan',
+  wordlists: false,
+  resultKinds: ['alive', 'arp', 'dns', 'netbios', 'dhcp'],
+}
+
+export const zeroconfConfig: EngineConfig = {
+  slug: 'zeroconf',
+  title: 'mDNS / SSDP',
+  subtitle: 'Advertised services — mDNS / Bonjour and SSDP / UPnP',
+  description:
+    'mDNS / SSDP listens for the services devices advertise about themselves — printers, AirPlay, Chromecast, UPnP — including devices that never answer a scan. Multicast does not reach the scanner container, so without the host capture helper this capability reports “not visible from this container” and offers no results — it does not pretend the network is empty.',
+  versionNote: 'Deep Discovery 1.27.0 · timed listen, needs the host capture helper',
+  isScanEngine: false,
+  targetLabel: 'Listen segment',
+  targetPlaceholder: '192.168.1.0/24',
+  targetHelp: 'The segment to listen on. This is a timed listen, not a scan — nothing is sent to the targets.',
+  fields: [
+    {
+      key: 'listen_seconds',
+      label: 'Listen time (seconds)',
+      kind: 'number',
+      placeholder: '30',
+      help: 'How long to listen for advertisements. Default 30 seconds.',
+      defaultValue: 30,
+    },
+  ],
+  notes: [
+    'Without the host capture helper this capability completes with 0 results and a note — never an error, never proof the network is empty.',
+  ],
+  importHelp: 'Import a zeroconf JSON export (10 MB max).',
+  importAccept: '.json',
+  handoffs: 'none',
+  wordlists: false,
+  resultKinds: ['service', 'device'],
+}
+
+export const bannerConfig: EngineConfig = {
+  slug: 'banner',
+  title: 'Banner',
+  subtitle: 'SSH banner + host-key / HTTP(S) banner + favicon',
+  description:
+    'Banner fingerprinting without logging in: the SSH banner string plus the host-key type and SHA-256 fingerprint, and the HTTP(S) status, server header, title and favicon hash. The key fingerprint is stored; the key itself is never stored. No login is ever attempted here — that is the default-credentials engine’s job.',
+  versionNote: 'Deep Discovery 1.27.0 · paramiko + HTTP client, read-only',
+  isScanEngine: false,
+  targetLabel: 'Host / URL',
+  targetPlaceholder: '192.168.1.18:8123',
+  targetHelp: 'A host or URL on your own network. Only reads banners — it changes nothing on the target.',
+  fields: [
+    {
+      key: 'ssh_ports',
+      label: 'SSH ports',
+      kind: 'text',
+      placeholder: '22',
+      help: 'Comma-separated SSH ports to read banners from.',
+      defaultValue: '22',
+    },
+    {
+      key: 'http_ports',
+      label: 'HTTP ports',
+      kind: 'text',
+      placeholder: '80,443,8080,8443',
+      help: 'Comma-separated HTTP(S) ports to read banners from.',
+      defaultValue: '80,443,8080,8443',
+    },
+  ],
+  notes: [
+    'Host-key fingerprints only — never key material. Favicon hashes only — the icon bytes are not stored.',
+  ],
+  importHelp: 'Import a banner JSON export (10 MB max).',
+  importAccept: '.json',
+  handoffs: 'none',
+  wordlists: false,
+  resultKinds: ['ssh', 'http'],
+}
+
+export const firewallConfig: EngineConfig = {
+  slug: 'firewall',
+  title: 'Firewall',
+  subtitle: 'Firewall discovery — OPNsense only, read-only',
+  description:
+    'Firewall Discovery fingerprints OPNsense firewalls and pulls rules, NAT, objects and VPN tunnels read-only — API first, then SNMP, then read-only SSH. MosNIC NEVER pushes, edits, deletes or reorders a rule in this release. Rule contents are senior/manager/superadmin only; junior sees only that a firewall exists, its interfaces and up/down status.',
+  versionNote: 'Deep Discovery 1.27.0 · OPNsense only in v1',
+  isScanEngine: false,
+  targetLabel: 'Firewall host',
+  targetPlaceholder: '192.168.1.1',
+  targetHelp: 'An OPNsense firewall on your own network. Needs a read-only API credential from the vault.',
+  fields: [
+    {
+      key: 'credential_set_id',
+      label: 'Credential set',
+      kind: 'credential_set',
+      // 1.28.1: only firewall_api rows — the picker offers the
+      // OPNsense API credential, never a Prowler/SSH row.
+      credentialKinds: ['firewall_api'],
+      help: 'The read-only OPNsense API credential, from Settings → Credentials. Every use is audit-logged.',
+    },
+    {
+      key: 'collection',
+      label: 'Collection methods',
+      kind: 'text',
+      placeholder: 'api,snmp,ssh',
+      help: 'Tried in order: API, then SNMP, then read-only SSH.',
+      defaultValue: 'api,snmp,ssh',
+    },
+  ],
+  notes: [
+    'OPNsense only in v1. Other vendors (pfSense, FortiGate, Palo Alto and the rest) are a future list, not a setting.',
+    'Overly permissive, shadowed, unused and unlogged rules are flagged as findings with a link to the exact rule.',
+  ],
+  importHelp: 'Import an OPNsense firewall export (JSON, 10 MB max).',
+  importAccept: '.json',
+  handoffs: 'none',
+  wordlists: false,
+  resultKinds: ['rule', 'nat', 'object', 'vpn', 'zone', 'interface', 'ha'],
+}
+
+export const sshConfig: EngineConfig = {
+  slug: 'ssh',
+  title: 'SSH',
+  subtitle: 'Linux inventory — SSH collector, read-only',
+  description:
+    'SSH reads a Linux host from the inside: OS and patch level, installed packages, running services, SSH server config and listening services. Read-only throughout — it never installs anything, never changes a config, never runs a package manager in install mode. A host that answers no SSH says so plainly, with the reason.',
+  versionNote: 'Authenticated deep scan 1.28.0 · paramiko',
+  isScanEngine: false,
+  targetLabel: 'Target host',
+  targetPlaceholder: '192.168.1.23',
+  targetHelp: 'A Linux host on your own network. Needs an SSH account from Settings — a normal account that can read, not root. Non-standard ports work as host:port (default 22).',
+  fields: [
+    {
+      key: 'credential_set_id',
+      label: 'Credential set',
+      kind: 'credential_set',
+      help: 'The SSH credential for this host, from Settings → Credentials (or the SSH username and password in Settings → Seed discovery). One credential set per run — for a different login on another host, run it separately.',
+    },
+    {
+      key: 'port',
+      label: 'SSH port',
+      kind: 'text',
+      placeholder: '22',
+      help: 'The SSH port on the target. Leave blank for 22; use host:port in the target field for a one-off port.',
+      defaultValue: '22',
+    },
+  ],
+  notes: [
+    'Read-only by design: package lists (dpkg / rpm), services, configs it can read. Steps that need sudo — reading sshd_config and the listening-services list — run with sudo where the account has it; without sudo they are reported as “not collected — needs sudo”, never silently missing.',
+    'The account only needs to read: list packages, list services, read configs it can read. It should not be an admin account — sudo is only needed for the sshd-config and listening-services steps.',
+    'A host that does not answer, refuses the login, or times out records the failure on the run with the reason, and the run continues to the next host. A failed login is logged with the vault row name, never the password.',
+    'Host-key checks are ignored by design (Mo\'s call, 2026-12-04): the run never refuses a host over its key and there is no accept-once store. The fingerprint each host presents is recorded on the run, and a fingerprint that changed since the last run is flagged — worth a note, not a silent pass.',
+    'Package versions are judged against CVE data on the Patch tracking page — a version match there is MosNIC’s own judgement, not a finding.',
+  ],
+  importHelp: 'Import an SSH collector JSON export (10 MB max).',
+  importAccept: '.json',
+  handoffs: 'scan',
+  wordlists: false,
+  // Result kinds the runner stores (contract guess — re-verify
+  // against scanner/ssh_runner.py at verification time): the
+  // filter dropdown offers these; every other kind still lists.
+  resultKinds: ['os', 'package', 'service', 'config', 'finding'],
+}
+
 export const ENGINE_CONFIGS: Record<string, EngineConfig> = {
   harvester: harvesterConfig,
   masscan: masscanConfig,
@@ -617,4 +890,11 @@ export const ENGINE_CONFIGS: Record<string, EngineConfig> = {
   prowler: prowlerConfig,
   massdns: massdnsConfig,
   subfinder: subfinderConfig,
+  neighbours: neighboursConfig,
+  wmi: wmiConfig,
+  ssh: sshConfig,
+  sweep: sweepConfig,
+  zeroconf: zeroconfConfig,
+  banner: bannerConfig,
+  firewall: firewallConfig,
 }

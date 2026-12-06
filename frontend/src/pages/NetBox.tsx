@@ -4,6 +4,7 @@ import { api, getErrorMessage } from '../api/client'
 import type { Scan } from '../api/types'
 import { Badge, Button, Card, CardHeader, EmptyState, ErrorBox, Field, Skeleton, inputCls, statusColor, useToast } from '../components/ui'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
 
 /** NetBox browser (read-only): lists devices from the user's own NetBox
  *  instance and turns a selection into scan targets. The NetBox API
@@ -302,7 +303,8 @@ export default function NetBox() {
     <div>
       <PageHeader
         title="NetBox"
-        sub="Browse your NetBox device inventory (read-only) and scan the devices you pick — the same scope rules as typed targets apply."
+        sub="Browse your NetBox device inventory (read-only) and scan the devices you pick"
+        actions={<HelpGuideLink guideId="netbox" />}
       />
       {error && <ErrorBox message={error} />}
 

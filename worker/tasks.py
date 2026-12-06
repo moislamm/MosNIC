@@ -316,13 +316,26 @@ def generate_report(self, report_id: str):
         return {"status": "completed", "path": path}
     except Exception as e:
         logger.exception("Report %s failed: %s", report_id, e)
-        try:
-            report = db.query(Report).filter(Report.id == report_id).first()
-            if report:
-                report.status = "failed"
-                db.commit()
-        except Exception:
-            pass
+        # 1.30.0 audit (worker flakiness §4.5): never re-query on the
+        # failed session — a desynced connection leaves the commit
+        # unreached and the transaction open (idle-in-transaction
+        # backend holding back VACUUM). Mark failed on a FRESH
+        # session, and skip the marking entirely when the failure is
+        # itself a DB error.
+        from sqlalchemy.exc import DBAPIError
+        if not isinstance(e, DBAPIError):
+            try:
+                fresh = SessionLocal()
+                try:
+                    fresh_report = fresh.query(Report).filter(
+                        Report.id == report_id).first()
+                    if fresh_report:
+                        fresh_report.status = "failed"
+                        fresh.commit()
+                finally:
+                    fresh.close()
+            except Exception:
+                pass
         raise
     finally:
         db.close()
@@ -356,6 +369,24 @@ def check_schedules(self):
     _ensure_project_root()
     from scheduler.scheduler import check_due_schedules
     return check_due_schedules()
+
+
+@celery_app.task(name="worker.celery_app.poll_discovery", bind=True)
+def poll_discovery(self):
+    """Beat calls this every 60s (1.27.0, brief §2.9): due discovery
+    schedules fire (a run of that method is created + enqueued on the
+    scans queue, next_run_at advances), and a run of the same method
+    already live skips the tick. The flow listener is not scheduled —
+    it is started and stopped explicitly."""
+    _ensure_project_root()
+    from backend.app.database import SessionLocal
+    from backend.app.services.discovery_schedules import (
+        check_due_discovery_schedules)
+    db = SessionLocal()
+    try:
+        return check_due_discovery_schedules(db)
+    finally:
+        db.close()
 
 
 # --- WS-C (Alembic 0013): scheduled emailed reports + webhooks ---------
@@ -871,6 +902,53 @@ def refresh_vuln_data(self, *, trigger: str = "nightly",
         db.close()
 
 
+@celery_app.task(name="worker.celery_app.collect_config_drift",
+                 bind=True, max_retries=0)
+def collect_config_drift(self, *, run_id: str | None = None,
+                         device_id: str | None = None,
+                         triggered_by: str = "beat",
+                         username: str | None = None):
+    """Nightly (Beat 03:30) or manual config collection (1.29.0).
+
+    The beat calls this with no run_id (the service starts the run
+    inline — the already-running guard returns the running run).
+    The manual API creates the run row synchronously (so the response
+    can return the run id) and enqueues this task with run_id; the
+    task executes that row. Routed to the ``reports`` queue (light
+    I/O, must never occupy a scan slot — the ARP-sync routing).
+    A collection failure for one device never stops the others and
+    never raises out of this task — failures live on findings and
+    the run row.
+    """
+    _ensure_project_root()
+    from backend.app.database import SessionLocal
+    from backend.app.models import ConfigDriftRun, User
+    from backend.app.services import config_drift as drift_svc
+    db = SessionLocal()
+    try:
+        if run_id:
+            run = db.query(ConfigDriftRun).filter(ConfigDriftRun.id == run_id).first()
+            if run is None:
+                return {"status": "failed", "error": f"run {run_id} not found"}
+            if run.status != "running":
+                return {"status": run.status, "run_id": run_id}
+            return drift_svc.execute_run(db, run)
+        user = None
+        if username:
+            user = db.query(User).filter(User.username == username).first()
+        import uuid as _uuid
+        did = None
+        if device_id:
+            try:
+                did = _uuid.UUID(str(device_id))
+            except ValueError:
+                return {"status": "failed", "error": f"bad device_id: {device_id}"}
+        return drift_svc.run_nightly_collection(
+            db, triggered_by=triggered_by, device_id=did, user=user)
+    finally:
+        db.close()
+
+
 @celery_app.task(name="worker.celery_app.check_msf_image_update",
                  bind=True, max_retries=0)
 def check_msf_image_update(self, *, token: str, trigger: str = "manual-msf-check",
@@ -917,6 +995,17 @@ _ENGINE_RUNNER_FN = {
     "gobuster": ("scanner.gobuster_runner", "run_gobuster_run"),
     "ffuf": ("scanner.ffuf_runner", "run_ffuf_run"),
     "snmp": ("scanner.snmp_runner", "run_snmp_run"),
+    # 1.27.0 Deep Discovery (brief §2): neighbours / WMI / sweep /
+    # zeroconf / banner / firewall runners. The flow listener is a
+    # session, not a run — it has its own task (run_flow_listener).
+    "neighbours": ("scanner.neighbours_runner", "run_neighbours_run"),
+    "wmi": ("scanner.wmi_runner", "run_wmi_run"),
+    "sweep": ("scanner.sweep_runner", "run_sweep_run"),
+    "zeroconf": ("scanner.zeroconf_runner", "run_zeroconf_run"),
+    "banner": ("scanner.banner_runner", "run_banner_run"),
+    "firewall": ("scanner.firewall_runner", "run_firewall_run"),
+    # 1.28.0 authenticated deep scan: the SSH collector.
+    "ssh": ("scanner.ssh_runner", "run_ssh_run"),
     # 1.14.0 engine pack.
     "prowler": ("scanner.prowler_runner", "run_prowler_run"),
     "massdns": ("scanner.massdns_runner", "run_massdns_run"),
@@ -1082,6 +1171,62 @@ def run_ffuf(self, run_id: str):
 @celery_app.task(name="worker.celery_app.run_snmp", bind=True, max_retries=0)
 def run_snmp(self, run_id: str, secrets: dict | None = None):
     return run_engine_run("snmp", run_id, secrets=secrets)
+
+
+# 1.27.0 Deep Discovery (brief §2): one thin wrapper per new method,
+# same shape as run_snmp — the runner does the work, this task is
+# only the Celery entry point the factory enqueues.
+@celery_app.task(name="worker.celery_app.run_neighbours", bind=True, max_retries=0)
+def run_neighbours(self, run_id: str, secrets: dict | None = None):
+    return run_engine_run("neighbours", run_id, secrets=secrets)
+
+
+@celery_app.task(name="worker.celery_app.run_wmi", bind=True, max_retries=0)
+def run_wmi(self, run_id: str, secrets: dict | None = None):
+    return run_engine_run("wmi", run_id, secrets=secrets)
+
+
+@celery_app.task(name="worker.celery_app.run_sweep", bind=True, max_retries=0)
+def run_sweep(self, run_id: str, secrets: dict | None = None):
+    return run_engine_run("sweep", run_id, secrets=secrets)
+
+
+@celery_app.task(name="worker.celery_app.run_zeroconf", bind=True, max_retries=0)
+def run_zeroconf(self, run_id: str, secrets: dict | None = None):
+    return run_engine_run("zeroconf", run_id, secrets=secrets)
+
+
+@celery_app.task(name="worker.celery_app.run_banner", bind=True, max_retries=0)
+def run_banner(self, run_id: str, secrets: dict | None = None):
+    return run_engine_run("banner", run_id, secrets=secrets)
+
+
+@celery_app.task(name="worker.celery_app.run_firewall", bind=True, max_retries=0)
+def run_firewall(self, run_id: str, secrets: dict | None = None):
+    return run_engine_run("firewall", run_id, secrets=secrets)
+
+
+# 1.28.0 authenticated deep scan: the SSH collector — same shape as
+# run_wmi, the runner does the work, this task is only the Celery
+# entry point the factory enqueues.
+@celery_app.task(name="worker.celery_app.run_ssh", bind=True, max_retries=0)
+def run_ssh(self, run_id: str, secrets: dict | None = None):
+    return run_engine_run("ssh", run_id, secrets=secrets)
+
+
+@celery_app.task(name="worker.celery_app.run_flow_listener", bind=True, max_retries=0)
+def run_flow_listener(self, session_id: str):
+    """Run one flow listener session (1.27.0, brief §2.7): binds UDP
+    2055/6343/4739, parses NetFlow v5/v9, sFlow and IPFIX into
+    flow_records, and enriches each flow with the owning device
+    (IP → device) and the IOC verdict. Runs until the session row is
+    stopped (POST /flow/stop) — the runner re-reads the session row
+    each loop, so a stop request takes effect without killing the
+    task. The listener is a session, not a run: it has no run row,
+    no run/result tables, and no entry in _ENGINE_RUNNER_FN."""
+    _ensure_project_root()
+    from scanner.flow_listener import run_flow_listener as _run
+    return _run(session_id)
 
 
 @celery_app.task(name="worker.celery_app.run_prowler", bind=True, max_retries=0)

@@ -1,7 +1,7 @@
 """Metasploit stage — runs AFTER nmap (and Nuclei/ZAP) in the scan
 pipeline, ONLY when the scan asked for it (metasploit_checks=true).
 
-Runner choice (recorded 2026-11-28, see the compose file):
+Runner choice (recorded 2026-11-28, see the project notes + compose file):
 msfrpc is the transport — the scanner container talks MessagePack-RPC
 to an msfrpcd daemon (scanner/metasploit_rpc.py, stdlib-only, no new
 dependency) at METASPLOIT_RPC_URL (default http://metasploit:55553,
@@ -26,11 +26,11 @@ retried, so the 4.3 GB figure is the latest verified, not re-verified
 here. ~3 GB might fit alone, but NOT provably safely alongside ZAP's
 pending ~4.9 GB pull peak (combined ~7.9 GB > 4.3 GB free), so the
 compose service ships COMMENTED OUT
-and the deploy worker must free/expand disk first (need >= ~6 GB
+and the operator must free/expand disk first (need >= ~6 GB
 free). Installing msf into the scanner image instead was rejected:
 Ruby + gems + tools is ~1 GB+ and a fragile build, no lighter than
 the official image. No image was pulled here (no Docker on the
-build VM).
+build environment).
 
 SAFETY (enforced here, not just documented):
 - Targets are ONLY this scan's discovered hosts (the `hosts` the

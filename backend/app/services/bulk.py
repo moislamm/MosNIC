@@ -1,8 +1,7 @@
 """Shared guards for bulk archive/delete (Round 2, workstream A1).
 
-Bulk delete is the most dangerous action in the app — the 2026-11-28
-database wipe was a bulk-delete sequence run by an agent
-with an admin login. Every bulk-delete endpoint in the four list
+Bulk delete is the most dangerous action in the app — an earlier
+bulk-delete sequence caused serious data loss. Every bulk-delete endpoint in the four list
 resources (devices, scans, reports, findings) funnels through these
 guards, so no single endpoint can drift:
 

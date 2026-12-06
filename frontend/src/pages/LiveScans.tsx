@@ -6,6 +6,7 @@ import { Badge, Button, Card, EmptyState, ErrorBox, Skeleton, formatDateTime, fo
 import { PermissionNote } from '../components/Access'
 import { usePermissions } from '../context/AuthContext'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
 import { liveOutputLines, useScanWebSocket, type ScanWsMessage } from '../components/useScanWebSocket'
 import ScanStages from '../components/ScanStages'
 
@@ -173,7 +174,9 @@ export default function LiveScans() {
   if (loading) {
     return (
       <div>
-        <PageHeader title="Live Scans" sub="Scans currently running" />
+        <PageHeader title="Live Scans" sub="Scans currently running"
+          actions={<HelpGuideLink guideId="live-scans" />}
+        />
         <Skeleton className="h-40" />
       </div>
     )
@@ -184,14 +187,14 @@ export default function LiveScans() {
     <div>
       <PageHeader
         title="Live Scans"
-        sub="Scans currently running — live progress via WebSocket, polling only if the live feed fails"
-        actions={
+        sub="Scans currently running"
+        actions={<><HelpGuideLink guideId="live-scans" />{
           canCreateScan ? (
             <Link to="/scans/new">
               <Button>New Scan</Button>
             </Link>
           ) : undefined
-        }
+        }</>}
       />
       {scans.length === 0 ? (
         <Card>

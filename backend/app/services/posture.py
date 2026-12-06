@@ -20,6 +20,16 @@ Formula (documented in the UI under "How is this scored?"):
       finding's name / template id / description containing
       "default credential", "default password" or "default login")
   device not seen in >30 days: -5 ("stale — low confidence")
+  patch status (1.28.0, Q4): worst state for the device, supplied by
+      the caller from services/patch.py as `patch_state` — vulnerable
+      with a KEV CVE -25, vulnerable -15, ok / unknown / not-covered
+      0. ONE deduction per device on the worst state only, a SEPARATE
+      component outside the -60 findings cap (like proven extras).
+      Patch matching NEVER creates VulnerabilityFinding rows (Mo's
+      yes was to the score, not to findings), so this is the only
+      way patch status reaches the score. Gated by the
+      patch_score_enabled setting (default "true"); no patch_state
+      passed (or the setting off) means no patch deduction.
   score is clamped to 0..100.
 
 Network score = the mean of the device scores (rounded to 1 decimal),
@@ -43,6 +53,10 @@ OTHER_PORT_CAP = 10
 DEFAULT_CRED_POINTS = 15
 STALE_DAYS = 30
 STALE_POINTS = 5
+# 1.28.0 patch component (Q4): ONE deduction per device on the
+# worst patch state only, outside the -60 findings cap.
+PATCH_DEDUCTION_KEV = 25
+PATCH_DEDUCTION_VULNERABLE = 15
 
 _DEFAULT_CRED_PHRASES = ("default credential", "default password", "default login")
 
@@ -86,10 +100,14 @@ def _is_default_cred(f) -> bool:
     return any(p in text for p in _DEFAULT_CRED_PHRASES)
 
 
-def compute_device_score(device, findings, ports, now: datetime | None = None) -> dict:
+def compute_device_score(device, findings, ports, now: datetime | None = None,
+                         patch_state=None) -> dict:
     """Score one device. `findings` are VulnerabilityFinding rows (or
     dicts with the same keys); `ports` are Port rows (or dicts) — only
-    ports with state 'open' count. Returns
+    ports with state 'open' count. `patch_state` is the device's
+    worst patch state from services/patch.py (a dict with
+    "state"/"top_cve"/"vulnerable_count", or a plain state string) —
+    None means no patch deduction (backward compatible). Returns
     {score, breakdown: [{points, reason}]} where points are negative
     deductions; an empty breakdown means a clean 100."""
     now = now or datetime.utcnow()
@@ -163,6 +181,35 @@ def compute_device_score(device, findings, ports, now: datetime | None = None) -
         breakdown.append({"points": -STALE_POINTS,
                           "reason": "stale — low confidence (not seen in >30 days)"})
 
+    # 1.28.0 patch component (Q4): one deduction on the worst
+    # state only, outside the -60 findings cap. `patch_state` is a
+    # dict from services/patch.py or a plain state string.
+    _patch_state = None
+    _patch_top_cve = None
+    _patch_count = None
+    if isinstance(patch_state, dict):
+        _patch_state = str(patch_state.get("state") or "")
+        _patch_top_cve = patch_state.get("top_cve")
+        _patch_count = patch_state.get("vulnerable_count")
+    elif isinstance(patch_state, str):
+        _patch_state = patch_state
+    if _patch_state == "vulnerable-kev":
+        breakdown.append({"points": -PATCH_DEDUCTION_KEV,
+                          "reason": ("patch: vulnerable-kev "
+                                     f"({_patch_top_cve})" if _patch_top_cve
+                                     else "patch: vulnerable-kev "
+                                          "(known exploited CVE)")})
+    elif _patch_state == "vulnerable":
+        if isinstance(_patch_count, int) and _patch_count > 1:
+            _patch_reason = f"patch: vulnerable ({_patch_count} CVEs)"
+        elif _patch_top_cve:
+            _patch_reason = f"patch: vulnerable ({_patch_top_cve})"
+        else:
+            _patch_reason = "patch: vulnerable"
+        breakdown.append({"points": -PATCH_DEDUCTION_VULNERABLE,
+                          "reason": _patch_reason})
+    # ok / unknown / not-covered / None: no deduction.
+
     total = sum(b["points"] for b in breakdown)
     score = max(0, min(100, 100 + total))
     return {"score": score, "breakdown": breakdown}
@@ -204,6 +251,20 @@ def record_all_posture(db, now: datetime | None = None) -> dict | None:
         findings = db.query(VulnerabilityFinding).filter(
             VulnerabilityFinding.archived == False).all()  # noqa: E712
         ports = db.query(Port).filter(Port.state == "open").all()
+        # 1.28.0: join the worst patch state per device when the
+        # patch-score setting is on. The nightly patch step calls
+        # this only when a state changed (refresh_patch_advisories);
+        # a failure here degrades to no patch component, never a
+        # failed posture recording.
+        patch_states: dict = {}
+        try:
+            from backend.app.services import patch as _patch_svc
+            if _patch_svc.patch_score_enabled(db):
+                patch_states = _patch_svc.compute_patch_states(db) or {}
+        except Exception:
+            logger.warning("patch states unavailable for posture "
+                           "(scores computed without patch component)")
+            patch_states = {}
         by_device_findings: dict = {}
         for f in findings:
             if f.device_id:
@@ -213,8 +274,10 @@ def record_all_posture(db, now: datetime | None = None) -> dict | None:
             by_device_ports.setdefault(p.device_id, []).append(p)
         results = []
         for d in devices:
+            _ps = patch_states.get(str(d.id))
             r = compute_device_score(d, by_device_findings.get(d.id, []),
-                                     by_device_ports.get(d.id, []), now=now)
+                                     by_device_ports.get(d.id, []), now=now,
+                                     patch_state=_ps)
             results.append({"device_id": str(d.id), "ip": d.ip,
                             "hostname": d.hostname, "score": r["score"],
                             "breakdown": r["breakdown"]})

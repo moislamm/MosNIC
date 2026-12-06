@@ -1,6 +1,6 @@
 """Nuclei vulnerability-scan stage — runs AFTER nmap in the scan pipeline.
 
-Runner choice (recorded 2026-11-28): the nuclei BINARY is
+Runner choice (recorded 2026-11-28, see the project notes): the nuclei BINARY is
 installed into the existing nmap-scanner image (scanner/Dockerfile),
 NOT a 9th compose service running projectdiscovery/nuclei. Measured
 sizes (2026-11-28, public sources + measured against the real
@@ -8,7 +8,7 @@ release): official nuclei image v2.9.9 is 267.58 MB compressed on
 Docker Hub and a v3 image is the same order — far too heavy for a
 server with 4.7 GB free; the v3.11.1 linux/amd64 binary is 143,294,626
 bytes (~137 MB) installed, from a 46,148,343-byte (~44 MB) zip whose
-sha256 matches the release checksums file (verified on the build VM);
+sha256 matches the release checksums file (verified on the build environment);
 the templates working tree is 14,498 YAML files (v10.5.3). It reuses
 the scanner container that already runs as root with the
 nuclei-templates volume mounted. No new service, no extra container.
@@ -64,7 +64,7 @@ Safety / scope (same enforcement as nmap — reuse, don't reinvent):
   error — never silently skipped.
 
 CLI flags verified against the REAL Nuclei v3.11.1 binary's `nuclei -h`
-output (2026-11-28, binary downloaded and run on the build VM — not
+output (2026-11-28, binary downloaded and run on the build environment — not
 from memory or web snippets):
   -l/-list, -u/-target, -jsonl/-j, -o/-output, -silent, -nc/-no-color,
   -etags/-exclude-tags, -ut/-update-templates, -ud/-update-template-dir,

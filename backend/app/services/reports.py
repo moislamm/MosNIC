@@ -1,6 +1,6 @@
 """Report exports: PDF (reportlab) and CSV only.
 
-Reworked 2026-11-28: reports used to be all identical —
+Reworked 2026-11-28 (see the project notes): reports used to be all identical —
 _rows() ignored report_type and scan_id and always dumped every device,
 and the PDF always appended the same device + findings tables. Now each
 report_type renders its own content, scoped honestly, in one of three
@@ -17,7 +17,8 @@ NumberedCanvas "Page X of Y" footer + "continued" marker. Every table
 paginates. CSVs carry complete rows, one row per item, full strings,
 no slicing.
 
-Options sidecar: Report has no options columns (no migration). POST /reports writes the options JSON to
+Options sidecar: Report has no options columns (no migration — see
+the project notes). POST /reports writes the options JSON to
 {REPORTS_DIR}/{report.id}.options.json BEFORE enqueueing; this module
 reads it back in generate_report_file(), so the Celery worker and the
 download endpoint's on-demand regeneration both honour the same
@@ -53,6 +54,7 @@ import re
 import uuid
 from datetime import datetime, timedelta
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
@@ -63,7 +65,7 @@ from ..models import (
     VulnerabilityFinding,
     engine_result_model, engine_run_model,
 )
-from .branding import load_branding, pdf_logo_path
+from .branding import load_branding_for_report, pdf_logo_path
 from .cvss import enrich_finding
 
 settings = get_settings()
@@ -86,12 +88,37 @@ SEV_COLOUR_WORDS = {
 }
 REPORT_TYPES = {"inventory", "scan", "scan_summary", "vulnerability", "executive",
                 "ports", "port-changes", "port_changes",
-                "arp-inventory", "arp-changes", "arp-conflicts", "arp-sources"}
+                "arp-inventory", "arp-changes", "arp-conflicts", "arp-sources",
+                "syslog",
+                # 1.30.5 NetFlow traffic analysis (netflow-brief.md §5.3):
+                # whole-network scope — top talkers, apps, domains,
+                # busiest hours, unidentified devices, IOC flow matches.
+                "traffic",
+                # 1.27.0 Deep Discovery (brief §7): topology, device-detail,
+                # change, correlation, firewall-rules, firewall-nat,
+                # firewall-security. PDF + CSV only, same tiers/branding.
+                "topology", "device-detail", "change", "correlation",
+                "firewall-rules", "firewall-nat", "firewall-security",
+                # 1.28.0 authenticated deep scan: patch tracking.
+                "patch",
+                # 1.29.0 Config drift.
+                "config_drift"}
+# Deep Discovery report types (1.27.0, brief §7).
+DISCOVERY_TYPES = {"topology", "device-detail", "change", "correlation",
+                   "firewall-rules", "firewall-nat", "firewall-security"}
 # ARP report types (1.16.0, arp-reports-brief.md): one slug per genuinely
 # different report. They share the reports machinery (creation,
 # scheduling, PDF/CSV, tiers) and add a dual RBAC gate (reports key AND
 # arpsync.view) enforced in the API, not here.
 ARP_TYPES = {"arp-inventory", "arp-changes", "arp-conflicts", "arp-sources"}
+# 1.28.0 patch tracking (authenticated deep scan, brief §9): one
+# slug. Shares the reports machinery (creation, scheduling, PDF/CSV,
+# tiers) and adds a dual RBAC gate (reports key AND patch.view)
+# enforced in the API, not here.
+PATCH_TYPES = {"patch"}
+# 1.29.0 Config drift: one slug. Same machinery, dual RBAC gate
+# (reports key AND config_drift.view) enforced in the API, not here.
+DRIFT_TYPES = {"config_drift"}
 # ARP group-by / sort-by options (brief §4.4). Anything outside these
 # falls back to the per-type default in load_report_options.
 ARP_GROUP_BY = {
@@ -115,6 +142,11 @@ ALL_SECTIONS = ("summary", "devices", "ports", "services", "vulnerabilities",
                 "engine_results",
                 "arp_entries", "arp_changes", "arp_conflicts", "arp_sources",
                 "arp_vendors",
+                # Syslog ingest (1.18.0): the syslog report's own
+                # sections, plus "log_ingest" — the executive tier's
+                # "Log ingest" summary section (§10.2).
+                "syslog_summary", "syslog_talkers", "syslog_alerts",
+                "syslog_reviews", "log_ingest",
                 # Report charts (1.17.16, report-charts-brief.md): predefined
                 # charts, toggleable as sections. chart_stages is specified
                 # for Master Scan and NOT added here — the master report
@@ -125,6 +157,22 @@ ALL_SECTIONS = ("summary", "devices", "ports", "services", "vulnerabilities",
                 "chart_trend", "chart_vendors", "chart_interfaces",
                 "chart_arp_changes", "chart_arp_sources",
                 "chart_arp_change_sources", "chart_conflicts", "chart_age",
+                # 1.27.0 Deep Discovery (brief §7).
+                "topology_summary", "topology_neighbours", "device_detail",
+                "discovery_changes", "correlation_conflicts",
+                "firewall_rules", "firewall_nat", "firewall_security",
+                # 1.28.0 patch tracking.
+                "patch_summary", "patch_devices", "patch_unknown", "patch_cves",
+                # 1.29.0 Config drift.
+                "config_drift_summary", "config_drift_devices",
+                # 1.30.1 D7 (executive roll-up): the flow summary
+                # section — counts + top talkers only, no per-record
+                # detail. Rendered only on the executive roll-up.
+                "flow_summary",
+                # 1.30.5 NetFlow traffic analysis: the Traffic
+                # report's own sections (whole-network scope).
+                "traffic_summary", "traffic_talkers", "traffic_apps",
+                "traffic_domains", "traffic_unidentified", "traffic_ioc",
                 "chart_runs")
 CHART_KEYS = tuple(k for k in ALL_SECTIONS if k.startswith("chart_"))
 # Plain-words caption title per chart (brief §2 "What it shows").
@@ -204,6 +252,28 @@ _EXEC_CHARTS = {
     "arp-changes": ["chart_arp_changes"],
     "arp-conflicts": [],
     "arp-sources": [],
+    # 1.18.0 syslog ingest: the executive tier carries the log_ingest
+    # section (a summary, not charts) — no executive charts.
+    "syslog": [],
+    # 1.27.0 Deep Discovery: none of the seven new types has a chart
+    # section (their sections are detail tables, dropped for the
+    # executive tier), so no executive charts — the entries exist so
+    # every _TYPE_SECTIONS key has an _EXEC_CHARTS entry.
+    "topology": [],
+    "device-detail": [],
+    "change": [],
+    "correlation": [],
+    "firewall-rules": [],
+    "firewall-nat": [],
+    "firewall-security": [],
+    # 1.28.0 patch tracking: the executive tier carries counts +
+    # sentences only (no charts — the state counts are the summary).
+    "patch": [],
+    # 1.29.0 Config drift: executive carries counts only.
+    "config_drift": [],
+    # 1.30.5 NetFlow: the executive tier carries the one-line traffic
+    # summary (inside the summary section), no charts.
+    "traffic": [],
 }
 # Default sections per type (tier senior/junior). Executive tier always
 # uses the executive set, whatever the type — it is a summary tier.
@@ -237,8 +307,78 @@ _TYPE_SECTIONS = {
                       "chart_conflicts", "chart_age"],
     "arp-sources": ["summary", "arp_sources", "recommendations",
                     "chart_arp_sources", "chart_runs"],
+    # Syslog ingest (1.18.0, §10.1): summary, top talkers, rule hits,
+    # alerts in range, reviews pending. PDF/CSV only.
+    "syslog": ["syslog_summary", "syslog_talkers", "syslog_alerts",
+               "syslog_reviews"],
+    # 1.30.5 NetFlow traffic analysis (brief §7): summary, top
+    # talkers, top apps, top domains, unidentified devices, IOC
+    # flow matches. Whole-network scope. PDF/CSV only.
+    "traffic": ["traffic_summary", "traffic_talkers", "traffic_apps",
+                "traffic_domains", "traffic_unidentified", "traffic_ioc"],
+    # 1.27.0 Deep Discovery (brief §7): senior defaults. The executive
+    # tier drops the detail sections in _resolve_sections, so an
+    # executive firewall-security report carries counts only, never
+    # rule contents — by design, like CVE IDs.
+    "topology": ["summary", "devices", "ports", "engine_results",
+                 "topology_summary", "topology_neighbours"],
+    "device-detail": ["summary", "devices", "ports", "services",
+                      "vulnerabilities", "changes", "device_detail"],
+    "change": ["summary", "changes", "discovery_changes",
+               "recommendations"],
+    "correlation": ["summary", "devices", "changes", "recommendations",
+                    "correlation_conflicts"],
+    "firewall-rules": ["summary", "devices", "vulnerabilities",
+                       "recommendations", "firewall_rules"],
+    "firewall-nat": ["summary", "devices", "recommendations",
+                     "firewall_nat"],
+    "firewall-security": ["summary", "recommendations", "firewall_security"],
+    # 1.28.0 patch tracking (brief §9): summary, per-device rows,
+    # not-covered/unknown, per-CVE appendix. Executive tier drops
+    # the detail sections in _resolve_sections (counts + sentences
+    # only — zero IPs, zero version strings, zero CVE ids).
+    "patch": ["summary", "patch_devices", "patch_unknown", "patch_cves",
+              "recommendations"],
+    # 1.29.0 Config drift (brief §11): summary, per-finding rows.
+    # Executive tier drops the detail section in _resolve_sections
+    # (counts + sentences only — zero IPs, zero config text).
+    "config_drift": ["summary", "config_drift_devices", "recommendations"],
 }
-_EXEC_SECTIONS = ["summary", "risks", "changes", "recommendations"]
+_EXEC_SECTIONS = ["summary", "risks", "changes", "recommendations",
+                  # 1.18.0: the executive "Log ingest" section (§10.2) —
+                  # top 5 external talkers, alert count, owned/external
+                  # split, busiest source. A summary, not the full
+                  # top-20 table (that lives in the syslog report type).
+                  "log_ingest",
+                  # 1.30.1 D7 (Mo 2026-12-05 ~09:15: "roll up"): the
+                  # executive report rolls up ALL engines in one place.
+                  # Each new section is a compact counts block only —
+                  # no IPs, no version strings, no CVE ids, no config
+                  # text — reusing the existing per-engine summary
+                  # builders (patch counts, drift counts, flow counts).
+                  # "config_drift_summary" and "patch_summary" already
+                  # existed in ALL_SECTIONS (unused until now);
+                  # "flow_summary" is new. The syslog leg is the
+                  # existing "log_ingest" section above.
+                  "config_drift_summary", "patch_summary", "flow_summary"]
+# 1.30.1 D7 (Mo 2026-12-05 ~09:15: "roll up"): the three roll-up
+# sections above belong to the EXECUTIVE report type only. They are
+# listed in _EXEC_SECTIONS so the executive-type checks (charts test,
+# deep-discovery "not in _EXEC_SECTIONS" guards) see the full set,
+# but _resolve_sections strips them for every other report type —
+# their renderers only run when ctx["exec_rollup"] is set, which
+# happens for report_type == "executive" at the executive tier only,
+# so any other type would carry dead sections in its list. The
+# per-engine report types keep their own executive tiers unchanged.
+# 1.29.0 Config drift — DECIDED, not omitted silently: NO drift
+# section was added to the executive report type (drift already had
+# its own report type with an executive tier, like patch). REVERSED
+# 2026-12-05 ~09:15 by Mo's D7 answer ("roll up"): the executive
+# report now rolls up drift + patch + syslog + flow (see
+# _EXEC_SECTIONS above and _exec_rollup). The per-engine report types
+# keep their own executive tiers unchanged.
+_EXEC_ROLLUP_SECTIONS = ["config_drift_summary", "patch_summary",
+                         "flow_summary"]
 _CVE_RE = re.compile(r"CVE-\d{4}-\d{4,7}", re.IGNORECASE)
 
 DEFAULT_OPTIONS = {
@@ -275,6 +415,27 @@ DEFAULT_OPTIONS = {
     "arp_unknown_vendor_only": False,
     "arp_group_by": None,
     "arp_sort_by": None,
+    # Syslog ingest scope (1.18.0, §10.1): None = all sources. These
+    # MUST be here — the sidecar writer and loader only keep keys
+    # listed in this dict, so without them a filtered syslog report
+    # silently generated unfiltered (the A10 lesson). The range reuses
+    # the existing date_from / date_to keys.
+    "syslog_source_ids": None,
+    # Branding template (1.26.0): the template this report was
+    # generated with (None = the Default). Kept in the sidecar so the
+    # Celery worker — which only ever sees the report id — reads the
+    # same template the caller picked.
+    "template_id": None,
+    # Deep Discovery scope (1.27.0, brief §7): view (l2|l3|combined,
+    # topology reports), vlan (VLAN filter), change_type (change
+    # reports), conflict_type (correlation reports), firewall_id
+    # (firewall reports). These MUST be here — the sidecar writer and
+    # loader only keep keys listed in this dict.
+    "view": None,
+    "vlan": None,
+    "change_type": None,
+    "conflict_type": None,
+    "firewall_id": None,
 }
 
 
@@ -331,7 +492,7 @@ def load_report_options(report: Report) -> dict:
         opts["tier"] = "senior"
     if opts.get("min_severity") is not None and opts["min_severity"] not in SEVERITIES:
         opts["min_severity"] = None
-    if opts.get("scope") not in ("all", "scan", "device", "engine"):
+    if opts.get("scope") not in ("all", "scan", "device", "engine", "syslog"):
         opts["scope"] = "all"
     # Engine scope: the sidecar wins when it has one; the Report row's
     # own columns are the fallback (same pattern as scan_id below) —
@@ -402,6 +563,16 @@ def _is_arp_type(report_type: str | None) -> bool:
     return normalise_report_type(report_type) in ARP_TYPES
 
 
+def _is_patch_type(report_type: str | None) -> bool:
+    """True for the patch report slug (after normalisation)."""
+    return normalise_report_type(report_type) in PATCH_TYPES
+
+
+def _is_drift_type(report_type: str | None) -> bool:
+    """True for the config-drift report slug (after normalisation)."""
+    return normalise_report_type(report_type) in DRIFT_TYPES
+
+
 def _resolve_sections(report_type: str, tier: str, requested) -> list[str]:
     """Which sections appear, in order. None = the defaults for this
     type+tier. An explicit list is honoured, except the executive tier
@@ -414,9 +585,18 @@ def _resolve_sections(report_type: str, tier: str, requested) -> list[str]:
         # chart keys (at most 2). A chart key the tier forbids is dropped
         # by the requested-list filter below, exactly as devices/ports/
         # vulnerabilities are.
+        # 1.30.1 D7: the roll-up sections belong to the executive
+        # report type only — every other type's executive tier keeps
+        # its pre-D7 sections (their roll-up renderers never run:
+        # ctx["exec_rollup"] is set for report_type == "executive"
+        # only, so the sections would be dead entries in the list).
+        exec_sections = list(_EXEC_SECTIONS)
+        if report_type != "executive":
+            exec_sections = [s for s in exec_sections
+                             if s not in _EXEC_ROLLUP_SECTIONS]
         exec_charts = _EXEC_CHARTS.get(report_type, [])[:2]
-        allowed = set(_EXEC_SECTIONS) | set(exec_charts)
-        base = list(_EXEC_SECTIONS) + list(exec_charts)
+        allowed = set(exec_sections) | set(exec_charts)
+        base = exec_sections + list(exec_charts)
     else:
         allowed = set(ALL_SECTIONS)
         base = list(_TYPE_SECTIONS.get(report_type, _TYPE_SECTIONS["scan"]))
@@ -465,11 +645,16 @@ def resolve_engine_run(db: Session, engine: str, run_id) -> dict:
     """
     if engine not in ALL_ENGINES:
         raise LookupError(f"unknown engine: {engine!r}")
+    spec = ENGINE_SPECS[engine]
+    # 1.18.0: syslog_ingest is kind "ingest" — a collector, not a
+    # runner. It has no runs table, so an engine-scoped report for
+    # it is a 404, never a KeyError 500 from engine_run_model.
+    if spec.get("kind") == "ingest":
+        raise LookupError(f"{engine} has no runs (it collects logs, it does not run scans)")
     try:
         rid = uuid.UUID(str(run_id))
     except (ValueError, AttributeError, TypeError):
         raise LookupError(f"invalid engine run id: {run_id!r}")
-    spec = ENGINE_SPECS[engine]
     if engine in SCAN_ENGINES:
         scan = db.query(Scan).filter(Scan.id == rid).first()
         if scan is None or scan.scan_type != engine:
@@ -502,8 +687,12 @@ def resolve_engine_run(db: Session, engine: str, run_id) -> dict:
 def engine_results(db: Session, engine: str, run_id) -> list[dict]:
     """The stored result rows for one table-engine run, in a stable
     order. Scan-engines have no result table — their results are the
-    devices/ports on the scan row, so this returns [] for them."""
+    devices/ports on the scan row, so this returns [] for them.
+    Ingest engines (1.18.0 syslog_ingest) have no runs at all — []."""
     if engine in SCAN_ENGINES:
+        return []
+    from backend.app.engines import ENGINE_SPECS as _SPECS
+    if _SPECS.get(engine, {}).get("kind") == "ingest":
         return []
     try:
         rid = uuid.UUID(str(run_id))
@@ -1595,6 +1784,330 @@ def _arp_counts(arp: dict) -> dict:
     }
 
 
+def _syslog_range(options: dict) -> tuple:
+    """(date_from, date_to) datetimes for a syslog report: the given
+    range, defaulting to the last 24 h (brief §9.3)."""
+    date_from = _parse_dt(options.get("date_from"))
+    date_to = _parse_dt(options.get("date_to"))
+    if date_from is None:
+        date_from = datetime.utcnow() - timedelta(hours=24)
+    if date_to is None:
+        date_to = datetime.utcnow()
+    return date_from, date_to
+
+
+def _syslog_sources_in_scope(db: Session, options: dict) -> list:
+    """SyslogIngestSource rows in scope: the explicitly picked ids
+    (a disabled source is included when explicitly picked), else all
+    enabled sources, ordered by name. Unknown ids are ignored."""
+    from backend.app.models import SyslogIngestSource
+    wanted = options.get("syslog_source_ids")
+    if wanted:
+        rows = []
+        for sid in wanted:
+            try:
+                src = db.query(SyslogIngestSource).filter(
+                    SyslogIngestSource.id == uuid.UUID(str(sid))).first()
+            except (ValueError, AttributeError, TypeError):
+                continue
+            if src is not None:
+                rows.append(src)
+        return sorted(rows, key=lambda s: s.name or "")
+    return (db.query(SyslogIngestSource).filter(
+        SyslogIngestSource.enabled == True)  # noqa: E712
+        .order_by(SyslogIngestSource.name).all())
+
+
+def _syslog_build(db: Session, options: dict) -> dict:
+    """The whole syslog context for one report (§10.1): summary
+    (range, sources, totals, owned/external/unknown split), top
+    talkers (top 20 by count, with ASN + device match from the DNS
+    cache only — no live DNS at report time), rate series (per-hour
+    totals, rendered as a table in the PDF), rule hits, alerts in
+    range, reviews pending. PDF/CSV only."""
+    from backend.app.models import (Device, SyslogAlert,
+                                    SyslogDnsCache, SyslogIngestSource,
+                                    SyslogMinuteRollup, SyslogReview)
+    # Per-hour bucket, portable Postgres/SQLite (see _hour_bucket in
+    # services/syslog_ingest.py — date_trunc 500s on SQLite).
+    from backend.app.services.syslog_ingest import _hour_bucket
+    date_from, date_to = _syslog_range(options)
+    sources = _syslog_sources_in_scope(db, options)
+    source_ids = [s.id for s in sources]
+    base = db.query(SyslogMinuteRollup).filter(
+        SyslogMinuteRollup.minute >= date_from,
+        SyslogMinuteRollup.minute < date_to)
+    if source_ids:
+        base = base.filter(SyslogMinuteRollup.source_id.in_(source_ids))
+    total = base.with_entities(
+        func.sum(SyslogMinuteRollup.count)).scalar() or 0
+    ownership_rows = base.with_entities(
+        SyslogMinuteRollup.ownership,
+        func.sum(SyslogMinuteRollup.count)).group_by(
+        SyslogMinuteRollup.ownership).all()
+    ownership = {o: int(c or 0) for o, c in ownership_rows}
+    talkers = base.with_entities(
+        SyslogMinuteRollup.src_ip, SyslogMinuteRollup.ownership,
+        SyslogMinuteRollup.device_id,
+        func.sum(SyslogMinuteRollup.count).label("total")).group_by(
+        SyslogMinuteRollup.src_ip, SyslogMinuteRollup.ownership,
+        SyslogMinuteRollup.device_id).order_by(
+        func.sum(SyslogMinuteRollup.count).desc()).limit(20).all()
+    talker_ips = [t[0] for t in talkers]
+    cache = {}
+    if talker_ips:
+        for row in db.query(SyslogDnsCache).filter(
+                SyslogDnsCache.ip.in_(talker_ips)).all():
+            cache[row.ip] = row
+    device_ids = {str(t[2]) for t in talkers if t[2]}
+    devices = {}
+    if device_ids:
+        for d in db.query(Device).filter(Device.id.in_(device_ids)).all():
+            devices[str(d.id)] = d
+    top_talkers = [{
+        "src_ip": t[0], "ownership": t[1],
+        "device_id": str(t[2]) if t[2] else None,
+        "device_hostname": (devices.get(str(t[2])).hostname
+                            if t[2] and devices.get(str(t[2])) else None),
+        "asn": (cache[t[0]].asn if t[0] in cache else None),
+        "asn_org": (cache[t[0]].asn_org if t[0] in cache else None),
+        "count": int(t[3] or 0)} for t in talkers]
+    series = base.with_entities(
+        _hour_bucket(db, SyslogMinuteRollup.minute).label("hour"),
+        func.sum(SyslogMinuteRollup.count).label("total")).group_by(
+        _hour_bucket(db, SyslogMinuteRollup.minute)).order_by(
+        _hour_bucket(db, SyslogMinuteRollup.minute)).all()
+    actions = base.with_entities(
+        SyslogMinuteRollup.action,
+        func.sum(SyslogMinuteRollup.count).label("total")).filter(
+        SyslogMinuteRollup.action.isnot(None)).group_by(
+        SyslogMinuteRollup.action).order_by(
+        func.sum(SyslogMinuteRollup.count).desc()).limit(10).all()
+    alerts_q = db.query(SyslogAlert).filter(
+        SyslogAlert.started_at >= date_from,
+        SyslogAlert.started_at < date_to)
+    if source_ids:
+        alerts_q = alerts_q.filter(
+            SyslogAlert.source_id.in_(source_ids))
+    alerts = alerts_q.order_by(SyslogAlert.started_at.desc()).all()
+    reviews = db.query(SyslogReview).filter(
+        SyslogReview.status == "pending").order_by(
+        SyslogReview.created_at.desc()).all()
+    total_sources = db.query(SyslogIngestSource).count()
+    scope_note = (f"Syslog ingest, {date_from.date()} – {date_to.date()}"
+                  + (f"; sources: {', '.join(s.name for s in sources)}"
+                     if sources else "; no sources in scope"))
+    return {
+        "sources": [{"id": str(s.id), "name": s.name, "kind": s.kind,
+                     "protocol": s.protocol, "host": s.host,
+                     "enabled": bool(s.enabled),
+                     "status": s.status or "never",
+                     "last_seen_at": s.last_seen_at,
+                     "messages_received": s.messages_received or 0}
+                    for s in sources],
+        "date_from": date_from, "date_to": date_to,
+        "scope_note": scope_note,
+        "total": int(total),
+        "ownership": ownership,
+        "top_talkers": top_talkers,
+        "series": [{"hour": _parse_dt(r[0]), "count": int(r[1] or 0)} for r in series],
+        "actions": [{"action": a[0], "count": int(a[1] or 0)}
+                    for a in actions],
+        "alerts": [{"kind": a.kind, "src_ip": a.src_ip,
+                    "threshold": a.threshold, "observed": a.observed,
+                    "status": a.status,
+                    "started_at": a.started_at} for a in alerts],
+        "reviews_pending": [{"kind": r.kind, "src_ip": r.src_ip,
+                             "created_at": r.created_at} for r in reviews],
+        "empty_cause": ("no_sources" if total_sources == 0 else
+                        ("no_data" if int(total) == 0 else None)),
+        "empty_state": (
+            "No syslog sources are configured yet — add one on the "
+            "Syslog ingest page before generating this report."
+            if total_sources == 0 else
+            ("No log lines were ingested in this period."
+             if int(total) == 0 else None)),
+    }
+
+
+def _syslog_exec_summary(db: Session, options: dict) -> dict:
+    """The executive "Log ingest" section (§10.2): top 5 external
+    talkers, alert count in range, owned/external split, busiest
+    source. A summary — the full top-20 table lives in the syslog
+    report type."""
+    syslog = _syslog_build(db, options)
+    external = [t for t in syslog["top_talkers"]
+                if t["ownership"] == "external"][:5]
+    busiest = None
+    if syslog["sources"]:
+        busiest = max(syslog["sources"],
+                      key=lambda s: s["messages_received"] or 0)
+    return {
+        "top_external": external,
+        "alert_count": len(syslog["alerts"]),
+        "ownership": syslog["ownership"],
+        "total": syslog["total"],
+        "busiest_source": (busiest["name"] if busiest else None),
+        "busiest_count": (busiest["messages_received"] if busiest else 0),
+        "date_from": syslog["date_from"], "date_to": syslog["date_to"],
+    }
+
+
+def _is_traffic_type(report_type: str | None) -> bool:
+    """True for the traffic report slug (after normalisation)."""
+    return normalise_report_type(report_type) == "traffic"
+
+
+def _traffic_build(db: Session, options: dict) -> dict:
+    """The whole traffic context for one report (§7): summary
+    (range, totals, ownership split), top talkers (top 20 by
+    bytes, with device match), top apps (with the guess/observed
+    label), top domains (matched flows only), unidentified devices,
+    IOC flow matches (misp-ioc findings whose text says they were
+    seen in traffic flows). Whole-network scope. PDF/CSV only. No
+    raw flow records ever appear in a report — rollups only."""
+    from backend.app.models import TrafficRollup5m, VulnerabilityFinding
+    from backend.app.services import traffic as traffic_svc
+    date_from, date_to = _syslog_range(options)
+    ov = traffic_svc.overview(db, start=date_from, end=date_to)
+    talkers = ov["top_talkers"][:20]
+    unidentified = traffic_svc.unidentified_devices(
+        db, start=date_from, end=date_to, limit=20)
+    ioc_q = db.query(VulnerabilityFinding).filter(
+        VulnerabilityFinding.source == "misp-ioc",
+        VulnerabilityFinding.archived == False,  # noqa: E712
+        VulnerabilityFinding.description.like("%traffic flows%"),
+        VulnerabilityFinding.created_at >= date_from,
+        VulnerabilityFinding.created_at < date_to)
+    ioc_rows = ioc_q.order_by(
+        VulnerabilityFinding.created_at.desc()).limit(20).all()
+    scope_note = (f"Traffic (NetFlow), {date_from.date()} – "
+                  f"{date_to.date()}: whole-network scope.")
+    return {
+        "date_from": date_from, "date_to": date_to,
+        "scope_note": scope_note,
+        "total_bytes": ov["total_bytes"],
+        "total_packets": ov["total_packets"],
+        "total_flows": ov["total_flows"],
+        "rollup_rows": ov["rollup_rows"],
+        "unknown_app_bytes": ov["unknown_app_bytes"],
+        "top_talkers": talkers,
+        "top_apps": ov["top_apps"],
+        "top_domains": ov["top_domains"],
+        "series": ov["series"],
+        "unidentified": unidentified,
+        "ioc_matches": [{
+            "name": f.name, "host": f.host, "severity": f.severity,
+            "matched_at": f.matched_at,
+            "plain_summary": f.plain_summary or f.description or "",
+        } for f in ioc_rows],
+        "ioc_count": ioc_q.count(),
+        "empty_state": (
+            "No traffic rollups in this period — enable Traffic in "
+            "Settings and check the OPNsense NetFlow export is "
+            "pointing at this host."
+            if ov["total_flows"] == 0 else None),
+    }
+
+
+def _exec_rollup(db: Session, options: dict, syslog_exec: dict | None = None) -> dict:
+    """The executive roll-up (1.30.1 D7, Mo 2026-12-05 ~09:15): one
+    compact counts block per engine family for the executive report
+    type — drift + patch + syslog + flow, alongside what executive
+    already carries. Counts and plain words only: no CVE ids (the
+    patch counts carry none — build_patch_report empties the detail
+    rows at executive tier), no version strings, no config text, no
+    per-device rows. Flow top talkers carry IPs, matching the existing
+    log_ingest precedent (top external talkers are IPs too).
+
+    Reuses the existing builders: _config_drift_build (open findings
+    by severity + devices with open findings, derived from its rows),
+    _patch_build (patch-state counts), and the already-computed
+    syslog_exec summary (alerts in range + messages in range) plus a
+    direct SyslogIngestSource count for sources up/down. Flow is new
+    here — a counts query over FlowRecord in the same date range the
+    syslog leg uses (default: last 24 h)."""
+    from backend.app.models import FlowRecord, SyslogIngestSource
+
+    # -- Drift: open findings by severity + devices with open findings.
+    drift = _config_drift_build(db, options)
+    open_by_severity = {s: 0 for s in SEVERITIES}
+    devices_with_open: set = set()
+    for row in drift.get("rows") or []:
+        if row.get("status") != "open":
+            continue
+        if row.get("severity") in open_by_severity:
+            open_by_severity[row["severity"]] += 1
+        # Rows carry the display string "hostname (ip)"; distinct
+        # strings are distinct devices (a "device removed" row counts
+        # once — the count is of findings' devices, not live devices).
+        devices_with_open.add(row.get("device") or "")
+    drift_rollup = {
+        "open_count": drift.get("open_count", 0),
+        "open_by_severity": open_by_severity,
+        "devices_with_open": len(devices_with_open),
+        "total": drift.get("total", 0),
+    }
+    # -- Patch: patch-state counts only.
+    patch = _patch_build(db, options)
+    patch_rollup = {
+        "counts": dict(patch.get("counts") or {}),
+        "devices_total": patch.get("devices_total", 0),
+    }
+    # -- Syslog: sources up/down + alerts in range. The message total
+    # and alert count ride on the already-computed syslog_exec summary
+    # (which ran _syslog_build once); sources are a direct count.
+    sources = db.query(SyslogIngestSource).all()
+    enabled = [s for s in sources if s.enabled]
+    syslog_rollup = {
+        "sources_total": len(sources),
+        "sources_up": len([s for s in enabled if (s.status or "") == "ok"]),
+        "sources_down": len([s for s in enabled if (s.status or "") != "ok"]),
+        "sources_disabled": len(sources) - len(enabled),
+        "alerts_in_range": (syslog_exec or {}).get("alert_count", 0),
+        "total_messages": (syslog_exec or {}).get("total", 0),
+    }
+    # -- Flow: records in range + top talkers. Same window as the
+    # syslog leg (default last 24 h) so the two legs agree.
+    date_from, date_to = _syslog_range(options)
+    flow_q = db.query(FlowRecord).filter(
+        FlowRecord.created_at >= date_from,
+        FlowRecord.created_at < date_to)
+    records = flow_q.count()
+    total_bytes = flow_q.with_entities(
+        func.coalesce(func.sum(FlowRecord.bytes), 0)).scalar() or 0
+    talker_rows = (
+        db.query(FlowRecord.src_ip,
+                 func.count(FlowRecord.id).label("records"),
+                 func.coalesce(func.sum(FlowRecord.bytes), 0).label("bytes"))
+        .filter(FlowRecord.created_at >= date_from,
+                FlowRecord.created_at < date_to)
+        .group_by(FlowRecord.src_ip)
+        .order_by(func.sum(FlowRecord.bytes).desc())
+        .limit(5).all())
+    flow_rollup = {
+        "records": records,
+        "total_bytes": int(total_bytes),
+        "exporters": flow_q.with_entities(
+            func.count(func.distinct(FlowRecord.exporter_ip))).scalar() or 0,
+        "top_talkers": [{"src_ip": t[0], "records": int(t[1] or 0),
+                         "bytes": int(t[2] or 0)} for t in talker_rows],
+        "date_from": date_from, "date_to": date_to,
+    }
+    # -- Traffic (1.30.5, brief §5.3/§7): the executive one-liner's
+    # data — busiest device (name + GB), top application, known-bad
+    # addresses seen in traffic (misp-ioc findings whose text says
+    # they were seen in traffic flows). Same window as the syslog
+    # and flow legs so the three legs agree. Counts and plain words
+    # only: no CVE ids, no version strings, no config text.
+    from backend.app.services import traffic as traffic_svc
+    traffic_rollup = traffic_svc.traffic_exec_summary(
+        db, start=date_from, end=date_to)
+    return {"drift": drift_rollup, "patch": patch_rollup,
+            "syslog": syslog_rollup, "flow": flow_rollup,
+            "traffic": traffic_rollup}
+
+
 def _arp_age_text(dt):
     """Plain-language age ('3 days ago', 'less than an hour ago') for
     an executive-tier sentence. Never a raw timestamp."""
@@ -1698,6 +2211,78 @@ def _recommendations(ctx: dict) -> list[str]:
     findings."""
     if ctx.get("arp") is not None:
         return _arp_recommendations(ctx)
+    if ctx.get("patch") is not None:
+        # 1.28.0 patch tracking: plain-language next steps from the
+        # state counts — patch the KEV devices first, then the rest.
+        patch = ctx["patch"]
+        counts = patch.get("counts") or {}
+        recs = []
+        kev = counts.get("vulnerable-kev", 0)
+        vuln = counts.get("vulnerable", 0)
+        if kev:
+            recs.append(
+                f"{kev} device{'s' if kev != 1 else ''} run software "
+                "with a known-exploited CVE (CISA KEV) — patch those "
+                "first, before anything else.")
+        if vuln:
+            recs.append(
+                f"{vuln} device{'s' if vuln != 1 else ''} have a known "
+                "fix available — apply the listed fixed-in versions in "
+                "the next patching window.")
+        unknown = counts.get("unknown", 0)
+        if unknown:
+            recs.append(
+                f"{unknown} device{'s' if unknown != 1 else ''} could "
+                "not be judged — run an SSH/WMI scan to collect a "
+                "version, or check the tracker data.")
+        not_cov = counts.get("not-covered", 0)
+        if not_cov:
+            recs.append(
+                f"{not_cov} device{'s' if not_cov != 1 else ''} run "
+                "products outside the patch map — nothing was judged "
+                "for them; extend the map if a device matters.")
+        if not recs:
+            recs.append(
+                "Every judged device is up to date — keep the nightly "
+                "advisory refresh running so new CVEs are caught.")
+        return recs
+    if ctx.get("syslog") is not None:
+        syslog = ctx["syslog"]
+        recs = []
+        pending = syslog.get("reviews_pending") or []
+        if pending:
+            recs.append(
+                f"{len(pending)} classification review item{'s' if len(pending) != 1 else ''} "
+                "need a decision on the Syslog ingest page (Reviews tab) — "
+                "an owned IP with no device, or an external IP inside an "
+                "owned range.")
+        active = [a for a in (syslog.get("alerts") or [])
+                  if a.get("status") == "active"]
+        if active:
+            recs.append(
+                f"{len(active)} syslog alert{'s' if len(active) != 1 else ''} "
+                "are still active in this period — check the Alerts tab "
+                "for the IPs and thresholds behind them.")
+        external = [t for t in (syslog.get("top_talkers") or [])
+                    if t.get("ownership") == "external"]
+        if external:
+            recs.append(
+                f"The busiest external talker is {external[0]['src_ip']} "
+                f"({external[0]['count']:,} messages) — confirm it is a "
+                "service you expect to hear from, not a scanner.")
+        silent = [s for s in (syslog.get("sources") or [])
+                  if s.get("status") in ("silent", "never")]
+        if silent:
+            recs.append(
+                f"{len(silent)} source{'s' if len(silent) != 1 else ''} "
+                "have not sent logs recently "
+                f"({', '.join(s['name'] for s in silent)}) — check the "
+                "forwarding on those devices.")
+        if not recs:
+            recs.append(
+                "Log ingest looks healthy for this period — no pending "
+                "reviews, no active alerts, no silent sources.")
+        return recs
     counts = ctx["sev_counts"]
     recs = []
     if counts["critical"]:
@@ -1801,13 +2386,21 @@ def _sorted_counts(counts: dict) -> list[tuple]:
 
 
 def _chart_datasets(db: Session, report: Report, options: dict, rows,
-                    findings, services, changes, sev_counts, scan, arp):
+                    findings, services, changes, sev_counts, scan, arp,
+                    accent: str = "#1f2937"):
     """One dataset per chart key (brief §5.2), all from the same scoped
     rows the tables read — the PDF, the CSV and the charts endpoint all
     read these values, so the formats can never disagree. A dataset's
     ``empty`` is its §7 sentence when there is nothing to draw; the
-    renderers show the sentence instead of a chart."""
+    renderers show the sentence instead of a chart. `accent` is the
+    report's template accent colour (1.26.0, §2.5): it is the first
+    colour of the multi-category palette and the posture line colour,
+    so charts follow the template. The Default accent IS the old
+    palette's first entry (#1f2937), so Default charts are unchanged.
+    """
     suffix = _chart_scope_suffix(options)
+    # The categorical palette, led by the template accent.
+    categorical = [accent, *CHART_CATEGORICAL[1:]]
     total_findings = len(findings)
     out: dict[str, dict] = {}
 
@@ -1854,7 +2447,7 @@ def _chart_datasets(db: Session, report: Report, options: dict, rows,
     out["chart_posture"] = _chart_dataset(
         "line", CHART_TITLES["chart_posture"], p_labels,
         series=[{"name": "Posture score", "values": p_values}],
-        colours=["#2563eb"],
+        colours=[accent],
         caption=_cap(CHART_TITLES["chart_posture"], len(points)),
         empty=p_empty)
 
@@ -1902,7 +2495,7 @@ def _chart_datasets(db: Session, report: Report, options: dict, rows,
     out["chart_os"] = _chart_dataset(
         "pie", CHART_TITLES["chart_os"],
         [k for k, _ in os_sorted], [v for _, v in os_sorted],
-        colours=[CHART_CATEGORICAL[i % len(CHART_CATEGORICAL)]
+        colours=[categorical[i % len(categorical)]
                  for i in range(len(os_sorted))],
         caption=_cap(CHART_TITLES["chart_os"], len(rows)),
         empty=CHART_EMPTY["chart_os"] if not rows else None)
@@ -1930,7 +2523,7 @@ def _chart_datasets(db: Session, report: Report, options: dict, rows,
     out["chart_class"] = _chart_dataset(
         "bar", CHART_TITLES["chart_class"],
         [k for k, _ in cl_sorted], [v for _, v in cl_sorted],
-        colours=[CHART_CATEGORICAL[i % len(CHART_CATEGORICAL)]
+        colours=[categorical[i % len(categorical)]
                  for i in range(len(cl_sorted))],
         caption=_cap(CHART_TITLES["chart_class"], len(rows)),
         empty=CHART_EMPTY["chart_class"] if not rows else None)
@@ -1940,7 +2533,7 @@ def _chart_datasets(db: Session, report: Report, options: dict, rows,
         "bar", CHART_TITLES["chart_services"],
         [s["service"] for s in top_services],
         [s["count"] for s in top_services],
-        colours=[CHART_CATEGORICAL[i % len(CHART_CATEGORICAL)]
+        colours=[categorical[i % len(categorical)]
                  for i in range(len(top_services))],
         caption=_cap(CHART_TITLES["chart_services"],
                      sum(s["count"] for s in top_services)),
@@ -1958,7 +2551,7 @@ def _chart_datasets(db: Session, report: Report, options: dict, rows,
         "bar", CHART_TITLES["chart_ports"],
         [str(p) for p, _ in port_sorted],
         [len(hosts) for _, hosts in port_sorted],
-        colours=[CHART_CATEGORICAL[i % len(CHART_CATEGORICAL)]
+        colours=[categorical[i % len(categorical)]
                  for i in range(len(port_sorted))],
         caption=_cap(CHART_TITLES["chart_ports"],
                      sum(len(h) for _, h in port_sorted)),
@@ -1999,7 +2592,7 @@ def _chart_datasets(db: Session, report: Report, options: dict, rows,
     out["chart_source"] = _chart_dataset(
         "bar", CHART_TITLES["chart_source"],
         [k for k, _ in src_sorted], [v for _, v in src_sorted],
-        colours=[CHART_CATEGORICAL[i % len(CHART_CATEGORICAL)]
+        colours=[categorical[i % len(categorical)]
                  for i in range(len(src_sorted))],
         caption=_cap(CHART_TITLES["chart_source"], total_findings),
         empty=CHART_EMPTY["chart_source"] if total_findings == 0 else None)
@@ -2012,7 +2605,7 @@ def _chart_datasets(db: Session, report: Report, options: dict, rows,
     out["chart_hosts"] = _chart_dataset(
         "bar", CHART_TITLES["chart_hosts"],
         [k for k, _ in host_sorted], [v for _, v in host_sorted],
-        colours=[CHART_CATEGORICAL[i % len(CHART_CATEGORICAL)]
+        colours=[categorical[i % len(categorical)]
                  for i in range(len(host_sorted))],
         caption=_cap(CHART_TITLES["chart_hosts"], total_findings),
         empty=CHART_EMPTY["chart_hosts"] if total_findings == 0 else None)
@@ -2053,7 +2646,7 @@ def _chart_datasets(db: Session, report: Report, options: dict, rows,
             "bar", CHART_TITLES["chart_vendors"],
             [v["vendor"] for v in vendors],
             [v["count"] for v in vendors],
-            colours=[CHART_CATEGORICAL[i % len(CHART_CATEGORICAL)]
+            colours=[categorical[i % len(categorical)]
                      for i in range(len(vendors))],
             caption=_cap(CHART_TITLES["chart_vendors"],
                          sum(v["count"] for v in vendors)),
@@ -2071,7 +2664,7 @@ def _chart_datasets(db: Session, report: Report, options: dict, rows,
         out["chart_arp_sources"] = _chart_dataset(
             "bar", CHART_TITLES["chart_arp_sources"],
             [k for k, _ in s2_sorted], [v for _, v in s2_sorted],
-            colours=[CHART_CATEGORICAL[i % len(CHART_CATEGORICAL)]
+            colours=[categorical[i % len(categorical)]
                      for i in range(len(s2_sorted))],
             caption=_cap(CHART_TITLES["chart_arp_sources"], len(entries)),
             empty=CHART_EMPTY["chart_arp_sources"] if not entries else None)
@@ -2079,7 +2672,7 @@ def _chart_datasets(db: Session, report: Report, options: dict, rows,
         out["chart_interfaces"] = _chart_dataset(
             "bar", CHART_TITLES["chart_interfaces"],
             [k for k, _ in i_sorted], [v for _, v in i_sorted],
-            colours=[CHART_CATEGORICAL[i % len(CHART_CATEGORICAL)]
+            colours=[categorical[i % len(categorical)]
                      for i in range(len(i_sorted))],
             caption=_cap(CHART_TITLES["chart_interfaces"], len(entries)),
             empty=CHART_EMPTY["chart_interfaces"] if not entries else None)
@@ -2108,7 +2701,7 @@ def _chart_datasets(db: Session, report: Report, options: dict, rows,
         out["chart_arp_change_sources"] = _chart_dataset(
             "bar", CHART_TITLES["chart_arp_change_sources"],
             [k for k, _ in cs_sorted], [v for _, v in cs_sorted],
-            colours=[CHART_CATEGORICAL[i % len(CHART_CATEGORICAL)]
+            colours=[categorical[i % len(categorical)]
                      for i in range(len(cs_sorted))],
             caption=_cap(CHART_TITLES["chart_arp_change_sources"],
                          len(arp.get("changes") or [])),
@@ -2193,6 +2786,307 @@ def _chart_datasets(db: Session, report: Report, options: dict, rows,
     return out
 
 
+def _is_discovery_type(report_type: str | None) -> bool:
+    return report_type in DISCOVERY_TYPES
+
+
+def _patch_build(db: Session, options: dict) -> dict:
+    """The patch context for one report (1.28.0, brief §9): summary
+    counts, per-device rows, not-covered/unknown rows and the
+    per-CVE appendix, from services/patch.py (cache-only — a report
+    never blocks on NVD)."""
+    from .patch import build_patch_report
+
+    return build_patch_report(db, options)
+
+
+def _config_drift_build(db: Session, options: dict) -> dict:
+    """The drift context for one report (1.29.0, brief §11): open
+    drift by severity, per-finding rows, scope note. Counts and
+    summaries only — no secret values, no raw configs."""
+    from .config_drift import build_config_drift_report
+
+    return build_config_drift_report(db, options)
+
+
+def _discovery_range(options: dict):
+    """(date_from, date_to) datetimes from the report options, or None."""
+    from datetime import datetime as _dt
+    out = []
+    for key in ("date_from", "date_to"):
+        raw = options.get(key)
+        if not raw:
+            out.append(None)
+            continue
+        try:
+            out.append(_dt.fromisoformat(str(raw).replace("Z", "+00:00")))
+        except ValueError:
+            out.append(None)
+    return out[0], out[1]
+
+
+def _discovery_build(db: Session, report: Report, report_type: str,
+                     options: dict) -> dict:
+    """Deep Discovery report data (1.27.0, brief §7). One builder for
+    the seven new types; each type reads only its own keys. Empty
+    tables produce honest empty states, never invented rows."""
+    from ..models import (CorrelationConflict, CorrelationRun, Device,
+                          DeviceInterface, DeviceNeighbour, DeviceRoute,
+                          DeviceVlan, DiscoveryChange, FirewallNat,
+                          FirewallRule, FirewallVpn, FlowRecord)
+    date_from, date_to = _discovery_range(options)
+    view = (options.get("view") or "combined").strip().lower()
+    vlan = options.get("vlan")
+    change_type = options.get("change_type")
+    conflict_type = options.get("conflict_type")
+    firewall_id = options.get("firewall_id")
+    ctx: dict = {"type": report_type, "view": view}
+    scope_bits = []
+    if date_from or date_to:
+        scope_bits.append(f"range {date_from or '…'} to {date_to or '…'}")
+    if view:
+        scope_bits.append(f"view {view}")
+    if vlan is not None:
+        scope_bits.append(f"VLAN {vlan}")
+    if change_type:
+        scope_bits.append(f"change type {change_type}")
+    if conflict_type:
+        scope_bits.append(f"conflict type {conflict_type}")
+    if firewall_id:
+        scope_bits.append(f"firewall {firewall_id}")
+    ctx["scope_note"] = ("Deep Discovery report"
+                         + (": " + "; ".join(scope_bits) if scope_bits else
+                            " — whole network"))
+    if report_type == "topology":
+        devices = db.query(Device).filter(Device.archived == False).all()  # noqa: E712
+        neighbours = db.query(DeviceNeighbour).order_by(
+            DeviceNeighbour.discovered_at.desc()).limit(500).all()
+        interfaces = db.query(DeviceInterface).count()
+        routes = db.query(DeviceRoute).count()
+        vlans = sorted({v.vlan_id for v in db.query(DeviceVlan).all()
+                        if v.vlan_id is not None})
+        subnets = sorted({f"{r.destination}/{r.netmask}"
+                          for r in db.query(DeviceRoute).all()
+                          if r.destination} | {
+                          f"{r.destination}"
+                          for r in db.query(DeviceRoute).all()
+                          if r.destination and not r.netmask})
+        flow_pairs = db.query(FlowRecord.src_ip, FlowRecord.dst_ip).distinct().count()
+        confirmed = len([n for n in neighbours
+                         if (n.link_type or "confirmed") == "confirmed"])
+        inferred = len([n for n in neighbours
+                        if n.link_type == "inferred"])
+        by_id = {str(d.id): d for d in devices}
+        nb_rows = []
+        for n in neighbours:
+            src = by_id.get(str(n.device_id))
+            nb_rows.append({
+                "device": (src.ip if src else "?"),
+                "neighbour": n.neighbour_ip or n.neighbour_name or "?",
+                "protocol": (n.protocol or "").upper(),
+                "local_port": n.local_port or "—",
+                "remote_port": n.neighbour_port or "—",
+                "link_type": n.link_type or "confirmed",
+                "source": n.source or "snmp"})
+        ctx.update({
+            "device_count": len(devices), "interface_count": interfaces,
+            "route_count": routes, "vlans": vlans, "subnets": subnets,
+            "confirmed_edges": confirmed, "inferred_edges": inferred,
+            "observed_edges": flow_pairs, "neighbours": nb_rows,
+            "empty_state": ("No neighbour or interface data yet — run "
+                            "SNMP deep discovery or a neighbours run first."),
+        })
+    elif report_type == "device-detail":
+        device_id = options.get("device_id") or getattr(report, "device_id", None)
+        if not device_id:
+            raise ValueError(
+                "device-detail report needs a device — pick one first")
+        try:
+            device = db.query(Device).filter(
+                Device.id == uuid.UUID(str(device_id))).first()
+        except ValueError:
+            device = None
+        if device is None:
+            raise ValueError(f"device {device_id!r} not found")
+        ctx["device"] = {
+            "ip": device.ip, "hostname": device.hostname,
+            "mac": device.mac_address, "os": device.os_name,
+            "vendor": device.mac_vendor, "status": device.status,
+            "sources": device.device_sources or {},
+            "correlation_status": device.correlation_status or "unverified",
+            "sysdescr": device.snmp_sysdescr,
+            "wmi_os": device.wmi_os_name, "wmi_hostname": device.wmi_hostname}
+        ctx["interfaces"] = [{
+            "name": i.name or "—", "description": i.description or "—",
+            "mac": i.mac_address or "—",
+            "ips": ", ".join(i.ip_addresses or []) or "—",
+            "speed": i.speed or "—", "status": i.status or "—",
+            "vlan": i.vlan_id if i.vlan_id is not None else "—",
+            "poe": i.poe_status or "—"} for i in
+            db.query(DeviceInterface).filter(
+                DeviceInterface.device_id == device.id).all()]
+        ctx["vlans"] = [{
+            "vlan": v.vlan_id, "name": v.name or "—",
+            "ports": ", ".join(str(p) for p in (v.ports or [])) or "—",
+            "status": v.status or "—"} for v in
+            db.query(DeviceVlan).filter(
+                DeviceVlan.device_id == device.id).all()]
+        ctx["routes"] = [{
+            "destination": r.destination, "netmask": r.netmask or "—",
+            "gateway": r.gateway or "—", "interface": r.interface or "—",
+            "protocol": r.protocol or "—"} for r in
+            db.query(DeviceRoute).filter(
+                DeviceRoute.device_id == device.id).all()]
+        ctx["neighbours"] = [{
+            "neighbour": n.neighbour_ip or n.neighbour_name or "?",
+            "protocol": (n.protocol or "").upper(),
+            "local_port": n.local_port or "—",
+            "remote_port": n.neighbour_port or "—",
+            "link_type": n.link_type or "confirmed"} for n in
+            db.query(DeviceNeighbour).filter(
+                DeviceNeighbour.device_id == device.id).all()]
+        ctx["changes"] = [{
+            "type": c.change_type, "description": c.description,
+            "old": c.old_value or "—", "new": c.new_value or "—",
+            "severity": c.severity or "—",
+            "at": c.created_at.isoformat() if c.created_at else "—"}
+            for c in db.query(DiscoveryChange).filter(
+                DiscoveryChange.device_id == device.id)
+            .order_by(DiscoveryChange.created_at.desc()).limit(100).all()]
+    elif report_type == "change":
+        q = db.query(DiscoveryChange)
+        if change_type:
+            q = q.filter(DiscoveryChange.change_type == change_type)
+        if date_from:
+            q = q.filter(DiscoveryChange.created_at >= date_from)
+        if date_to:
+            q = q.filter(DiscoveryChange.created_at < date_to)
+        rows = q.order_by(DiscoveryChange.created_at.desc()).limit(1000).all()
+        dev_ids = {str(c.device_id) for c in rows if c.device_id}
+        devs = {str(d.id): d.ip for d in db.query(Device).filter(
+            Device.id.in_([uuid.UUID(i) for i in dev_ids])).all()} if dev_ids else {}
+        ctx["changes"] = [{
+            "device": devs.get(str(c.device_id), "—"),
+            "type": c.change_type, "description": c.description,
+            "old": c.old_value or "—", "new": c.new_value or "—",
+            "severity": c.severity or "—",
+            "at": c.created_at.isoformat() if c.created_at else "—",
+            "acknowledged": "yes" if c.acknowledged else "no"} for c in rows]
+        ctx["change_count"] = len(rows)
+        by_type: dict[str, int] = {}
+        for c in rows:
+            by_type[c.change_type] = by_type.get(c.change_type, 0) + 1
+        ctx["by_type"] = sorted(by_type.items(), key=lambda kv: -kv[1])
+    elif report_type == "correlation":
+        q = db.query(CorrelationConflict)
+        if conflict_type:
+            q = q.filter(CorrelationConflict.conflict_type == conflict_type)
+        if date_from:
+            q = q.filter(CorrelationConflict.created_at >= date_from)
+        if date_to:
+            q = q.filter(CorrelationConflict.created_at < date_to)
+        conflicts = q.order_by(CorrelationConflict.created_at.desc()).limit(500).all()
+        dev_ids = {str(c.device_id) for c in conflicts if c.device_id}
+        devs = {str(d.id): d.ip for d in db.query(Device).filter(
+            Device.id.in_([uuid.UUID(i) for i in dev_ids])).all()} if dev_ids else {}
+        ctx["conflicts"] = [{
+            "device": devs.get(str(c.device_id), "—"),
+            "type": c.conflict_type, "field": c.field or "—",
+            "values": c.values or {}, "sources": c.sources or [],
+            "severity": c.severity or "—", "status": c.status,
+            "at": c.created_at.isoformat() if c.created_at else "—"}
+            for c in conflicts]
+        ctx["open_conflicts"] = len([c for c in conflicts if c.status == "open"])
+        ctx["runs"] = [{
+            "trigger": r.trigger, "devices_checked": r.devices_checked,
+            "fields_merged": r.fields_merged,
+            "devices_merged": r.devices_merged,
+            "conflicts_opened": r.conflicts_opened,
+            "status": r.status,
+            "at": r.started_at.isoformat() if r.started_at else "—"}
+            for r in db.query(CorrelationRun).order_by(
+                CorrelationRun.started_at.desc()).limit(10).all()]
+        from ..models import DeviceFieldProvenance
+        prov = db.query(DeviceFieldProvenance).all()
+        per_field: dict[tuple, set] = {}
+        for p in prov:
+            per_field.setdefault((str(p.device_id), p.field), set()).add(
+                p.source_engine)
+        coverage = {"0 sources": 0, "1 source": 0, "2+ sources": 0}
+        for _key, sources in per_field.items():
+            coverage["2+ sources" if len(sources) >= 2 else "1 source"] += 1
+        ctx["provenance_coverage"] = coverage
+        ctx["provenance_fields"] = len(per_field)
+    elif report_type in ("firewall-rules", "firewall-nat", "firewall-security"):
+        rule_q = db.query(FirewallRule)
+        nat_q = db.query(FirewallNat)
+        if firewall_id:
+            try:
+                fid = uuid.UUID(str(firewall_id))
+                rule_q = rule_q.filter(FirewallRule.device_id == fid)
+                nat_q = nat_q.filter(FirewallNat.device_id == fid)
+            except ValueError:
+                pass
+        rules = rule_q.order_by(FirewallRule.order_index).all()
+        dev_ids = {str(r.device_id) for r in rules}
+        devs = {str(d.id): d.ip for d in db.query(Device).filter(
+            Device.id.in_([uuid.UUID(i) for i in dev_ids])).all()} if dev_ids else {}
+        seen_keys: set = set()
+        rule_rows = []
+        for r in rules:
+            key = (r.source, r.destination, r.service, r.action)
+            shadowed = key in seen_keys
+            seen_keys.add(key)
+            any_any = (r.source or "").strip().lower() in ("any", "0.0.0.0/0", "*", "") and \
+                (r.destination or "").strip().lower() in ("any", "0.0.0.0/0", "*", "")
+            wan_mgmt = any_any and (r.port or "") and any(
+                p.strip() in ("22", "443", "8443") for p in str(r.port).split(","))
+            rule_rows.append({
+                "device": devs.get(str(r.device_id), "—"),
+                "order": r.order_index if r.order_index is not None else "—",
+                "source": r.source or "—", "destination": r.destination or "—",
+                "service": r.service or "—", "port": r.port or "—",
+                "action": r.action or "—",
+                "enabled": "yes" if r.enabled else "no",
+                "log": "yes" if r.log else "no",
+                "hits": r.hit_count if r.hit_count is not None else "—",
+                "flags": ", ".join(f for f, on in (
+                    ("any-any", any_any), ("WAN management", wan_mgmt),
+                    ("shadowed", shadowed),
+                    ("unused", (r.hit_count or 0) == 0),
+                    ("logging off", not r.log)) if on) or "—"})
+        ctx["rules"] = rule_rows
+        ctx["any_any_count"] = len([r for r in rule_rows if "any-any" in r["flags"]])
+        ctx["wan_mgmt_count"] = len([r for r in rule_rows if "WAN management" in r["flags"]])
+        ctx["unused_count"] = len([r for r in rule_rows if "unused" in r["flags"]])
+        ctx["shadowed_count"] = len([r for r in rule_rows if "shadowed" in r["flags"]])
+        rule_dests = {r.destination for r in rules if r.destination}
+        nat_rows = []
+        for n in nat_q.all():
+            nat_rows.append({
+                "device": devs.get(str(n.device_id), "—"),
+                "kind": n.kind or "—", "source": n.source or "—",
+                "destination": n.destination or "—",
+                "translated": n.translated or "—", "port": n.port or "—",
+                "enabled": "yes" if n.enabled else "no",
+                "matching_rule": "yes" if (n.destination in rule_dests) else "NO — no matching firewall rule"})
+        ctx["nat"] = nat_rows
+        ctx["nat_no_rule_count"] = len([n for n in nat_rows
+                                        if n["matching_rule"].startswith("NO")])
+        vpns = db.query(FirewallVpn).all()
+        if firewall_id:
+            try:
+                fid = uuid.UUID(str(firewall_id))
+                vpns = [v for v in vpns if str(v.device_id) == str(fid)]
+            except ValueError:
+                pass
+        ctx["vpn_down_count"] = len([v for v in vpns if (v.status or "") == "down"])
+        ctx["vpn_total"] = len(vpns)
+        ctx["rule_count"] = len(rule_rows)
+        ctx["nat_count"] = len(nat_rows)
+    return ctx
+
+
 def build_report_context(db: Session, report: Report, options: dict) -> dict:
     """All data a report needs, computed once and shared by PDF + CSV
     so the two formats can never disagree."""
@@ -2256,6 +3150,13 @@ def build_report_context(db: Session, report: Report, options: dict) -> dict:
     for f in findings:
         if f["severity"] in sev_counts:
             sev_counts[f["severity"]] += 1
+    # 1.23.0 IOC findings (source="misp-ioc", scan_id NULL): they are
+    # already in `findings` above on the whole-network path — the
+    # query has no scan_id filter there, so no query fix was needed.
+    # The executive summary names them explicitly below.
+    ioc_findings = [f for f in findings if f.get("source") == "misp-ioc"]
+    ioc_critical = len([f for f in ioc_findings
+                        if f.get("severity") == "critical"])
     # Services across the scoped devices (from the port rows, not a
     # second query — same data as the devices table).
     services: dict[str, dict] = {}
@@ -2313,7 +3214,11 @@ def build_report_context(db: Session, report: Report, options: dict) -> dict:
                              f"{len(changes_since_prev)} change(s) since.")
             except Exception:
                 prev_note = "Previous-scan comparison unavailable."
-    branding = load_branding(db)
+    # Branding (1.26.0): the template this report names — the
+    # report's own template_id first, then the generation options,
+    # then the Default. A report keeps its look even when its
+    # template is later edited.
+    branding = load_branding_for_report(db, report, options)
     ctx = {
         "report_type": report_type,
         "title": report.title or f"MosNIC {report_type} report",
@@ -2336,6 +3241,9 @@ def build_report_context(db: Session, report: Report, options: dict) -> dict:
         "rows": rows,
         "findings": findings,
         "sev_counts": sev_counts,
+        "ioc_known_bad": len(ioc_findings),
+        "ioc_known_bad_critical": ioc_critical,
+        "ioc_top": ioc_findings[:3],
         "changes": changes,
         "changes_opened": len([c for c in changes if c["event_type"] == "port_opened"]),
         "changes_closed": len([c for c in changes if c["event_type"] == "port_closed"]),
@@ -2355,12 +3263,72 @@ def build_report_context(db: Session, report: Report, options: dict) -> dict:
         ctx["arp"] = arp_ctx
         ctx["arp_counts"] = _arp_counts(arp_ctx)
         ctx["scope_note"] = arp_ctx["scope_note"]
+    # Syslog reports (1.18.0, §10.1): the syslog context carries the
+    # summary / top talkers / rate series / rule hits / alerts /
+    # reviews. The device/finding rows above are unused by the syslog
+    # renderers (same as ARP).
+    if report_type == "syslog":
+        syslog_ctx = _syslog_build(db, options)
+        ctx["syslog"] = syslog_ctx
+        ctx["scope_note"] = syslog_ctx["scope_note"]
+    # Traffic reports (1.30.5, §7): the traffic context carries the
+    # summary / top talkers / apps / domains / unidentified / IOC
+    # matches. The device/finding rows above are unused by the
+    # traffic renderers (same as syslog).
+    if report_type == "traffic":
+        traffic_ctx = _traffic_build(db, options)
+        ctx["traffic"] = traffic_ctx
+        ctx["scope_note"] = traffic_ctx["scope_note"]
+    # Executive reports (1.18.0, §10.2): the "Log ingest" summary.
+    if report_type == "executive":
+        ctx["syslog_exec"] = _syslog_exec_summary(db, options)
+    # 1.30.1 D7: the executive roll-up — drift + patch + syslog +
+    # flow counts for the executive report type at the executive
+    # tier. Deliberately NOT ctx["patch"]/ctx["drift"]/ctx["syslog"]:
+    # those keys switch the summary/risks/changes branches to the
+    # per-engine renderers, and the executive report must keep its
+    # own summary plus one compact block per engine. Senior/junior
+    # executive-type reports are unchanged (no roll-up key).
+    if report_type == "executive" and ctx["tier"] == "executive":
+        ctx["exec_rollup"] = _exec_rollup(db, options, ctx.get("syslog_exec"))
+    # Deep Discovery reports (1.27.0, §7): topology / device-detail /
+    # change / correlation / firewall-* context. The device/finding
+    # rows above are reused by the shared sections; the discovery
+    # keys below feed the discovery-only sections.
+    if _is_discovery_type(report_type):
+        disc_ctx = _discovery_build(db, report, report_type, options)
+        ctx["discovery"] = disc_ctx
+        ctx["scope_note"] = disc_ctx["scope_note"]
+    # Patch reports (1.28.0, brief §9): the patch context carries
+    # the state counts, per-device rows, not-covered/unknown rows
+    # and the per-CVE appendix. The device/finding rows above are
+    # unused by the patch renderers (same as ARP/syslog). The scope
+    # note carries the "Data as of" line (newest advisory fetched_at)
+    # so a scheduled emailed report says how fresh its data is.
+    if _is_patch_type(report_type):
+        patch_ctx = _patch_build(db, options)
+        ctx["patch"] = patch_ctx
+        ctx["scope_note"] = (
+            "Patch status across the inventory — versions judged "
+            "against NVD advisories and distro trackers. "
+            + patch_ctx["as_of_text"] + ".")
+    # Config drift reports (1.29.0, brief §11): the drift context
+    # carries the severity counts and per-finding rows. The
+    # device/finding rows above are unused by the drift renderers
+    # (same as ARP/syslog/patch).
+    if _is_drift_type(report_type):
+        drift_ctx = _config_drift_build(db, options)
+        ctx["drift"] = drift_ctx
+        ctx["scope_note"] = drift_ctx["scope_note"]
     # Report charts (1.17.16): one dataset per chart key, from the same
     # scoped rows above — the PDF, the CSV and the charts endpoint all
-    # read these values.
+    # read these values. The chart colours follow the report's
+    # template accent (1.26.0, §2.5): the accent is the first colour
+    # of the categorical palette and the posture line colour.
     ctx["charts"] = _chart_datasets(db, report, options, rows, findings,
                                     service_rows, changes, sev_counts, scan,
-                                    ctx.get("arp"))
+                                    ctx.get("arp"),
+                                    accent=branding.get("accent_color") or "#1f2937")
     ctx["recommendations"] = _recommendations(ctx)
     return ctx
 
@@ -2854,8 +3822,32 @@ def _pdf(path, ctx):
             story.append(Paragraph(escape("Verification: no ARP sources in scope"), small))
         story.append(Spacer(1, 4 * mm))
 
+    # -- Patch "Data as of" line (1.28.0, brief §9) --------------------
+    # Newest advisory fetched_at, so a printed copy cannot be
+    # mistaken for live data; the products checked ride with it.
+    if ctx.get("patch") is not None:
+        patch = ctx["patch"]
+        story.append(Paragraph(escape(patch["as_of_text"]), small))
+        story.append(Paragraph(
+            escape("Products checked: " + ", ".join(patch["products_covered"])),
+            small))
+        story.append(Spacer(1, 4 * mm))
+
     # -- Summary (headline numbers + risk posture) -------------------------
-    if "summary" in sections and ctx.get("arp") is not None:
+    if "summary" in sections and ctx.get("patch") is not None:
+        patch = ctx["patch"]
+        counts = patch["counts"]
+        story.append(Paragraph("Summary", styles["Heading2"]))
+        story.append(Paragraph(
+            f"Devices judged: {patch['devices_total']} | "
+            f"Up to date: {counts.get('ok', 0)} | "
+            f"Vulnerable: {counts.get('vulnerable', 0)} | "
+            f"Vulnerable (known exploited): {counts.get('vulnerable-kev', 0)} | "
+            f"Could not be judged: {counts.get('unknown', 0)} | "
+            f"Not covered: {counts.get('not-covered', 0)}",
+            styles["Normal"]))
+        story.append(Spacer(1, 4 * mm))
+    elif "summary" in sections and ctx.get("arp") is not None:
         arp = ctx["arp"]
         counts = ctx["arp_counts"]
         rt = ctx["report_type"]
@@ -2915,6 +3907,23 @@ def _pdf(path, ctx):
                     f"All {total} source{'s' if total != 1 else ''} reporting.",
                     styles["Normal"]))
         story.append(Spacer(1, 4 * mm))
+    elif "summary" in sections and ctx.get("drift") is not None:
+        # 1.29.0 Config drift: counts only — no IPs, no config text,
+        # so the executive tier (summary section only) stays clean.
+        drift = ctx["drift"]
+        counts = drift["counts"]
+        story.append(Paragraph("Summary", styles["Heading2"]))
+        story.append(Paragraph(
+            f"Devices with a stored config: {drift['devices_checked']} | "
+            f"Drift findings in range: {drift['total']} | "
+            f"Open: {drift['open_count']} | "
+            f"Critical: {counts.get('critical', 0)} | "
+            f"High: {counts.get('high', 0)} | "
+            f"Medium: {counts.get('medium', 0)} | "
+            f"Low: {counts.get('low', 0)} | "
+            f"Info: {counts.get('info', 0)}",
+            styles["Normal"]))
+        story.append(Spacer(1, 4 * mm))
     elif "summary" in sections:
         story.append(Paragraph("Summary", styles["Heading2"]))
         story.append(Paragraph(
@@ -2924,6 +3933,36 @@ def _pdf(path, ctx):
             f"({ctx['changes_opened']} opened, {ctx['changes_closed']} closed)",
             styles["Normal"]))
         story.append(Spacer(1, 3 * mm))
+        # 1.23.0 executive: one line naming the known-bad addresses
+        # found, with the top IOC findings in plain language (no CVE
+        # ids — IOC findings carry none, and the summary is stripped
+        # anyway). Shown even at zero: "0 found" is a real result.
+        if ctx["report_type"] == "executive":
+            story.append(Paragraph(
+                f"Known bad addresses found: {ctx['ioc_known_bad']} "
+                f"({ctx['ioc_known_bad_critical']} critical).",
+                styles["Normal"]))
+            for f in ctx.get("ioc_top") or []:
+                story.append(Paragraph(
+                    f"\u2022 {escape(f['name'])} on {escape(f['host'])} — "
+                    f"{escape(_strip_cve(f['plain_summary'] or ''))}",
+                    styles["Normal"]))
+            # 1.30.5 NetFlow (brief §5.3/§7): the executive one-liner
+            # — busiest device (GB), top application, known-bad
+            # addresses seen in traffic. Executive tier only
+            # (ctx["exec_rollup"] is set there and nowhere else).
+            _tr = (ctx.get("exec_rollup") or {}).get("traffic")
+            if _tr is not None:
+                story.append(Paragraph(
+                    f"Traffic: busiest device "
+                    f"{escape(str(_tr.get('busiest_device') or '—'))} "
+                    f"({_tr.get('busiest_gb', 0)} GB); top application "
+                    f"{escape(str(_tr.get('top_application') or '—'))}; "
+                    f"known-bad addresses seen in traffic: "
+                    f"{_tr.get('ioc_flow_matches', 0)} "
+                    f"({_tr.get('ioc_flow_critical', 0)} critical).",
+                    styles["Normal"]))
+            story.append(Spacer(1, 3 * mm))
         sev_data = [_head(("Severity", "Count", "What it means"))]
         for sev in SEVERITIES:
             sev_data.append([Paragraph(escape(sev), body),
@@ -2941,7 +3980,18 @@ def _pdf(path, ctx):
 
     # -- Executive top risks (plain language: names + hosts only, no
     #    CVE ids, no port numbers) -----------------------------------------
-    if "risks" in sections and ctx.get("arp") is not None:
+    if "risks" in sections and ctx.get("patch") is not None:
+        # Patch executive tier: counts + sentences only — zero IPs,
+        # zero version strings, zero CVE ids (brief §9). The detail
+        # rows never reach the context at executive tier either
+        # (build_patch_report empties them) — defence in depth.
+        from .patch import patch_attention_lines
+
+        story.append(Paragraph("What needs attention", styles["Heading2"]))
+        for line in patch_attention_lines(ctx["patch"]):
+            story.append(Paragraph(f"\u2022 {escape(line)}", styles["Normal"]))
+        story.append(Spacer(1, 4 * mm))
+    elif "risks" in sections and ctx.get("arp") is not None:
         # ARP executive tier: counts and consequences only — no IP,
         # MAC or hostname ever reaches a leadership report (brief §3).
         story.append(Paragraph("What needs attention", styles["Heading2"]))
@@ -2968,7 +4018,16 @@ def _pdf(path, ctx):
         story.append(Spacer(1, 4 * mm))
 
     # -- What changed -------------------------------------------------------
-    if "changes" in sections and ctx.get("arp") is not None:
+    if "changes" in sections and ctx.get("patch") is not None:
+        story.append(Paragraph("What changed since last time", styles["Heading2"]))
+        story.append(Paragraph(
+            "This report is a snapshot of the current patch state — "
+            "advisory data is refreshed nightly at 03:00, so compare "
+            "with the previous patch report to see what changed. "
+            + escape(ctx["patch"]["as_of_text"]) + ".",
+            styles["Normal"]))
+        story.append(Spacer(1, 4 * mm))
+    elif "changes" in sections and ctx.get("arp") is not None:
         story.append(Paragraph("What changed since last time", styles["Heading2"]))
         arp = ctx["arp"]
         if ctx["report_type"] == "arp-changes":
@@ -3244,6 +4303,221 @@ def _pdf(path, ctx):
         story.append(Spacer(1, 4 * mm))
     # Report charts (1.17.16): changes per day, with the port changes.
     story += _render_chart("chart_trend")
+
+    # -- Deep Discovery sections (1.27.0) ------------------------------------
+    # Senior/junior only, except firewall-security (counts only, no rule
+    # contents — safe for the executive tier by design, like CVE IDs).
+    if ctx.get("discovery") is not None:
+        disc = ctx["discovery"]
+        rtype = ctx["report_type"]
+        fmt_dt = lambda d: d.strftime("%Y-%m-%d %H:%M") if d else "—"  # noqa: E731
+        if rtype == "topology":
+            if "topology_summary" in sections:
+                story.append(Paragraph("Topology summary", styles["Heading2"]))
+                data = [_head(("Metric", "Count"))]
+                for label, value in (
+                        ("Devices", disc["device_count"]),
+                        ("Interfaces", disc["interface_count"]),
+                        ("Routes", disc["route_count"]),
+                        ("Confirmed edges (CDP/LLDP or FDB)",
+                         disc["confirmed_edges"]),
+                        ("Inferred edges (ARP only)", disc["inferred_edges"]),
+                        ("Observed edges (flow only)", disc["observed_edges"])):
+                    data.append([Paragraph(escape(str(label)), body),
+                                 Paragraph(escape(str(value)), body)])
+                story.append(_table(data, [420, 349]))
+                story.append(Paragraph(
+                    escape("VLANs: " + (", ".join(str(v) for v in disc["vlans"]) or "none found")),
+                    styles["Normal"]))
+                story.append(Paragraph(
+                    escape("Subnets: " + (", ".join(disc["subnets"]) or "none found")),
+                    styles["Normal"]))
+                story.append(Spacer(1, 4 * mm))
+            if "topology_neighbours" in sections:
+                story.append(Paragraph(
+                    f"Neighbours ({len(disc['neighbours'])})", styles["Heading2"]))
+                if not disc["neighbours"]:
+                    story.append(Paragraph(escape(disc["empty_state"]), styles["Normal"]))
+                else:
+                    data = [_head(("Device", "Neighbour", "Protocol", "Local port",
+                                   "Remote port", "Link", "Source"))]
+                    for n in disc["neighbours"]:
+                        data.append([Paragraph(escape(n["device"]), body),
+                                     Paragraph(escape(n["neighbour"]), body),
+                                     Paragraph(escape(n["protocol"]), body),
+                                     Paragraph(escape(n["local_port"]), body),
+                                     Paragraph(escape(n["remote_port"]), body),
+                                     Paragraph(escape(n["link_type"]), body),
+                                     Paragraph(escape(n["source"]), body)])
+                    story.append(_table(data, [100, 130, 70, 90, 90, 90, 99]))
+                story.append(Spacer(1, 4 * mm))
+        elif rtype == "device-detail" and "device_detail" in sections:
+            d = disc["device"]
+            story.append(Paragraph(
+                f"Device — {escape(d['ip'])} ({escape(d['hostname'] or 'no name')})",
+                styles["Heading2"]))
+            data = [_head(("Field", "Value", "Source"))]
+            for field, value, src in (
+                    ("IP", d["ip"], "—"),
+                    ("Hostname", d["hostname"] or "—", "—"),
+                    ("MAC", d["mac"] or "—", "—"),
+                    ("OS", d["os"] or "—", "—"),
+                    ("Vendor", d["vendor"] or "—", "—"),
+                    ("Status", d["status"], "—"),
+                    ("Correlation", d["correlation_status"], "—"),
+                    ("SNMP description", d["sysdescr"] or "—", "snmp"),
+                    ("WMI OS", d["wmi_os"] or "—", "wmi")):
+                data.append([Paragraph(escape(field), body),
+                             Paragraph(escape(str(value)), body),
+                             Paragraph(escape(str(src)), body)])
+            story.append(_table(data, [150, 419, 200]))
+            story.append(Spacer(1, 4 * mm))
+            story.append(Paragraph(f"Interfaces ({len(disc['interfaces'])})",
+                                   styles["Heading3"]))
+            if disc["interfaces"]:
+                data = [_head(("Name", "Description", "MAC", "IPs", "Speed",
+                               "Status", "VLAN", "PoE"))]
+                for i in disc["interfaces"]:
+                    data.append([Paragraph(escape(str(i["name"])), body),
+                                 Paragraph(escape(str(i["description"])), body),
+                                 Paragraph(escape(str(i["mac"])), body),
+                                 Paragraph(escape(str(i["ips"])), body),
+                                 Paragraph(escape(str(i["speed"])), body),
+                                 Paragraph(escape(str(i["status"])), body),
+                                 Paragraph(escape(str(i["vlan"])), body),
+                                 Paragraph(escape(str(i["poe"])), body)])
+                story.append(_table(data, [80, 140, 100, 140, 70, 70, 60, 109]))
+            story.append(Spacer(1, 4 * mm))
+            story.append(Paragraph(f"Routes ({len(disc['routes'])})",
+                                   styles["Heading3"]))
+            if disc["routes"]:
+                data = [_head(("Destination", "Netmask", "Gateway", "Interface",
+                               "Protocol"))]
+                for r in disc["routes"]:
+                    data.append([Paragraph(escape(str(r["destination"])), body),
+                                 Paragraph(escape(str(r["netmask"])), body),
+                                 Paragraph(escape(str(r["gateway"])), body),
+                                 Paragraph(escape(str(r["interface"])), body),
+                                 Paragraph(escape(str(r["protocol"])), body)])
+                story.append(_table(data, [150, 150, 150, 150, 169]))
+            story.append(Spacer(1, 4 * mm))
+        elif rtype == "change" and "discovery_changes" in sections:
+            story.append(Paragraph(
+                f"Changes ({disc['change_count']})", styles["Heading2"]))
+            if not disc["changes"]:
+                story.append(Paragraph(
+                    escape("No discovery changes in scope."), styles["Normal"]))
+            else:
+                for label, count in disc["by_type"]:
+                    story.append(Paragraph(f"{escape(label)}: {count}",
+                                           styles["Normal"]))
+                data = [_head(("When", "Device", "Type", "Description",
+                               "Old", "New", "Severity", "Ack"))]
+                for c in disc["changes"]:
+                    data.append([Paragraph(escape(c["at"]), body),
+                                 Paragraph(escape(c["device"]), body),
+                                 Paragraph(escape(c["type"]), body),
+                                 Paragraph(escape(c["description"]), body),
+                                 Paragraph(escape(c["old"]), body),
+                                 Paragraph(escape(c["new"]), body),
+                                 Paragraph(escape(c["severity"]), body),
+                                 Paragraph(escape(c["acknowledged"]), body)])
+                story.append(_table(data, [90, 90, 90, 199, 80, 80, 70, 70]))
+            story.append(Spacer(1, 4 * mm))
+        elif rtype == "correlation" and "correlation_conflicts" in sections:
+            story.append(Paragraph(
+                f"Correlation conflicts ({len(disc['conflicts'])}, "
+                f"{disc['open_conflicts']} open)", styles["Heading2"]))
+            story.append(Paragraph(
+                escape(f"Provenance coverage: {disc['provenance_fields']} "
+                       f"device fields tracked — "
+                       + ", ".join(f"{k}: {v}" for k, v in
+                                  disc["provenance_coverage"].items())
+                       + ". Nothing auto-resolves in v1 — every conflict "
+                         "waits for a human."),
+                styles["Normal"]))
+            if disc["conflicts"]:
+                data = [_head(("Device", "Type", "Field", "Values", "Sources",
+                               "Severity", "Status", "When"))]
+                for c in disc["conflicts"]:
+                    vals = "; ".join(f"{k}={v}" for k, v in
+                                    (c["values"] or {}).items()) or "—"
+                    data.append([Paragraph(escape(c["device"]), body),
+                                 Paragraph(escape(c["type"]), body),
+                                 Paragraph(escape(c["field"]), body),
+                                 Paragraph(escape(vals), body),
+                                 Paragraph(escape(", ".join(c["sources"])), body),
+                                 Paragraph(escape(c["severity"]), body),
+                                 Paragraph(escape(c["status"]), body),
+                                 Paragraph(escape(c["at"]), body)])
+                story.append(_table(data, [90, 100, 80, 179, 90, 70, 70, 90]))
+            story.append(Spacer(1, 4 * mm))
+        elif rtype == "firewall-rules" and "firewall_rules" in sections:
+            story.append(Paragraph(
+                f"Firewall rules ({disc['rule_count']})", styles["Heading2"]))
+            if not disc["rules"]:
+                story.append(Paragraph(
+                    escape("No firewall rules in scope — run firewall discovery first."),
+                    styles["Normal"]))
+            else:
+                data = [_head(("Order", "Device", "Source", "Destination",
+                               "Service", "Port", "Action", "Enabled", "Log",
+                               "Hits", "Flags"))]
+                for r in disc["rules"]:
+                    data.append([Paragraph(escape(str(r["order"])), body),
+                                 Paragraph(escape(r["device"]), body),
+                                 Paragraph(escape(r["source"]), body),
+                                 Paragraph(escape(r["destination"]), body),
+                                 Paragraph(escape(r["service"]), body),
+                                 Paragraph(escape(r["port"]), body),
+                                 Paragraph(escape(r["action"]), body),
+                                 Paragraph(escape(r["enabled"]), body),
+                                 Paragraph(escape(r["log"]), body),
+                                 Paragraph(escape(str(r["hits"])), body),
+                                 Paragraph(escape(r["flags"]), body)])
+                story.append(_table(data, [45, 90, 90, 100, 80, 60, 60, 55, 45, 50, 94]))
+            story.append(Spacer(1, 4 * mm))
+        elif rtype == "firewall-nat" and "firewall_nat" in sections:
+            story.append(Paragraph(
+                f"NAT rules ({disc['nat_count']})", styles["Heading2"]))
+            if not disc["nat"]:
+                story.append(Paragraph(
+                    escape("No NAT rules in scope."), styles["Normal"]))
+            else:
+                data = [_head(("Device", "Kind", "Source", "Destination",
+                               "Translated", "Port", "Enabled",
+                               "Matching firewall rule"))]
+                for n in disc["nat"]:
+                    data.append([Paragraph(escape(n["device"]), body),
+                                 Paragraph(escape(n["kind"]), body),
+                                 Paragraph(escape(n["source"]), body),
+                                 Paragraph(escape(n["destination"]), body),
+                                 Paragraph(escape(n["translated"]), body),
+                                 Paragraph(escape(n["port"]), body),
+                                 Paragraph(escape(n["enabled"]), body),
+                                 Paragraph(escape(n["matching_rule"]), body)])
+                story.append(_table(data, [90, 80, 100, 100, 100, 60, 60, 179]))
+            story.append(Spacer(1, 4 * mm))
+        elif rtype == "firewall-security":
+            # Counts only, no rule contents — safe for the executive tier.
+            story.append(Paragraph("Firewall security summary",
+                                   styles["Heading2"]))
+            data = [_head(("Metric", "Count"))]
+            for label, value in (
+                    ("Firewall rules", disc["rule_count"]),
+                    ("Any-any rules", disc["any_any_count"]),
+                    ("Management reachable from WAN", disc["wan_mgmt_count"]),
+                    ("Unused rules (0 hits)", disc["unused_count"]),
+                    ("Shadowed rules", disc["shadowed_count"]),
+                    ("NAT rules", disc["nat_count"]),
+                    ("NAT rules with no matching firewall rule",
+                     disc["nat_no_rule_count"]),
+                    ("VPN tunnels down", disc["vpn_down_count"]),
+                    ("VPN tunnels total", disc["vpn_total"])):
+                data.append([Paragraph(escape(str(label)), body),
+                             Paragraph(escape(str(value)), body)])
+            story.append(_table(data, [420, 349]))
+            story.append(Spacer(1, 4 * mm))
 
     # -- ARP sections (1.16.0) ----------------------------------------------
     # Senior/junior only: the executive tier drops these sections in
@@ -3522,6 +4796,410 @@ def _pdf(path, ctx):
         for _ck in ("chart_arp_sources", "chart_runs"):
             story += _render_chart(_ck)
 
+    # -- Syslog sections (1.18.0, §10.1) ----------------------------------
+    # The syslog report's own sections. The rate series renders as a
+    # table (hour, count) — the brief's "table + simple SVG" shape,
+    # table first; no raw log lines ever appear in a report (§10.3).
+    if ctx.get("syslog") is not None:
+        syslog = ctx["syslog"]
+        fmt_dt = lambda d: d.strftime("%Y-%m-%d %H:%M") if d else "—"  # noqa: E731
+        if "syslog_summary" in sections:
+            story.append(Paragraph("Log ingest summary", styles["Heading2"]))
+            if syslog.get("empty_state"):
+                story.append(Paragraph(escape(syslog["empty_state"]), styles["Normal"]))
+            else:
+                own = syslog["ownership"]
+                story.append(Paragraph(
+                    f"Messages ingested: {syslog['total']:,} | "
+                    f"Owned (yours): {own.get('owned', 0):,} | "
+                    f"External: {own.get('external', 0):,} | "
+                    f"Unclassified: {own.get('unknown', 0):,} | "
+                    f"Blocked: {own.get('blocked', 0):,} | "
+                    f"Sources: {len(syslog['sources'])} | "
+                    f"Alerts in range: {len(syslog['alerts'])} | "
+                    f"Reviews pending: {len(syslog['reviews_pending'])}",
+                    styles["Normal"]))
+                if syslog.get("series"):
+                    story.append(Paragraph("Messages per hour", styles["Heading3"]))
+                    data = [_head(("Hour", "Messages"))]
+                    for point in syslog["series"][:24]:
+                        data.append([Paragraph(fmt_dt(point["hour"]), body),
+                                     Paragraph(str(point["count"]), body)])
+                    story.append(_table(data, [200, 569]))
+            story.append(Spacer(1, 4 * mm))
+        if "syslog_talkers" in sections:
+            story.append(Paragraph("Top talkers (top 20 by message count)", styles["Heading2"]))
+            if not syslog["top_talkers"]:
+                story.append(Paragraph("No talkers in this period.", styles["Normal"]))
+            else:
+                data = [_head(("Source IP", "Ownership", "Device", "ASN / organisation", "Messages"))]
+                for t in syslog["top_talkers"]:
+                    asn = t.get("asn") or "—"
+                    if t.get("asn_org"):
+                        asn = f"{asn} ({t['asn_org']})"
+                    data.append([Paragraph(escape(t["src_ip"]), body),
+                                 Paragraph(escape(t["ownership"]), body),
+                                 Paragraph(escape(t.get("device_hostname") or "unknown"), body),
+                                 Paragraph(escape(asn), body),
+                                 Paragraph(str(t["count"]), body)])
+                story.append(_table(data, [120, 90, 150, 280, 129]))
+            story.append(Spacer(1, 4 * mm))
+        if "syslog_alerts" in sections:
+            story.append(Paragraph(f"Alerts in range ({len(syslog['alerts'])})", styles["Heading2"]))
+            if not syslog["alerts"]:
+                story.append(Paragraph("No alerts fired in this period.", styles["Normal"]))
+            else:
+                data = [_head(("Kind", "Source IP", "Threshold", "Observed", "Status", "Started"))]
+                for a in syslog["alerts"]:
+                    data.append([Paragraph(escape(a["kind"]), body),
+                                 Paragraph(escape(a.get("src_ip") or "—"), body),
+                                 Paragraph(str(a.get("threshold") or "—"), body),
+                                 Paragraph(str(a.get("observed") or 0), body),
+                                 Paragraph(escape(a.get("status") or ""), body),
+                                 Paragraph(fmt_dt(a.get("started_at")), body)])
+                story.append(_table(data, [110, 130, 80, 80, 100, 269]))
+            story.append(Spacer(1, 4 * mm))
+        if "syslog_reviews" in sections:
+            story.append(Paragraph(f"Reviews pending ({len(syslog['reviews_pending'])})", styles["Heading2"]))
+            if not syslog["reviews_pending"]:
+                story.append(Paragraph("No classification reviews pending.", styles["Normal"]))
+            else:
+                data = [_head(("Kind", "Source IP", "Raised"))]
+                for r in syslog["reviews_pending"]:
+                    data.append([Paragraph(escape(r["kind"]), body),
+                                 Paragraph(escape(r["src_ip"]), body),
+                                 Paragraph(fmt_dt(r.get("created_at")), body)])
+                story.append(_table(data, [220, 180, 369]))
+            story.append(Spacer(1, 4 * mm))
+        if syslog.get("actions"):
+            story.append(Paragraph("Rule hits (actions in range)", styles["Heading3"]))
+            data = [_head(("Action", "Messages"))]
+            for a in syslog["actions"]:
+                data.append([Paragraph(escape(a["action"] or "—"), body),
+                             Paragraph(str(a["count"]), body)])
+            story.append(_table(data, [400, 369]))
+            story.append(Spacer(1, 4 * mm))
+
+    # -- Traffic sections (1.30.5, §7) --------------------------------------
+    # The Traffic report's own sections. Rollups only — no raw flow
+    # records ever appear in a report. Domains are matched flows
+    # only; the URL limit is stated on the Domains block.
+    if ctx.get("traffic") is not None:
+        tr = ctx["traffic"]
+        fmt_dt = lambda d: d.strftime("%Y-%m-%d %H:%M") if d else "—"  # noqa: E731
+        if "traffic_summary" in sections:
+            story.append(Paragraph("Traffic summary", styles["Heading2"]))
+            if tr.get("empty_state"):
+                story.append(Paragraph(escape(tr["empty_state"]), styles["Normal"]))
+            else:
+                story.append(Paragraph(
+                    f"Total bytes: {tr['total_bytes']:,} | "
+                    f"Total packets: {tr['total_packets']:,} | "
+                    f"Flows: {tr['total_flows']:,} | "
+                    f"Rollup rows: {tr['rollup_rows']:,} | "
+                    f"Unknown-app bytes: {tr['unknown_app_bytes']:,}",
+                    styles["Normal"]))
+                if tr.get("series"):
+                    story.append(Paragraph("Bytes over time", styles["Heading3"]))
+                    data = [_head(("Bucket", "Bytes"))]
+                    for point in tr["series"][:48]:
+                        data.append([Paragraph(escape(str(point["bucket"])), body),
+                                     Paragraph(f"{point['bytes']:,}", body)])
+                    story.append(_table(data, [200, 569]))
+            story.append(Spacer(1, 4 * mm))
+        if "traffic_talkers" in sections:
+            story.append(Paragraph("Top talkers (by bytes)", styles["Heading2"]))
+            if not tr["top_talkers"]:
+                story.append(Paragraph("No talkers in this period.", styles["Normal"]))
+            else:
+                data = [_head(("Source IP", "Device", "Bytes", "Flows"))]
+                for t in tr["top_talkers"]:
+                    data.append([Paragraph(escape(t["src_ip"]), body),
+                                 Paragraph(escape(t.get("device_name") or "unknown"), body),
+                                 Paragraph(f"{t['bytes']:,}", body),
+                                 Paragraph(str(t["flow_count"]), body)])
+                story.append(_table(data, [130, 200, 200, 239]))
+            story.append(Spacer(1, 4 * mm))
+        if "traffic_apps" in sections:
+            story.append(Paragraph("Top applications (by bytes)", styles["Heading2"]))
+            if not tr["top_apps"]:
+                story.append(Paragraph("No applications in this period.", styles["Normal"]))
+            else:
+                data = [_head(("Application", "How labelled", "Bytes"))]
+                for a in tr["top_apps"]:
+                    data.append([Paragraph(escape(a["app_label"] or "—"), body),
+                                 Paragraph(escape(a.get("app_source") or "—"), body),
+                                 Paragraph(f"{a['bytes']:,}", body)])
+                story.append(_table(data, [300, 200, 269]))
+            story.append(Spacer(1, 4 * mm))
+        if "traffic_domains" in sections:
+            story.append(Paragraph("Top domains (matched flows only)", styles["Heading2"]))
+            story.append(Paragraph(
+                "Domains only — ranked over flows where a DNS answer or "
+                "TLS SNI matched. Flows with no match show the bare IP "
+                "and are not counted here. Full URLs are never shown: "
+                "once a connection is secure, everything after the "
+                "domain is encrypted.", styles["Normal"]))
+            if not tr["top_domains"]:
+                story.append(Paragraph("No domains matched in this period.", styles["Normal"]))
+            else:
+                data = [_head(("Domain", "Learned via", "Bytes"))]
+                for d in tr["top_domains"]:
+                    data.append([Paragraph(escape(d["domain"] or "—"), body),
+                                 Paragraph(escape(d.get("domain_source") or "—"), body),
+                                 Paragraph(f"{d['bytes']:,}", body)])
+                story.append(_table(data, [300, 200, 269]))
+            story.append(Spacer(1, 4 * mm))
+        if "traffic_unidentified" in sections:
+            story.append(Paragraph(
+                f"Unidentified devices ({len(tr['unidentified'])})", styles["Heading2"]))
+            story.append(Paragraph(
+                "Devices seen in traffic that are not in the inventory. "
+                "Review-first: nothing here was auto-added to the "
+                "inventory.", styles["Normal"]))
+            if not tr["unidentified"]:
+                story.append(Paragraph("No unidentified devices in this period.", styles["Normal"]))
+            else:
+                data = [_head(("IP", "Bytes", "First seen", "Last seen", "Top ports"))]
+                for u in tr["unidentified"]:
+                    data.append([Paragraph(escape(u["ip"]), body),
+                                 Paragraph(f"{u['bytes']:,}", body),
+                                 Paragraph(fmt_dt(_parse_dt(u.get("first_seen"))), body),
+                                 Paragraph(fmt_dt(_parse_dt(u.get("last_seen"))), body),
+                                 Paragraph(", ".join(str(p) for p in u.get("top_ports") or []) or "—", body)])
+                story.append(_table(data, [120, 130, 130, 130, 259]))
+            story.append(Spacer(1, 4 * mm))
+        if "traffic_ioc" in sections:
+            story.append(Paragraph(
+                f"IOC flow matches ({tr['ioc_count']})", styles["Heading2"]))
+            if not tr["ioc_matches"]:
+                story.append(Paragraph("No known-bad addresses seen in traffic in this period.", styles["Normal"]))
+            else:
+                data = [_head(("Finding", "Host", "Severity", "Matched"))]
+                for m in tr["ioc_matches"]:
+                    data.append([Paragraph(escape(m["name"]), body),
+                                 Paragraph(escape(m["host"]), body),
+                                 Paragraph(escape(m["severity"]), body),
+                                 Paragraph(escape(m.get("matched_at") or "—"), body)])
+                story.append(_table(data, [220, 130, 80, 339]))
+            story.append(Spacer(1, 4 * mm))
+
+    # -- Executive "Log ingest" section (1.18.0, §10.2) -------------------
+    # Top 5 external talkers, alert count, owned/external split,
+    # busiest source. A summary — the full top-20 table lives in the
+    # syslog report type. Only renders on executive-tier reports.
+    # 1.30.1 D7: the sources up/down line comes from the roll-up
+    # (ctx["exec_rollup"]["syslog"]) — same sentence block, no extra
+    # paragraph, so the executive 2-page budget is not threatened.
+    if "log_ingest" in sections and ctx.get("syslog_exec") is not None:
+        sx = ctx["syslog_exec"]
+        _rollup_syslog = (ctx.get("exec_rollup") or {}).get("syslog")
+        _sources_line = ""
+        if _rollup_syslog is not None:
+            _sources_line = (
+                f" Sources: {_rollup_syslog['sources_total']} configured — "
+                f"{_rollup_syslog['sources_up']} up, "
+                f"{_rollup_syslog['sources_down']} down, "
+                f"{_rollup_syslog['sources_disabled']} disabled.")
+        story.append(Paragraph("Log ingest", styles["Heading2"]))
+        own = sx.get("ownership") or {}
+        if not sx.get("total"):
+            story.append(Paragraph(
+                "No logs were ingested in this period — either no syslog "
+                "sources are configured, or nothing sent logs."
+                + _sources_line,
+                styles["Normal"]))
+        else:
+            story.append(Paragraph(
+                f"{sx['total']:,} log messages ingested. "
+                f"Owned (yours): {own.get('owned', 0):,} | "
+                f"External: {own.get('external', 0):,} | "
+                f"Unclassified: {own.get('unknown', 0):,}. "
+                f"{sx['alert_count']} alert(s) fired. "
+                + (f"Busiest source: {sx['busiest_source']} "
+                   f"({sx['busiest_count']:,} messages)."
+                   if sx.get("busiest_source") else "")
+                + _sources_line,
+                styles["Normal"]))
+            if sx.get("top_external"):
+                data = [_head(("External talker", "Messages"))]
+                for t in sx["top_external"]:
+                    data.append([Paragraph(escape(t["src_ip"]), body),
+                                 Paragraph(str(t["count"]), body)])
+                story.append(_table(data, [400, 369]))
+        story.append(Spacer(1, 4 * mm))
+
+    # -- Executive roll-up (1.30.1 D7) ------------------------------------
+    # One compact counts block per engine family, on the executive
+    # report type at the executive tier only (ctx["exec_rollup"] is
+    # set only there). Each block is a heading + one paragraph (flow
+    # adds one small top-talkers table, max 5 rows) so the roll-up
+    # stays within the executive 1–2 page budget — the budget is a
+    # design budget, not enforced in code; these blocks are kept
+    # tight rather than detailed. Counts and plain words only: no
+    # CVE ids, no version strings, no config text. Flow top talkers
+    # carry IPs, like the log_ingest top-external table above.
+    if ctx.get("exec_rollup") is not None:
+        rollup = ctx["exec_rollup"]
+        if "config_drift_summary" in sections:
+            dr = rollup["drift"]
+            obs = dr["open_by_severity"]
+            story.append(Paragraph("Config drift", styles["Heading2"]))
+            if not dr["open_count"]:
+                story.append(Paragraph(
+                    "No open config drift — every recorded config "
+                    "change is approved or dismissed.",
+                    styles["Normal"]))
+            else:
+                story.append(Paragraph(
+                    f"{dr['open_count']} open drift finding(s) across "
+                    f"{dr['devices_with_open']} device(s). "
+                    f"Critical: {obs.get('critical', 0)} | "
+                    f"High: {obs.get('high', 0)} | "
+                    f"Medium: {obs.get('medium', 0)} | "
+                    f"Low: {obs.get('low', 0)} | "
+                    f"Info: {obs.get('info', 0)}.",
+                    styles["Normal"]))
+            story.append(Spacer(1, 4 * mm))
+        if "patch_summary" in sections:
+            pc = rollup["patch"]
+            counts = pc["counts"]
+            story.append(Paragraph("Patch status", styles["Heading2"]))
+            story.append(Paragraph(
+                f"Devices judged: {pc['devices_total']} | "
+                f"Up to date: {counts.get('ok', 0)} | "
+                f"Vulnerable: {counts.get('vulnerable', 0)} | "
+                f"Vulnerable (known exploited): "
+                f"{counts.get('vulnerable-kev', 0)} | "
+                f"Could not be judged: {counts.get('unknown', 0)} | "
+                f"Not covered: {counts.get('not-covered', 0)}.",
+                styles["Normal"]))
+            story.append(Spacer(1, 4 * mm))
+        if "flow_summary" in sections:
+            fl = rollup["flow"]
+            story.append(Paragraph("Network flows", styles["Heading2"]))
+            if not fl["records"]:
+                story.append(Paragraph(
+                    "No flow records in this period — either the "
+                    "listener is not running, or no exporter is "
+                    "sending flows.",
+                    styles["Normal"]))
+            else:
+                story.append(Paragraph(
+                    f"{fl['records']:,} flow records from "
+                    f"{fl['exporters']} exporter(s), "
+                    f"{fl['total_bytes']:,} bytes in total.",
+                    styles["Normal"]))
+                data = [_head(("Top talker", "Records", "Bytes"))]
+                for t in fl["top_talkers"]:
+                    data.append([Paragraph(escape(t["src_ip"]), body),
+                                 Paragraph(str(t["records"]), body),
+                                 Paragraph(f"{t['bytes']:,}", body)])
+                story.append(_table(data, [400, 169, 200]))
+            story.append(Spacer(1, 4 * mm))
+
+    # -- Patch detail sections (1.28.0, brief §9) ------------------------
+    # Senior/junior only: the executive tier never resolves these
+    # sections (_resolve_sections) and the context rows are emptied
+    # at executive tier anyway. Per-device rows (device, product,
+    # version, state, top CVE, fixed-in, source), the
+    # not-covered/unknown section, and the per-CVE appendix.
+    if ctx.get("patch") is not None:
+        patch = ctx["patch"]
+        if "patch_devices" in sections:
+            story.append(Paragraph(
+                f"Patch status by device ({len(patch['rows'])})",
+                styles["Heading2"]))
+            if not patch["rows"]:
+                story.append(Paragraph(
+                    "No version signals collected — run an SSH/WMI scan "
+                    "so devices can be judged, or check the nightly "
+                    "advisory refresh.",
+                    styles["Normal"]))
+            else:
+                data = [_head(("Device", "Product", "Version", "State",
+                               "Top CVE", "Fixed in", "Source"))]
+                for r in patch["rows"]:
+                    data.append([Paragraph(escape(r["device"]), body),
+                                 Paragraph(escape(r["product"]), body),
+                                 Paragraph(escape(r["version"]), body),
+                                 Paragraph(escape(r["state"]), body),
+                                 Paragraph(escape(r["top_cve"] or "—"), body),
+                                 Paragraph(escape(r["fixed_in"] or "—"), body),
+                                 Paragraph(escape(r["source"] or "—"), body)])
+                story.append(_table(
+                    data, [170, 110, 100, 95, 110, 85, 99]))
+            story.append(Spacer(1, 4 * mm))
+        if "patch_unknown" in sections:
+            story.append(Paragraph(
+                f"Not covered / could not be judged "
+                f"({len(patch['unknown_rows'])})",
+                styles["Heading2"]))
+            if not patch["unknown_rows"]:
+                story.append(Paragraph(
+                    "Every device was judged — nothing is unjudged or "
+                    "outside the patch map.",
+                    styles["Normal"]))
+            else:
+                data = [_head(("Device", "State", "Why"))]
+                for r in patch["unknown_rows"]:
+                    data.append([Paragraph(
+                                     escape(f"{r['hostname'] or r['ip']} ({r['ip']})"), body),
+                                 Paragraph(escape(r["state"]), body),
+                                 Paragraph(escape(r["reason"] or "—"), body)])
+                story.append(_table(data, [220, 110, 439]))
+            story.append(Spacer(1, 4 * mm))
+        if "patch_cves" in sections:
+            story.append(Paragraph(
+                f"Vulnerabilities by CVE ({len(patch['cves'])})",
+                styles["Heading2"]))
+            if not patch["cves"]:
+                story.append(Paragraph(
+                    "No CVEs matched any judged version in this report.",
+                    styles["Normal"]))
+            else:
+                data = [_head(("CVE", "CVSS", "Band", "KEV",
+                               "Fixed in", "Devices"))]
+                for c in patch["cves"]:
+                    data.append([Paragraph(escape(c["id"]), body),
+                                 Paragraph(str(c["cvss"]) if c.get("cvss") is not None else "—", body),
+                                 Paragraph(escape(c.get("band") or "—"), body),
+                                 Paragraph("yes" if c.get("kev") else "no", body),
+                                 Paragraph(escape(c.get("fixed_in") or "—"), body),
+                                 Paragraph(escape(", ".join(c["devices"])), body)])
+                story.append(_table(data, [130, 55, 80, 45, 110, 349]))
+            story.append(Spacer(1, 4 * mm))
+
+    # -- Config drift findings (1.29.0, brief §11) ----------------------
+    # Per-finding rows (device, severity, status, summary, first/last
+    # seen). Summaries only — no raw config text, no secrets. The
+    # section is dropped at executive tier by _resolve_sections, so
+    # a printed executive copy carries counts only.
+    if ctx.get("drift") is not None:
+        drift = ctx["drift"]
+        if "config_drift_devices" in sections:
+            story.append(Paragraph(
+                f"Config drift findings ({len(drift['rows'])})",
+                styles["Heading2"]))
+            if not drift["rows"]:
+                story.append(Paragraph(
+                    "No drift in this range — every collected config "
+                    "matches its approved baseline.",
+                    styles["Normal"]))
+            else:
+                data = [_head(("Device", "Severity", "Status", "Summary",
+                               "First seen", "Last seen"))]
+                for r in drift["rows"]:
+                    data.append([Paragraph(escape(r["device"]), body),
+                                 Paragraph(escape(r["severity"]), body),
+                                 Paragraph(escape(r["status"]), body),
+                                 Paragraph(escape(r["summary"] or "—"), body),
+                                 Paragraph(escape((r["first_seen"] or "")[:10] or "—"), body),
+                                 Paragraph(escape((r["last_seen"] or "")[:10] or "—"), body)])
+                story.append(_table(
+                    data, [150, 70, 70, 249, 65, 65]))
+            story.append(Spacer(1, 4 * mm))
+
     # -- Recommendations -------------------------------------------------------
     if "recommendations" in sections:
         story.append(Paragraph("Recommended next steps", styles["Heading2"]))
@@ -3580,6 +5258,11 @@ def _csv(path, ctx):
             w.writerow(["verification",
                         "; ".join(arp["verification"])
                         if arp["verification"] else "no ARP sources in scope"])
+        # 1.28.0 patch tracking: the same "data as of" line as the PDF
+        # (newest advisory fetched_at) so a CSV reader can tell how
+        # fresh the data is.
+        if ctx.get("patch") is not None:
+            w.writerow(["data_as_of", ctx["patch"]["as_of_text"]])
         w.writerow([])
 
         def _engine_block():
@@ -3741,6 +5424,14 @@ def _csv(path, ctx):
             for sev in SEVERITIES:
                 w.writerow([f"findings_{sev}", ctx["sev_counts"][sev],
                             SEV_COLOUR_WORDS[sev]])
+            # 1.23.0 executive: known-bad addresses, with the top IOC
+            # findings in plain language.
+            w.writerow(["known_bad_addresses", ctx["ioc_known_bad"]])
+            w.writerow(["known_bad_critical",
+                        ctx["ioc_known_bad_critical"]])
+            for fnd in ctx.get("ioc_top") or []:
+                w.writerow(["known_bad_top", fnd["name"], fnd["host"],
+                            _strip_cve(fnd["plain_summary"] or fnd["name"])])
             w.writerow(["port_changes_opened", ctx["changes_opened"]])
             w.writerow(["port_changes_closed", ctx["changes_closed"]])
             w.writerow([])
@@ -3756,8 +5447,344 @@ def _csv(path, ctx):
             if "changes" in sections:
                 w.writerow(["What changed since last time", ctx["prev_note"]])
                 w.writerow([])
+            if "log_ingest" in sections and ctx.get("syslog_exec") is not None:
+                sx = ctx["syslog_exec"]
+                w.writerow(["Log ingest"])
+                w.writerow(["total_messages", sx.get("total", 0)])
+                # 1.30.1 D7: sources up/down from the roll-up (same
+                # values as the PDF "Sources:" line above).
+                _rollup_syslog = (ctx.get("exec_rollup") or {}).get("syslog")
+                if _rollup_syslog is not None:
+                    for _k in ("sources_total", "sources_up",
+                               "sources_down", "sources_disabled"):
+                        w.writerow([f"log_ingest_{_k}",
+                                    _rollup_syslog.get(_k, 0)])
+                own = sx.get("ownership") or {}
+                for cls in ("owned", "external", "unknown", "blocked"):
+                    w.writerow([f"log_ingest_{cls}", own.get(cls, 0)])
+                w.writerow(["log_ingest_alerts", sx.get("alert_count", 0)])
+                w.writerow(["log_ingest_busiest_source",
+                           sx.get("busiest_source") or "—",
+                           sx.get("busiest_count", 0)])
+                tw = csv.DictWriter(f, fieldnames=["src_ip", "count"])
+                tw.writeheader()
+                for t in sx.get("top_external") or []:
+                    tw.writerow({"src_ip": t["src_ip"], "count": t["count"]})
+                w.writerow([])
+            # 1.30.1 D7: executive roll-up — one compact counts block
+            # per engine family. Same values as the PDF blocks above;
+            # counts only, no CVE ids, no version strings, no config
+            # text. Flow top talkers carry IPs, like log_ingest above.
+            rollup = ctx.get("exec_rollup")
+            if rollup is not None:
+                if "config_drift_summary" in sections:
+                    dr = rollup["drift"]
+                    w.writerow(["Config drift"])
+                    w.writerow(["drift_open", dr["open_count"]])
+                    for sev in SEVERITIES:
+                        w.writerow([f"drift_open_{sev}",
+                                    dr["open_by_severity"].get(sev, 0)])
+                    w.writerow(["drift_devices_with_open",
+                                dr["devices_with_open"]])
+                    w.writerow([])
+                if "patch_summary" in sections:
+                    pc = rollup["patch"]
+                    counts = pc["counts"]
+                    w.writerow(["Patch status"])
+                    w.writerow(["patch_devices_total",
+                                pc["devices_total"]])
+                    for state in ("ok", "vulnerable", "vulnerable-kev",
+                                  "unknown", "not-covered"):
+                        w.writerow([f"patch_devices_{state}",
+                                    counts.get(state, 0)])
+                    w.writerow([])
+                if "flow_summary" in sections:
+                    fl = rollup["flow"]
+                    w.writerow(["Network flows"])
+                    w.writerow(["flow_records", fl["records"]])
+                    w.writerow(["flow_bytes", fl["total_bytes"]])
+                    w.writerow(["flow_exporters", fl["exporters"]])
+                    fw = csv.DictWriter(f, fieldnames=["src_ip", "records",
+                                                       "bytes"])
+                    fw.writeheader()
+                    for t in fl.get("top_talkers") or []:
+                        fw.writerow({"src_ip": t["src_ip"],
+                                     "records": t["records"],
+                                     "bytes": t["bytes"]})
+                    w.writerow([])
+                # 1.30.5 NetFlow: the executive one-liner's values.
+                _tr = rollup.get("traffic") or {}
+                w.writerow(["traffic_busiest_device",
+                            _tr.get("busiest_device") or "—"])
+                w.writerow(["traffic_busiest_gb", _tr.get("busiest_gb", 0)])
+                w.writerow(["traffic_top_application",
+                            _tr.get("top_application") or "—"])
+                w.writerow(["traffic_ioc_flow_matches",
+                            _tr.get("ioc_flow_matches", 0)])
+                w.writerow(["traffic_ioc_flow_critical",
+                            _tr.get("ioc_flow_critical", 0)])
+                w.writerow([])
             for _ck in ("chart_severity", "chart_posture", "chart_changes"):
                 _chart_block(_ck)
+            if "recommendations" in sections:
+                w.writerow(["Recommendations"])
+                for i, rec in enumerate(ctx["recommendations"], 1):
+                    w.writerow([i, rec])
+            return
+
+        if report_type == "patch":
+            # 1.28.0 (brief §9): summary counts + "Data as of", then
+            # per-device rows, not-covered/unknown rows and the
+            # per-CVE appendix. Executive tier: summary key/values +
+            # attention lines only — zero IPs, zero version strings,
+            # zero CVE ids (the context rows are emptied at executive
+            # tier; the tier check here is defence in depth).
+            from .patch import patch_attention_lines
+
+            patch = ctx.get("patch") or {}
+            counts = patch.get("counts") or {}
+            w.writerow(["Summary"])
+            w.writerow(["devices_judged", patch.get("devices_total", 0)])
+            for state in ("ok", "vulnerable", "vulnerable-kev",
+                          "unknown", "not-covered"):
+                w.writerow([f"devices_{state}", counts.get(state, 0)])
+            w.writerow(["products_checked",
+                        ", ".join(patch.get("products_covered") or [])])
+            w.writerow([])
+            if ctx["tier"] == "executive":
+                w.writerow(["What needs attention"])
+                for line in patch_attention_lines(patch):
+                    w.writerow([line])
+                w.writerow([])
+            else:
+                if "patch_devices" in sections:
+                    w.writerow(["Patch status by device"])
+                    dw = csv.DictWriter(f, fieldnames=[
+                        "device", "ip", "hostname", "product", "version",
+                        "state", "top_cve", "fixed_in", "source"])
+                    dw.writeheader()
+                    for r in patch.get("rows") or []:
+                        dw.writerow({"device": r["device"], "ip": r["ip"],
+                                     "hostname": r["hostname"],
+                                     "product": r["product"],
+                                     "version": r["version"],
+                                     "state": r["state"],
+                                     "top_cve": r.get("top_cve") or "",
+                                     "fixed_in": r.get("fixed_in") or "",
+                                     "source": r.get("source") or ""})
+                    w.writerow([])
+                if "patch_unknown" in sections:
+                    w.writerow(["Not covered / could not be judged"])
+                    uw = csv.DictWriter(f, fieldnames=[
+                        "ip", "hostname", "state", "reason"])
+                    uw.writeheader()
+                    for r in patch.get("unknown_rows") or []:
+                        uw.writerow({"ip": r["ip"],
+                                     "hostname": r["hostname"],
+                                     "state": r["state"],
+                                     "reason": r.get("reason") or ""})
+                    w.writerow([])
+                if "patch_cves" in sections:
+                    w.writerow(["Vulnerabilities by CVE"])
+                    cw = csv.DictWriter(f, fieldnames=[
+                        "cve", "cvss", "band", "kev", "fixed_in",
+                        "devices"])
+                    cw.writeheader()
+                    for c in patch.get("cves") or []:
+                        cw.writerow({"cve": c["id"],
+                                     "cvss": c.get("cvss") if c.get("cvss") is not None else "",
+                                     "band": c.get("band") or "",
+                                     "kev": "yes" if c.get("kev") else "no",
+                                     "fixed_in": c.get("fixed_in") or "",
+                                     "devices": ", ".join(c["devices"])})
+                    w.writerow([])
+            if "recommendations" in sections:
+                w.writerow(["Recommendations"])
+                for i, rec in enumerate(ctx["recommendations"], 1):
+                    w.writerow([i, rec])
+            return
+
+        if report_type == "config_drift":
+            # 1.29.0 (brief §11): summary counts, then one row per
+            # drift finding (device, severity, status, summary,
+            # first/last seen). Summaries only — no raw config text,
+            # no secrets. Executive tier: summary key/values +
+            # attention lines only — the detail rows are emptied at
+            # executive tier (defence in depth: the tier check here).
+            drift = ctx.get("drift") or {}
+            counts = drift.get("counts") or {}
+            w.writerow(["Summary"])
+            w.writerow(["devices_with_stored_config",
+                        drift.get("devices_checked", 0)])
+            w.writerow(["drift_findings", drift.get("total", 0)])
+            w.writerow(["open_findings", drift.get("open_count", 0)])
+            for sev in ("critical", "high", "medium", "low", "info"):
+                w.writerow([f"findings_{sev}", counts.get(sev, 0)])
+            w.writerow([])
+            if ctx["tier"] != "executive":
+                if "config_drift_devices" in sections:
+                    w.writerow(["Config drift findings"])
+                    dw = csv.DictWriter(f, fieldnames=[
+                        "device", "ip", "severity", "status", "summary",
+                        "first_seen", "last_seen"])
+                    dw.writeheader()
+                    for r in drift.get("rows") or []:
+                        dw.writerow({"device": r["device"], "ip": r["ip"],
+                                     "severity": r["severity"],
+                                     "status": r["status"],
+                                     "summary": r.get("summary") or "",
+                                     "first_seen": r.get("first_seen") or "",
+                                     "last_seen": r.get("last_seen") or ""})
+                    w.writerow([])
+            if "recommendations" in sections:
+                w.writerow(["Recommendations"])
+                for i, rec in enumerate(ctx["recommendations"], 1):
+                    w.writerow([i, rec])
+            return
+
+        if report_type == "syslog":
+            # 1.18.0 (§10.1): summary key/values, top talkers (top 20
+            # with ASN + device), rate series (hour, count), rule
+            # hits, alerts in range, reviews pending. No raw log
+            # lines ever appear in a report (§10.3).
+            syslog = ctx.get("syslog") or {}
+            if syslog.get("empty_state"):
+                w.writerow([syslog["empty_state"]])
+                return
+            w.writerow(["Summary"])
+            w.writerow(["total_messages", syslog.get("total", 0)])
+            own = syslog.get("ownership") or {}
+            for cls in ("owned", "external", "unknown", "blocked"):
+                w.writerow([cls, own.get(cls, 0)])
+            w.writerow(["sources", len(syslog.get("sources") or [])])
+            w.writerow(["alerts_in_range", len(syslog.get("alerts") or [])])
+            w.writerow(["reviews_pending", len(syslog.get("reviews_pending") or [])])
+            w.writerow([])
+            w.writerow(["Top talkers"])
+            tw = csv.DictWriter(f, fieldnames=[
+                "src_ip", "ownership", "device_hostname", "asn",
+                "asn_org", "count"])
+            tw.writeheader()
+            for t in syslog.get("top_talkers") or []:
+                tw.writerow({"src_ip": t["src_ip"],
+                             "ownership": t["ownership"],
+                             "device_hostname": t.get("device_hostname") or "",
+                             "asn": t.get("asn") or "",
+                             "asn_org": t.get("asn_org") or "",
+                             "count": t["count"]})
+            w.writerow([])
+            w.writerow(["Messages per hour"])
+            hw = csv.DictWriter(f, fieldnames=["hour", "count"])
+            hw.writeheader()
+            for point in syslog.get("series") or []:
+                hw.writerow({"hour": point["hour"].isoformat()
+                             if hasattr(point["hour"], "isoformat")
+                             else point["hour"],
+                             "count": point["count"]})
+            w.writerow([])
+            w.writerow(["Rule hits"])
+            aw = csv.DictWriter(f, fieldnames=["action", "count"])
+            aw.writeheader()
+            for a in syslog.get("actions") or []:
+                aw.writerow({"action": a["action"] or "", "count": a["count"]})
+            w.writerow([])
+            w.writerow(["Alerts in range"])
+            alw = csv.DictWriter(f, fieldnames=[
+                "kind", "src_ip", "threshold", "observed", "status",
+                "started_at"])
+            alw.writeheader()
+            for a in syslog.get("alerts") or []:
+                alw.writerow({"kind": a["kind"],
+                              "src_ip": a.get("src_ip") or "",
+                              "threshold": a.get("threshold") or "",
+                              "observed": a.get("observed") or 0,
+                              "status": a.get("status") or "",
+                              "started_at": a["started_at"].isoformat()
+                              if hasattr(a.get("started_at"), "isoformat")
+                              else a.get("started_at")})
+            w.writerow([])
+            w.writerow(["Reviews pending"])
+            rw = csv.DictWriter(f, fieldnames=["kind", "src_ip", "created_at"])
+            rw.writeheader()
+            for r in syslog.get("reviews_pending") or []:
+                rw.writerow({"kind": r["kind"], "src_ip": r["src_ip"],
+                             "created_at": r["created_at"].isoformat()
+                             if hasattr(r.get("created_at"), "isoformat")
+                             else r.get("created_at")})
+            return
+
+        if report_type == "traffic":
+            # 1.30.5 (§7): summary key/values, top talkers (top 10
+            # by bytes, with device), top apps (with the
+            # guess/observed label), top domains (matched flows
+            # only), unidentified devices, IOC flow matches. No raw
+            # flow records ever appear in a report — rollups only.
+            tr = ctx.get("traffic") or {}
+            if tr.get("empty_state"):
+                w.writerow([tr["empty_state"]])
+                return
+            w.writerow(["Summary"])
+            w.writerow(["total_bytes", tr.get("total_bytes", 0)])
+            w.writerow(["total_packets", tr.get("total_packets", 0)])
+            w.writerow(["total_flows", tr.get("total_flows", 0)])
+            w.writerow(["rollup_rows", tr.get("rollup_rows", 0)])
+            w.writerow(["unknown_app_bytes", tr.get("unknown_app_bytes", 0)])
+            w.writerow([])
+            if "traffic_talkers" in sections:
+                w.writerow(["Top talkers"])
+                tw = csv.DictWriter(f, fieldnames=[
+                    "src_ip", "device_id", "device_name", "bytes",
+                    "flow_count"])
+                tw.writeheader()
+                for t in tr.get("top_talkers") or []:
+                    tw.writerow({"src_ip": t["src_ip"],
+                                 "device_id": t.get("device_id") or "",
+                                 "device_name": t.get("device_name") or "",
+                                 "bytes": t["bytes"],
+                                 "flow_count": t["flow_count"]})
+                w.writerow([])
+            if "traffic_apps" in sections:
+                w.writerow(["Top applications"])
+                aw = csv.DictWriter(f, fieldnames=[
+                    "app_label", "app_source", "bytes"])
+                aw.writeheader()
+                for a in tr.get("top_apps") or []:
+                    aw.writerow({"app_label": a["app_label"],
+                                 "app_source": a.get("app_source") or "",
+                                 "bytes": a["bytes"]})
+                w.writerow([])
+            if "traffic_domains" in sections:
+                w.writerow(["Top domains (matched flows only)"])
+                dw = csv.DictWriter(f, fieldnames=[
+                    "domain", "domain_source", "bytes"])
+                dw.writeheader()
+                for d in tr.get("top_domains") or []:
+                    dw.writerow({"domain": d["domain"],
+                                 "domain_source": d.get("domain_source") or "",
+                                 "bytes": d["bytes"]})
+                w.writerow([])
+            if "traffic_unidentified" in sections:
+                w.writerow(["Unidentified devices"])
+                uw = csv.DictWriter(f, fieldnames=[
+                    "ip", "bytes", "first_seen", "last_seen", "top_ports"])
+                uw.writeheader()
+                for u in tr.get("unidentified") or []:
+                    uw.writerow({"ip": u["ip"], "bytes": u["bytes"],
+                                 "first_seen": u.get("first_seen") or "",
+                                 "last_seen": u.get("last_seen") or "",
+                                 "top_ports": ",".join(
+                                     str(p) for p in u.get("top_ports") or [])})
+                w.writerow([])
+            if "traffic_ioc" in sections:
+                w.writerow(["IOC flow matches"])
+                iw = csv.DictWriter(f, fieldnames=[
+                    "name", "host", "severity", "matched_at"])
+                iw.writeheader()
+                for m in tr.get("ioc_matches") or []:
+                    iw.writerow({"name": m["name"], "host": m["host"],
+                                 "severity": m["severity"],
+                                 "matched_at": m.get("matched_at") or ""})
+                w.writerow([])
             if "recommendations" in sections:
                 w.writerow(["Recommendations"])
                 for i, rec in enumerate(ctx["recommendations"], 1):
@@ -4006,6 +6033,127 @@ def _csv(path, ctx):
                 for _ck in ("chart_arp_sources", "chart_runs"):
                     _chart_block(_ck)
             _arp_recs()
+            return
+
+        # Deep Discovery reports (1.27.0): one block per type, same
+        # data as the PDF — the two formats never disagree.
+        if ctx.get("discovery") is not None:
+            disc = ctx["discovery"]
+            rtype = ctx["report_type"]
+            if rtype == "topology":
+                if "topology_summary" in sections:
+                    w.writerow([])
+                    w.writerow(["Topology summary"])
+                    for label, value in (
+                            ("devices", disc["device_count"]),
+                            ("interfaces", disc["interface_count"]),
+                            ("routes", disc["route_count"]),
+                            ("confirmed_edges", disc["confirmed_edges"]),
+                            ("inferred_edges", disc["inferred_edges"]),
+                            ("observed_edges", disc["observed_edges"])):
+                        w.writerow([label, value])
+                    w.writerow(["vlans", ", ".join(str(v) for v in disc["vlans"])])
+                    w.writerow(["subnets", ", ".join(disc["subnets"])])
+                if "topology_neighbours" in sections:
+                    w.writerow([])
+                    w.writerow(["Neighbours"])
+                    nw = csv.DictWriter(f, fieldnames=[
+                        "device", "neighbour", "protocol", "local_port",
+                        "remote_port", "link_type", "source"])
+                    nw.writeheader()
+                    nw.writerows(disc["neighbours"])
+            elif rtype == "device-detail":
+                if "device_detail" in sections:
+                    d = disc["device"]
+                    w.writerow([])
+                    w.writerow(["Device"])
+                    for k in ("ip", "hostname", "mac", "os", "vendor",
+                              "status", "correlation_status", "sysdescr",
+                              "wmi_os", "wmi_hostname"):
+                        w.writerow([k, d.get(k) or ""])
+                    w.writerow([])
+                    w.writerow(["Interfaces"])
+                    iw = csv.DictWriter(f, fieldnames=[
+                        "name", "description", "mac", "ips", "speed",
+                        "status", "vlan", "poe"])
+                    iw.writeheader()
+                    iw.writerows(disc["interfaces"])
+                    w.writerow([])
+                    w.writerow(["Routes"])
+                    rw = csv.DictWriter(f, fieldnames=[
+                        "destination", "netmask", "gateway", "interface",
+                        "protocol"])
+                    rw.writeheader()
+                    rw.writerows(disc["routes"])
+            elif rtype == "change":
+                if "discovery_changes" in sections:
+                    w.writerow([])
+                    w.writerow(["Changes"])
+                    cw = csv.DictWriter(f, fieldnames=[
+                        "at", "device", "type", "description", "old", "new",
+                        "severity", "acknowledged"])
+                    cw.writeheader()
+                    cw.writerows(disc["changes"])
+            elif rtype == "correlation":
+                if "correlation_conflicts" in sections:
+                    w.writerow([])
+                    w.writerow(["Correlation conflicts"])
+                    cw = csv.DictWriter(f, fieldnames=[
+                        "device", "type", "field", "values", "sources",
+                        "severity", "status", "at"])
+                    cw.writeheader()
+                    for c in disc["conflicts"]:
+                        cw.writerow({
+                            "device": c["device"], "type": c["type"],
+                            "field": c["field"],
+                            "values": "; ".join(
+                                f"{k}={v}" for k, v in
+                                (c["values"] or {}).items()),
+                            "sources": ", ".join(c["sources"]),
+                            "severity": c["severity"], "status": c["status"],
+                            "at": c["at"]})
+                    w.writerow([])
+                    w.writerow(["Provenance coverage"])
+                    for k, v in disc["provenance_coverage"].items():
+                        w.writerow([k, v])
+            elif rtype == "firewall-rules":
+                if "firewall_rules" in sections:
+                    w.writerow([])
+                    w.writerow(["Firewall rules"])
+                    rw = csv.DictWriter(f, fieldnames=[
+                        "order", "device", "source", "destination",
+                        "service", "port", "action", "enabled", "log",
+                        "hits", "flags"])
+                    rw.writeheader()
+                    rw.writerows(disc["rules"])
+            elif rtype == "firewall-nat":
+                if "firewall_nat" in sections:
+                    w.writerow([])
+                    w.writerow(["NAT rules"])
+                    nw = csv.DictWriter(f, fieldnames=[
+                        "device", "kind", "source", "destination",
+                        "translated", "port", "enabled", "matching_rule"])
+                    nw.writeheader()
+                    nw.writerows(disc["nat"])
+            elif rtype == "firewall-security":
+                w.writerow([])
+                w.writerow(["Firewall security summary"])
+                for label, value in (
+                        ("rules", disc["rule_count"]),
+                        ("any_any_rules", disc["any_any_count"]),
+                        ("wan_management", disc["wan_mgmt_count"]),
+                        ("unused_rules", disc["unused_count"]),
+                        ("shadowed_rules", disc["shadowed_count"]),
+                        ("nat_rules", disc["nat_count"]),
+                        ("nat_no_rule", disc["nat_no_rule_count"]),
+                        ("vpn_down", disc["vpn_down_count"]),
+                        ("vpn_total", disc["vpn_total"])):
+                    w.writerow([label, value])
+            if "recommendations" in sections:
+                w.writerow([])
+                w.writerow(["Recommendations"])
+                for i, rec in enumerate(ctx["recommendations"], 1):
+                    w.writerow([i, rec])
             return
 
         # inventory / scan (default): devices, then ports/services when

@@ -36,12 +36,14 @@ def _db():
     return SessionLocal()
 
 
-def _seed_scan(status=ScanStatus.COMPLETED, days_ago=0, archived=False):
+def _seed_scan(status=ScanStatus.COMPLETED, days_ago=0, archived=False,
+               created_by=None):
     s = _db()
     row = Scan(scan_type="standard", targets=["192.168.1.1"], status=status,
                created_at=datetime.utcnow() - timedelta(days=days_ago),
                archived=archived,
-               archived_at=datetime.utcnow() if archived else None)
+               archived_at=datetime.utcnow() if archived else None,
+               created_by=created_by)
     s.add(row)
     s.commit()
     s.refresh(row)
@@ -594,7 +596,13 @@ def test_junior_forbidden_on_archive_delete_purge(client, auth_headers):
 
 def test_purge_is_manager_only_senior_gets_403(client, auth_headers):
     na = _make_user_headers(client, auth_headers, "netadmin", "senior")
-    scan = _seed_scan()
+    # 1.21.0: the scan must be owned by the senior (a NULL-created_by
+    # row is superadmin-only, so the senior could not archive it).
+    import uuid
+    r = client.get("/api/v1/users?limit=500", headers=auth_headers)
+    senior_id = uuid.UUID([u for u in r.json()
+                           if u["username"] == "netadmin"][0]["id"])
+    scan = _seed_scan(created_by=senior_id)
     # Senior CAN archive/delete...
     assert client.post(f"/api/v1/scans/{scan}/archive", headers=na).status_code == 200
     # ...but purge is ADMIN only.

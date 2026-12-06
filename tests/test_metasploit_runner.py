@@ -8,7 +8,7 @@ sessions), nmap with a fake script that writes a canned XML file
 (same pattern as tests/test_pentest_backend.py). What SQLite cannot
 prove (only live Postgres / a real msfrpc daemon can): the 0004 DDL
 against real Postgres (covered in test_pentest_backend.py) and a
-real msfconsole run — those are the deploy worker's live passes.
+real msfconsole run — those are the operator's live passes.
 """
 import uuid
 from pathlib import Path

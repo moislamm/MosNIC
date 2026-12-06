@@ -290,14 +290,40 @@ step "rebuild"
 # `docker compose up -d --build upgrader` AFTER the operation
 # finishes. Build the app images explicitly, then start the stack
 # without rebuilding anything else.
-docker compose build backend worker nmap-scanner scheduler frontend \
-    || fail "docker compose build failed"
+# 1.19.1: capture the build output. The 1.19.0 deploy failed at this
+# step with the bare "docker compose build failed" and the upgrader
+# discards the build output, so the exact failing step was unknowable.
+# The full output goes to snapshots/operations/build-<op>.log (kept on
+# the server for diagnosis) and the last 30 lines are logged into the
+# operation log via log() so they survive in the op record too.
+BUILD_LOG="${SNAPSHOTS_DIR}/operations/build-${OPERATION_ID}.log"
+# 2026-12-05 (1.29.0 attempt): build the shared mosnic-worker image
+# FIRST, alone. worker and scheduler share the image tag
+# mosnic-worker:1.0; building them in one parallel `docker compose
+# build` races on the tag — the 1.29.0 attempt died at the very end
+# with 'failed to create an image docker.io/library/mosnic-worker:1.0
+# ... after deleting the existing one: AlreadyExists' even though
+# both builds had succeeded. Serializing the worker build removes
+# the race; scheduler then reuses the just-built image from cache.
+if ! docker compose build worker >"${BUILD_LOG}" 2>&1; then
+    fix_owner "${BUILD_LOG}"
+    log "    worker build failed — last 30 lines of ${BUILD_LOG}:"
+    tail -30 "${BUILD_LOG}" | while IFS= read -r _line; do log "    ${_line}"; done
+    fail "docker compose build worker failed (full output: ${BUILD_LOG})"
+fi
+if ! docker compose build backend nmap-scanner scheduler frontend mosnic-syslog >>"${BUILD_LOG}" 2>&1; then
+    fix_owner "${BUILD_LOG}"
+    log "    build failed — last 30 lines of ${BUILD_LOG}:"
+    tail -30 "${BUILD_LOG}" | while IFS= read -r _line; do log "    ${_line}"; done
+    fail "docker compose build failed (full output: ${BUILD_LOG})"
+fi
+fix_owner "${BUILD_LOG}"
 # Start the stack WITHOUT managing the upgrader service (Pass 2,
 # 2026-11-28 — found live, the deeper half of the self-recreate
 # flaw): a plain `docker compose up -d` compares every service's
 # resolved config, and the upgrader's bind mount `./:/project`
 # resolves to `/project` from inside its own container but to
-# `/home/mosnic/Downloads/nnic` from the host — the two views
+# `$HOME/Downloads/nnic` from the host — the two views
 # always disagree, so `up` recreates the upgrader container even
 # when its image is unchanged (proven by differing
 # com.docker.compose.config-hash labels on the old/new containers,
@@ -313,7 +339,7 @@ docker compose build backend worker nmap-scanner scheduler frontend \
 # `up -d` fails. The restart_nginx step below runs after the backend
 # is up and brings nginx up — `docker compose restart` starts a
 # stopped container, so this also covers a stopped nginx.
-docker compose up -d postgres redis backend worker nmap-scanner scheduler frontend zap metasploit \
+docker compose up -d postgres redis backend worker nmap-scanner scheduler frontend zap metasploit mosnic-syslog \
     || fail "docker compose up -d failed"
 
 # 6. Database migrations -----------------------------------------------------------

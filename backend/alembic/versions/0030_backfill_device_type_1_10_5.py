@@ -35,7 +35,7 @@ Rule order (same as the classifier — most-specific first):
   8. unknown (left NULL).
 
 NOTE on revision numbers: the Master Scan design brief
-(~/workspace/master-scan-brief.md) also planned a migration 0030.
+(the design notes/master-scan-brief.md) also planned a migration 0030.
 This fix takes 0030; Master Scan's migration shifts to 0031 —
 recorded in the project notes.
 

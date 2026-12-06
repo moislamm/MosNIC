@@ -8,6 +8,10 @@ Endpoints (see UPGRADER_CONTRACT.md for the full contract):
     POST /msf-update              — superadmin JWT, async, 202
                                    (Metasploit image update — see
                                    UPGRADER_CONTRACT.md §12)
+    POST /syslog/reload            — superadmin JWT, async, 202
+                                   (Syslog receiver config reload —
+                                   validate with rsyslogd -N1 and
+                                   restart only mosnic-syslog, 1.18.0)
     GET  /status/{operation_id}   — superadmin JWT
     GET  /snapshots               — superadmin JWT, verified snapshots
     POST /snapshot                — superadmin JWT, sync, 201
@@ -212,6 +216,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/msf-update":
                 self._start_msf_update(body)
                 return
+            if path == "/syslog/reload":
+                self._start_syslog_reload(body)
+                return
             self._send(404, {"detail": f"unknown path: {path}"})
         except AuthError as exc:
             self._send(exc.status, {"detail": exc.detail})
@@ -330,6 +337,18 @@ class Handler(BaseHTTPRequestHandler):
         STORE.run_async(op, extra_env)
         self._send(202, {"operation_id": op.operation_id, "state": "queued",
                          "status_url": f"/status/{op.operation_id}"})
+
+    def _start_syslog_reload(self, body: dict) -> None:
+        """POST /syslog/reload — syslog receiver config reload (1.18.0).
+
+        Body: {"operation_id"?: string}. No other fields — the backend
+        regenerates rsyslog.conf into the shared config volume BEFORE
+        calling this endpoint; the script validates the config with
+        rsyslogd -N1 inside the container and restarts ONLY
+        mosnic-syslog, restoring the previous config on failure. 409
+        while another operation runs (via STORE.create, same as
+        upgrade/rollback/msf-update)."""
+        self._start("syslog-reload", body, required=[])
 
 
 def main() -> None:

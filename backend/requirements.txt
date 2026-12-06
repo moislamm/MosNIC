@@ -24,3 +24,10 @@ pysnmp==7.1.21  # ARP sync (1.10.7): SNMP walks (.22/.35) incl. v3 USM — Deep 
 paramiko==3.5.1  # SSH default-credential login test (scanner/default_creds.py); lazy import, banner-only fallback without it
 impacket==0.12.0  # WMI seed discovery (scanner/seed_discovery.py); lazy import — without it WMI probes nothing and records "not installed"
 tzdata==2025.2  # IANA timezone database for stdlib zoneinfo (A2 schedule_time.py); slim images have no /usr/share/zoneinfo
+netmiko==4.8.0  # config drift (1.29.0): SSH collectors (Cisco/Juniper/Arista/Aruba/Dell/Extreme/Netgear/ASA/MikroTik/FortiOS/PAN-OS/WLC) — cp312 wheel verified by pip dry-run 2026-12-05
+boto3==1.44.19  # config drift (1.29.0): AWS cloud collector — cp312 wheel verified by pip dry-run 2026-12-05
+azure-identity==1.27.1  # config drift (1.29.0): Azure cloud collector — cp312 wheel verified by pip dry-run 2026-12-05
+azure-mgmt-network==33.2.0  # config drift (1.29.0): Azure cloud collector — cp312 wheel verified by pip dry-run 2026-12-05
+azure-mgmt-resource==26.0.0  # config drift (1.29.0): Azure cloud collector (subscription inventory) — cp312 wheel verified by pip dry-run 2026-12-05
+google-cloud-compute==1.59.0  # config drift (1.29.0): GCP cloud collector — cp312 wheel verified by pip dry-run 2026-12-05
+google-cloud-resource-manager==1.19.0  # config drift (1.29.0): GCP cloud collector (project listing) — cp312 wheel verified by pip dry-run 2026-12-05

@@ -2,7 +2,7 @@ import { api } from './client'
 
 /**
  * Dashboard widgets + profile + date/time range (1.13.0, brief
- * ~/workspace/dashboard-widgets-brief.md §2, §6, §7).
+ * the design notes/dashboard-widgets-brief.md §2, §6, §7).
  *
  * The registry is the server's (`GET /dashboard/widgets`); this file
  * only holds the shape + the fallback registry used when that endpoint
@@ -14,6 +14,40 @@ import { api } from './client'
  */
 
 export type WidgetKind = 'range-aware' | 'current-state' | 'tool'
+
+/** Display mode (1.24.0, dashboard-ux-brief.md §3): stats = the
+ *  numbers behind the widget as plain rows; graphical = the chart;
+ *  both = stats above the chart. Only widgets that have both a
+ *  number and a picture offer all three. */
+export type DisplayMode = 'stats' | 'graphical' | 'both'
+export const DISPLAY_MODES: DisplayMode[] = ['stats', 'graphical', 'both']
+
+/** Text size (1.24.0, §4; 1.26.0 numeric): per widget, in px —
+ *  10/12/14/16/18/20, steps of 2, agreed with the user 2026-12-03
+ *  (the 1.24.0 S/M/L steps felt flat). 14 is the default, exactly
+ *  today's sizes. Layouts saved under 1.24.0/1.25.x carry
+ *  'small'/'medium'/'large': they map through LEGACY_TEXT_SIZE_MAP
+ *  (S→12, M→14, L→16) on read and re-store as numbers on the next
+ *  save — never dropped, never a 400. */
+export type TextSize = 10 | 12 | 14 | 16 | 18 | 20
+export const TEXT_SIZES: TextSize[] = [10, 12, 14, 16, 18, 20]
+export const DEFAULT_TEXT_SIZE: TextSize = 14
+export const LEGACY_TEXT_SIZE_MAP: Record<string, TextSize> = {
+  small: 12,
+  medium: 14,
+  large: 16,
+}
+
+/** One text-size value to its numeric px size, or null when it is
+ *  not a size at all. Accepts the 1.26.0 numbers and the 1.24.0
+ *  S/M/L strings. */
+export function normaliseTextSize(value: unknown): TextSize | null {
+  if (typeof value === 'number' && Number.isInteger(value) && (TEXT_SIZES as number[]).includes(value))
+    return value as TextSize
+  if (typeof value === 'string' && LEGACY_TEXT_SIZE_MAP[value.trim().toLowerCase()] !== undefined)
+    return LEGACY_TEXT_SIZE_MAP[value.trim().toLowerCase()]
+  return null
+}
 
 export interface WidgetEntry {
   key: string
@@ -37,6 +71,11 @@ export interface WidgetEntry {
    *  strip, Global only), "all" (every tab), or an engine slug (that
    *  tab, and Global where it is also addable). Absent means "all". */
   scope?: string
+  /** Display modes the widget offers (1.24.0); absent means
+   *  stats-only. The server sends this from the registry. */
+  modes?: DisplayMode[]
+  /** The mode rendered when the layout stores none for this widget. */
+  default_display?: DisplayMode
 }
 
 export type CustomWidgetType = 'note' | 'rss' | 'links'
@@ -50,6 +89,10 @@ export interface CustomWidget {
   /** The tab the widget lives on (1.17.7): "global" or one engine
    *  slug. Absent means Global, as before. */
   tab?: string
+  /** Text size (1.24.0): custom widgets gain text_size only — no
+   *  display mode (a note/rss/links widget has no chart). Absent
+   *  means Medium. */
+  text_size?: TextSize
 }
 
 export interface DashboardWidgetsResponse {
@@ -74,6 +117,106 @@ export interface DashboardLayout {
    *  order. Stored canonically (every key exactly once) by the
    *  backend; normaliseOrder below is the frontend safety net. */
   order: string[]
+  /** Display mode per widget (1.24.0): only non-default choices are
+   *  stored — a missing entry means the widget's default. */
+  display: Record<string, DisplayMode>
+  /** Text size per widget (1.24.0): only non-Medium choices stored. */
+  text_size: Record<string, TextSize>
+}
+
+/** Text-size scale (1.24.0, brief §4 D3; 1.26.0 numeric): one table
+ *  in one place, next to SIZE_LABELS. 14 is exactly today's sizes
+ *  (title text-sm, KPI number text-2xl, posture text-4xl, chart
+ *  ticks 12, tooltip 13); each step moves everything two px, so the
+ *  change is visible — including the big KPI numbers, which grow
+ *  with the size. Body text scales through the .widget-text-N
+ *  classes in index.css (the card body wrapper carries them), so no
+ *  per-element edit is needed in every widget. */
+export const TEXT_SIZE_SCALE: Record<
+  TextSize,
+  { title: string; kpiValue: string; postureScore: string; postureBand: string; tick: number; tooltip: number }
+> = {
+  10: { title: 'text-[10px]', kpiValue: 'text-base', postureScore: 'text-2xl', postureBand: 'text-sm', tick: 9, tooltip: 11 },
+  12: { title: 'text-xs', kpiValue: 'text-xl', postureScore: 'text-3xl', postureBand: 'text-base', tick: 11, tooltip: 12 },
+  14: { title: 'text-sm', kpiValue: 'text-2xl', postureScore: 'text-4xl', postureBand: 'text-lg', tick: 12, tooltip: 13 },
+  16: { title: 'text-base', kpiValue: 'text-3xl', postureScore: 'text-5xl', postureBand: 'text-xl', tick: 13, tooltip: 14 },
+  18: { title: 'text-lg', kpiValue: 'text-4xl', postureScore: 'text-6xl', postureBand: 'text-2xl', tick: 14, tooltip: 15 },
+  20: { title: 'text-xl', kpiValue: 'text-5xl', postureScore: 'text-7xl', postureBand: 'text-2xl', tick: 15, tooltip: 16 },
+}
+
+/** Display modes a widget offers, resolved from the entry (server
+ *  registry) with the key-based fallback for entries that predate
+ *  the field. */
+export function entryModes(entry: WidgetEntry): DisplayMode[] {
+  if (entry.modes && entry.modes.length > 0)
+    return entry.modes.filter((m) => DISPLAY_MODES.includes(m))
+  if (entry.key === 'posture' || entry.key.startsWith('chart-'))
+    return ['stats', 'graphical', 'both']
+  return ['stats']
+}
+
+/** The mode a widget renders with when the layout stores none. */
+export function entryDefaultDisplay(entry: WidgetEntry): DisplayMode {
+  const modes = entryModes(entry)
+  if (entry.default_display && modes.includes(entry.default_display)) return entry.default_display
+  if (entry.key === 'posture') return 'both'
+  return modes.includes('graphical') ? 'graphical' : 'stats'
+}
+
+/** Effective display mode for a widget: the stored choice when it is
+ *  one the widget offers, else the widget's default. */
+export function displayModeFor(layout: DashboardLayout, entry: WidgetEntry): DisplayMode {
+  const stored = layout.display?.[entry.key]
+  const modes = entryModes(entry)
+  if (stored && modes.includes(stored)) return stored
+  return entryDefaultDisplay(entry)
+}
+
+/** Effective text size for a widget: the stored choice, else 14.
+ *  A legacy S/M/L value maps to its number. */
+export function textSizeFor(layout: DashboardLayout, key: string): TextSize {
+  return normaliseTextSize(layout.text_size?.[key]) ?? DEFAULT_TEXT_SIZE
+}
+
+/** Pure drop-target geometry (1.24.0, brief §2 D1): given the pointer
+ *  position and the live rects of the cards in ONE zone, the card the
+ *  pointer is over and whether the dragged card lands before or after
+ *  it (from the pointer's position within that card's box). When the
+ *  pointer is in a gap between cards, the nearest card by centre
+ *  decides, so gaps and the empty space past the last card still land
+ *  somewhere sensible. Call only when the pointer is inside the
+ *  zone's grid container. Returns null when the zone has no cards.
+ *  `horizontal` is the KPI strip (left/right halves); the card grid
+ *  uses top/bottom halves. */
+export interface DropTargetRect {
+  key: string
+  top: number
+  bottom: number
+  left: number
+  right: number
+}
+
+export function computeDropTarget(
+  x: number,
+  y: number,
+  rects: DropTargetRect[],
+  horizontal: boolean,
+): { key: string; before: boolean } | null {
+  if (rects.length === 0) return null
+  let best = rects[0]
+  let bestDist = Infinity
+  for (const r of rects) {
+    const cx = (r.left + r.right) / 2
+    const cy = (r.top + r.bottom) / 2
+    const d = (cx - x) * (cx - x) + (cy - y) * (cy - y)
+    if (d < bestDist) {
+      bestDist = d
+      best = r
+    }
+  }
+  const mid = horizontal ? (best.left + best.right) / 2 : (best.top + best.bottom) / 2
+  const pos = horizontal ? x : y
+  return { key: best.key, before: pos < mid }
 }
 
 /** Columns per breakpoint (1.17.4, brief §3.3): how many grid
@@ -93,6 +236,38 @@ export function parseColumns(raw: unknown): DashboardColumns {
   const n = (x: unknown, d: number) =>
     typeof x === 'number' && Number.isInteger(x) && x >= 1 && x <= 12 ? x : d
   return { desktop: n(v.desktop, 6), tablet: n(v.tablet, 3), phone: n(v.phone, 1) }
+}
+
+/** Columns per dashboard page (1.26.0): {"global": 6, "nmap": 4, ...}
+ *  — the desktop column count for one tab. The choice on the page
+ *  offers 4/6/8/12; anything else in the stored value is dropped
+ *  (a tab with no entry falls back to dashboard_columns.desktop).
+ *  Unknown tabs and non-integer counts are dropped, never a 400. */
+export const COLUMN_OPTIONS = [4, 6, 8, 12]
+
+export function parseColumnsByTab(raw: unknown): Record<string, number> {
+  const v = parseSettingValue<Record<string, unknown>>(raw, {})
+  const out: Record<string, number> = {}
+  if (v && typeof v === 'object') {
+    for (const [slug, count] of Object.entries(v)) {
+      if (slug !== 'global' && !TAB_SLUGS.has(slug)) continue
+      if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > 12) continue
+      out[slug] = count
+    }
+  }
+  return out
+}
+
+/** Effective column counts for one tab: the global triple, with the
+ *  desktop count replaced by that tab's per-page choice when one is
+ *  stored. Tablet/phone keep the global values. */
+export function columnsForTab(
+  columns: DashboardColumns,
+  byTab: Record<string, number>,
+  tab: string,
+): DashboardColumns {
+  const desktop = byTab[tab]
+  return typeof desktop === 'number' ? { ...columns, desktop } : columns
 }
 
 export const DEFAULT_RANGE: DashboardRange = { preset: '24h', from: null, to: null }
@@ -290,6 +465,18 @@ export const FALLBACK_REGISTRY: Omit<WidgetEntry, 'visible' | 'size' | 'label'>[
   { key: 'engine-ffuf-summary', title: 'ffuf summary', permission: 'ffuf.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 2], scope: 'ffuf' },
   { key: 'engine-snmp-summary', title: 'SNMP summary', permission: 'snmp.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 2], scope: 'snmp' },
   { key: 'engine-prowler-summary', title: 'Prowler summary', permission: 'prowler.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 2], scope: 'prowler' },
+  // 1.28.0 patch tracking: counts by patch state, gated by
+  // patch.view, current-state (not range-aware — patch status is a
+  // now-view, not a trend). Not in any default layout.
+  { key: 'patch-status', title: 'Patch status', permission: 'patch.view', kind: 'current-state', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2] },
+  // 1.30.0 audit G10: config-drift, syslog-ingest and flow summary
+  // widgets — same shape as patch-status (current-state, not
+  // range-aware), gated by their engine's .view permission.
+  // 1.30.1 D2: all three are scoped to the "Deep Discovery" tab
+  // (and addable on Global, like an engine-summary widget).
+  { key: 'config-drift-summary', title: 'Config drift', permission: 'config_drift.view', kind: 'current-state', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2], scope: 'deep-discovery' },
+  { key: 'syslog-ingest', title: 'Syslog ingest', permission: 'syslog_ingest.view', kind: 'current-state', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2], scope: 'deep-discovery' },
+  { key: 'flow-summary', title: 'Flow', permission: 'flow.view', kind: 'current-state', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2], scope: 'deep-discovery' },
 ]
 
 /**
@@ -301,6 +488,11 @@ export const FALLBACK_REGISTRY: Omit<WidgetEntry, 'visible' | 'size' | 'label'>[
  * `hideWhenOff` is the engine slug whose off-switch hides the tab
  * (the 1.14.0 engines); the 1.10.0 engines hide when off too, via
  * the nav — only the three listed carry the flag in the registry.
+ * 1.30.1 D2: one "Deep Discovery" group tab, last — not an engine
+ * tab (no hideWhenOff; the backend /dashboard/tabs endpoint decides
+ * its visibility from the three widgets' permissions and engines).
+ * Its perm is dashboard.view; the three scoped widgets carry their
+ * own permissions.
  */
 export const DASHBOARD_TABS: { slug: string; label: string; perm: string; hideWhenOff?: string }[] = [
   { slug: 'nmap', label: 'Nmap', perm: 'scans.create' },
@@ -316,6 +508,7 @@ export const DASHBOARD_TABS: { slug: string; label: string; perm: string; hideWh
   { slug: 'ffuf', label: 'ffuf', perm: 'ffuf.view' },
   { slug: 'snmp', label: 'SNMP', perm: 'snmp.view' },
   { slug: 'prowler', label: 'Prowler', perm: 'prowler.view', hideWhenOff: 'prowler' },
+  { slug: 'deep-discovery', label: 'Deep Discovery', perm: 'dashboard.view' },
 ]
 
 export const TAB_SLUGS: Set<string> = new Set(DASHBOARD_TABS.map((t) => t.slug))
@@ -422,6 +615,24 @@ export const DEFAULT_LAYOUT: DashboardLayout = {
   sizes: {},
   labels: {},
   order: [],
+  display: {},
+  text_size: {},
+}
+
+// Display modes (1.24.0): the six chart widgets + posture offer all
+// three; everything else is stats-only. Defaults: chart widgets
+// graphical, posture both — mirroring the server registry.
+for (const w of FALLBACK_REGISTRY) {
+  if (w.key === 'posture') {
+    w.modes = ['stats', 'graphical', 'both']
+    w.default_display = 'both'
+  } else if (w.key.startsWith('chart-')) {
+    w.modes = ['stats', 'graphical', 'both']
+    w.default_display = 'graphical'
+  } else {
+    w.modes = ['stats']
+    w.default_display = 'stats'
+  }
 }
 
 export const CUSTOM_WIDGET_SIZES: Record<CustomWidgetType, [number, number][]> = {
@@ -459,14 +670,32 @@ export function parseLayout(raw: unknown): DashboardLayout {
   // hidden. A stored value is parsed as before — a stored row with
   // hidden: [] is a user who chose to show everything, not a default.
   if (raw === undefined || raw === null || raw === '') {
-    return { hidden: [...DEFAULT_LAYOUT.hidden], sizes: {}, labels: {}, order: [] }
+    return { hidden: [...DEFAULT_LAYOUT.hidden], sizes: {}, labels: {}, order: [], display: {}, text_size: {} }
   }
   const v = parseSettingValue<Partial<DashboardLayout>>(raw, {})
+  const registryKeys = new Set(FALLBACK_REGISTRY.map((w) => w.key))
+  const display: Record<string, DisplayMode> = {}
+  if (v.display && typeof v.display === 'object') {
+    for (const [k, m] of Object.entries(v.display as Record<string, unknown>)) {
+      if (registryKeys.has(k) && (m === 'stats' || m === 'graphical' || m === 'both')) display[k] = m
+    }
+  }
+  const text_size: Record<string, TextSize> = {}
+  if (v.text_size && typeof v.text_size === 'object') {
+    for (const [k, s] of Object.entries(v.text_size as Record<string, unknown>)) {
+      // 1.26.0: a legacy S/M/L string maps to its number; the
+      // default (14) is not stored.
+      const size = normaliseTextSize(s)
+      if (registryKeys.has(k) && size !== null && size !== DEFAULT_TEXT_SIZE) text_size[k] = size
+    }
+  }
   return {
     hidden: Array.isArray(v.hidden) ? v.hidden.map(String) : [],
     sizes: v.sizes && typeof v.sizes === 'object' ? (v.sizes as Record<string, [number, number]>) : {},
     labels: v.labels && typeof v.labels === 'object' ? (v.labels as Record<string, string>) : {},
     order: normaliseOrder(v.order),
+    display,
+    text_size,
   }
 }
 
@@ -505,7 +734,16 @@ export function parseRange(raw: unknown): DashboardRange {
 
 export function parseCustomWidgets(raw: unknown): CustomWidget[] {
   const v = parseSettingValue<unknown>(raw, [])
-  return Array.isArray(v) ? (v as CustomWidget[]) : []
+  if (!Array.isArray(v)) return []
+  return (v as CustomWidget[])
+    .filter((c) => c && typeof c === 'object' && typeof c.id === 'string' && typeof c.type === 'string')
+    .map((c) => {
+      // 1.26.0: a legacy S/M/L text size maps to its number; a bad
+      // value falls back to the default (14) rather than breaking
+      // the widget.
+      const size = normaliseTextSize((c as CustomWidget).text_size)
+      return { ...c, text_size: size ?? DEFAULT_TEXT_SIZE } as CustomWidget
+    })
 }
 
 /**
@@ -546,6 +784,13 @@ export function normaliseWidgetsResponse(data: unknown, layout: DashboardLayout)
       ? (w.engine_permissions as string[])
       : def.engine_permissions
     const scope = typeof w?.scope === 'string' ? (w.scope as string) : (def.scope ?? 'all')
+    const modes = Array.isArray(w?.modes)
+      ? (w.modes as DisplayMode[]).filter((m) => DISPLAY_MODES.includes(m))
+      : def.modes
+    const defaultDisplay =
+      typeof w?.default_display === 'string' && DISPLAY_MODES.includes(w.default_display as DisplayMode)
+        ? (w.default_display as DisplayMode)
+        : def.default_display
     return {
       key: def.key,
       title: typeof w?.title === 'string' && w.title ? (w.title as string) : def.title,
@@ -559,6 +804,8 @@ export function normaliseWidgetsResponse(data: unknown, layout: DashboardLayout)
       available,
       engine_permissions: enginePermissions,
       scope,
+      modes: modes && modes.length > 0 ? modes : def.modes,
+      default_display: defaultDisplay,
     }
   })
   const custom: CustomWidget[] = (rawCustom as CustomWidget[]).filter(

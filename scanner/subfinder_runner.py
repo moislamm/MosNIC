@@ -5,7 +5,7 @@ verified in scanner/Dockerfile — the Gobuster/ffuf pattern). No Go
 toolchain in the image.
 
 CLI (verified against the real 2.17.0 binary's -h in the probe,
-~/workspace/engine-briefs/ — re-verify if the pin changes):
+the design notes/engine-briefs/ — re-verify if the pin changes):
 ``subfinder -d <domain> -oJ -o <out.jsonl> -silent -duc [-all]
 [-recursive] [-s <sources>] [-pc <provider-config.yaml>]
 [-timeout <seconds>] [-max-time <minutes>]``

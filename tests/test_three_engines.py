@@ -13,7 +13,7 @@ Three layers, mirroring test_engines_1_10.py:
 No Docker, no live binaries, no network beyond the test DB. The
 Prowler OCSF fixture (tests/fixtures/prowler-ocsf-sample.json) is
 REAL output from the pinned binary's `iac` provider — see
-~/workspace/probes/prowler-iac/ — not hand-written.
+the design notes/probes/prowler-iac/ — not hand-written.
 """
 import json
 import os
@@ -961,7 +961,7 @@ def test_run_create_limits_are_per_engine():
     from backend.app.ratelimit import limiter
     keys = list(limiter._route_limits)
     table_slugs = [s for s, spec in ENGINE_SPECS.items() if spec["kind"] == "table"]
-    assert len(table_slugs) == 10
+    assert len(table_slugs) == 17  # 10 + 6 Deep Discovery table engines (1.27.0) + ssh (1.28.0)
     for slug in table_slugs:
         matches = [k for k in keys if k.endswith(f".create_run_{slug}")]
         assert len(matches) == 1, keys

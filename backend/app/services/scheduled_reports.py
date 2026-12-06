@@ -210,6 +210,11 @@ def run_scheduled_report(db, sched, *, mail_sender=None, report_generator=None) 
                 f"Data as of {newest.isoformat()} (newest ARP sync)"
                 if newest is not None else
                 "Data as of — no ARP source has synced yet")
+        elif sched.report_type == "patch":
+            from .patch import patch_summary
+            as_of_line = ("Data as of "
+                          + (patch_summary(db)["advisories_as_of"]
+                             or "— no advisories fetched yet"))
         mail_sender(
             to=recipients,
             subject=f"MosNIC scheduled report: {sched.name}",

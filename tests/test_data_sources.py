@@ -97,6 +97,22 @@ def test_sources_covers_every_source_with_recorded_facts(monkeypatch):
                          "nikto", "gobuster", "ffuf", "snmp", "zmap",
                          # 1.14.0 engines: same pattern.
                          "prowler", "massdns", "subfinder",
+                         # 1.18.0 syslog ingest: the receiver row.
+                         "syslog_ingest",
+                         # 1.23.0 IOC threat-intel feeds (one row per
+                         # feed) + the CVE-watch row (D11 merge).
+                         "ioc_circl", "ioc_botvrij", "ioc_drop",
+                         "cve_watch",
+                         # 1.27.0 Deep Discovery: one row per method,
+                         # from the generic engine section (no deep_*
+                         # rows — those would duplicate these).
+                         "neighbours", "wmi", "sweep", "zeroconf",
+                         "banner", "flow", "firewall", "correlation",
+                         # 1.28.0: the patch-advisories row (nightly
+                         # step (c2), after kev) and the SSH collector
+                         # row (generic engine section, between wmi
+                         # and sweep in ENGINE_SPECS order).
+                         "patch", "ssh",
                          "app"}
 
     # 1.14.0 engines with no run yet: never_run, detail is the
@@ -106,6 +122,26 @@ def test_sources_covers_every_source_with_recorded_facts(monkeypatch):
         assert rows[key]["status"] == "never_run"
         assert rows[key]["detail"] == version
         assert "No " in rows[key]["note"] and "run yet" in rows[key]["note"]
+
+    # 1.27.0 Deep Discovery methods with no run yet: never_run,
+    # detail is the build version (1.27.0 — the generic engine
+    # section renders the ENGINE_SPECS version, not a pinned tool).
+    for key in ("neighbours", "wmi", "sweep", "zeroconf", "banner",
+                "flow", "firewall", "correlation"):
+        assert rows[key]["status"] == "never_run", key
+        assert rows[key]["detail"] == "1.27.0", key
+        assert "No " in rows[key]["note"] and "run yet" in rows[key]["note"], key
+
+    # 1.28.0: the SSH collector row, same pattern, version 1.28.0.
+    assert rows["ssh"]["status"] == "never_run"
+    assert rows["ssh"]["detail"] == "1.28.0"
+    assert "No " in rows["ssh"]["note"] and "run yet" in rows["ssh"]["note"]
+
+    # 1.28.0: the patch-advisories row with no run yet — never_run,
+    # no detail (the last-run blob here has no "patch" step).
+    assert rows["patch"]["status"] == "never_run"
+    assert rows["patch"]["detail"] == "—"
+    assert "No refresh has run yet" in rows["patch"]["note"]
 
     msf = rows["metasploit"]
     assert msf["status"] == "current"
@@ -249,10 +285,22 @@ def test_read_status_includes_sources(db, monkeypatch):
     assert body["schedule"] == "03:00"
     assert body["last_run"]["status"] == "success"
     assert [r["key"] for r in body["sources"]] == [
-        "metasploit", "nuclei", "nmap_nse", "cve_cache", "kev", "oui",
+        "metasploit", "nuclei", "nmap_nse", "cve_cache", "kev",
+        # 1.28.0 patch advisories: after kev, before the IOC rows
+        # (the nightly step order — patch is step (c2)).
+        "patch",
+        # 1.23.0 IOC threat-intel feeds (one row per feed, FEED_ORDER)
+        # + the CVE-watch row (D11 merge) — all after kev, before oui.
+        "ioc_circl", "ioc_botvrij", "ioc_drop", "cve_watch", "oui",
         "zap", "harvester", "amass", "whatweb", "nikto",
-        "gobuster", "ffuf", "snmp", "masscan", "zmap",
-        "prowler", "massdns", "subfinder", "app"]
+        "gobuster", "ffuf", "snmp",
+        # 1.27.0 Deep Discovery: one row per method, after snmp,
+        # before masscan (generic engine-section order) — with the
+        # 1.28.0 SSH collector row between wmi and sweep.
+        "neighbours", "wmi", "ssh", "sweep", "zeroconf", "banner", "flow",
+        "firewall", "correlation",
+        "masscan", "zmap",
+        "prowler", "massdns", "subfinder", "app", "syslog_ingest"]
     assert body["sources"][0]["status"] == "current"
 
 
@@ -263,9 +311,21 @@ def test_status_api_exposes_sources(client, auth_headers, monkeypatch):
     assert r.status_code == 200, r.text
     keys = [row["key"] for row in r.json()["sources"]]
     assert keys == ["metasploit", "nuclei", "nmap_nse", "cve_cache",
-                    "kev", "oui", "zap", "harvester", "amass", "whatweb",
-                    "nikto", "gobuster", "ffuf", "snmp", "masscan", "zmap",
-                    "prowler", "massdns", "subfinder", "app"]
+                    "kev",
+                    # 1.28.0 patch advisories (see the
+                    # test_read_status_includes_sources order note).
+                    "patch",
+                    "ioc_circl", "ioc_botvrij", "ioc_drop",
+                    "cve_watch", "oui", "zap", "harvester", "amass", "whatweb",
+                    "nikto", "gobuster", "ffuf", "snmp",
+                    # 1.27.0 Deep Discovery rows (see the
+                    # test_read_status_includes_sources order note),
+                    # with the 1.28.0 SSH collector row between wmi
+                    # and sweep.
+                    "neighbours", "wmi", "ssh", "sweep", "zeroconf", "banner",
+                    "flow", "firewall", "correlation",
+                    "masscan", "zmap",
+                    "prowler", "massdns", "subfinder", "app", "syslog_ingest"]
 
 
 # --- run_refresh stamps per-step completion times -----------------------
@@ -303,6 +363,14 @@ def test_run_refresh_stamps_completed_at_per_step(db, monkeypatch):
                                          fetched_at="2026-11-29T00:00:00+00:00"))
     monkeypatch.setattr(vu, "warm_cve_cache",
                         lambda db, api_key=None: _ok_step(cache_entries=5))
+    # 1.28.0 patch advisories: a real run fetches NVD per product,
+    # so stub it like every other network step above — otherwise
+    # the sandbox's unreachable NVD makes the step "failed" and the
+    # whole run "partial".
+    from backend.app.services import patch as _patch_svc
+    monkeypatch.setattr(_patch_svc, "refresh_patch_advisories",
+                        lambda db: _ok_step(products={},
+                                            devices_covered_total=0))
 
     s = SessionLocal()
     try:
@@ -310,7 +378,7 @@ def test_run_refresh_stamps_completed_at_per_step(db, monkeypatch):
     finally:
         s.close()
     assert summary["status"] == "success"
-    for step in ("nuclei", "metasploit", "kev", "cve_cache"):
+    for step in ("nuclei", "metasploit", "kev", "cve_cache", "patch"):
         assert summary[step]["completed_at"], step
     # And the stored blob carries the stamps for the next status read.
     s2 = SessionLocal()
@@ -318,7 +386,7 @@ def test_run_refresh_stamps_completed_at_per_step(db, monkeypatch):
         stored = json.loads(vu.get_setting(s2, vu.LAST_RUN_KEY))
     finally:
         s2.close()
-    for step in ("nuclei", "metasploit", "kev", "cve_cache"):
+    for step in ("nuclei", "metasploit", "kev", "cve_cache", "patch"):
         assert stored[step]["completed_at"], step
 
 

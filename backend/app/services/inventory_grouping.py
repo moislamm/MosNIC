@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import ipaddress
 
-GROUP_BY_KEYS = ("subnet", "type", "vendor", "os", "status", "trusted", "class", "tag")
+GROUP_BY_KEYS = ("subnet", "type", "vendor", "os", "status", "trusted", "class", "tag", "drift", "patch")
 
 # Suggested device types for the Edit modal / API validation. The
 # column is free-form (any short label is accepted); these are the
@@ -84,6 +84,24 @@ def group_key(device, group_by: str) -> str:
         if isinstance(tags, (list, tuple)) and tags:
             return sorted(str(t) for t in tags)[0]
         return "Untagged"
+    if group_by == "drift":
+        # 1.29.0 Config drift: worst open drift severity for the
+        # device ("critical" | "high" | "medium" | "low" | "info"),
+        # "none" when it has no open drift finding. Dicts carry
+        # "drift_state" (GET /devices/groups builds them from the
+        # owner-scoped worst-severity map); Device rows never carry
+        # it, so they group under "none" unless the caller attached
+        # one — the endpoint always passes dicts.
+        return _get(device, "drift_state") or "none"
+    if group_by == "patch":
+        # 1.30.0 audit G1: worst patch state for the device
+        # ("vulnerable-kev" | "vulnerable" | "ok" | "unknown" |
+        # "not-covered"). Dicts carry "patch_state" (GET
+        # /devices/groups builds them from the bulk-computed map);
+        # a dict without one groups under "unknown" — the same
+        # state the patch rollup assigns a device with no version
+        # data at all (services/patch._rollup_state).
+        return _get(device, "patch_state") or "unknown"
     raise ValueError(f"Unknown group_by: {group_by!r} (expected one of {', '.join(GROUP_BY_KEYS)})")
 
 

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
+import { Link } from 'react-router-dom'
 import {
   deleteBrandingLogo,
   getBranding,
@@ -13,14 +14,17 @@ import { Badge, Button, Card, ErrorBox, Field, Skeleton, inputCls, useToast } fr
 import { ConfirmDialog } from '../components/ConfirmDialog'
 import { PermissionNote } from '../components/Access'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
 import { usePermissions } from '../context/AuthContext'
 
 /** Which sections can be switched on by default for each report type.
+ *  Exported for the Templates manager page (1.26.0), which offers the
+ *  same per-type sections editor per template.
  *  These mirror the backend's per-type section sets
  *  (services/reports.py _TYPE_SECTIONS); the executive tier still drops
  *  raw-detail sections whatever is ticked here. An empty set for a type
  *  means "use the built-in defaults for that type". */
-const SECTIONS_BY_TYPE: { value: string; label: string; sections: { key: string; label: string }[] }[] = [
+export const SECTIONS_BY_TYPE: { value: string; label: string; sections: { key: string; label: string }[] }[] = [
   {
     value: 'inventory', label: 'Inventory',
     sections: [
@@ -257,7 +261,9 @@ export default function ReportBranding() {
   if (!branding) {
     return (
       <div>
-        <PageHeader title="Report branding" sub="Customise how generated reports look" />
+        <PageHeader title="Report branding" sub="Customise how generated reports look"
+          actions={<HelpGuideLink guideId="report-branding" />}
+        />
         {error ? <ErrorBox message={error} /> : <Skeleton />}
       </div>
     )
@@ -267,17 +273,30 @@ export default function ReportBranding() {
     <div>
       <PageHeader
         title="Report branding"
-        sub="Logo, organisation name, header and footer text, accent colour and which sections each report type shows by default. Applies to generated PDFs and CSVs."
-        actions={
+        sub="Customise how generated reports look"
+        actions={<><HelpGuideLink guideId="report-branding" />{
           canEdit ? (
             <Button variant="secondary" disabled={resetting} onClick={() => setConfirmReset(true)}>
               Reset to defaults
             </Button>
           ) : undefined
-        }
+        }</>}
       />
       {!canEdit && <PermissionNote permission="settings.edit" action="changing report branding" />}
       {error && <ErrorBox message={error} />}
+      {/* Templates (1.26.0): this page edits the Default template.
+          The other templates live on the manager page. */}
+      <Card className="mb-4 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-sm text-slate-600 dark:text-slate-300">
+            This page edits the <strong>Default</strong> template — today&apos;s branding. Reports can use a different
+            look: create up to two more templates and pick one on the report form.
+          </p>
+          <Link to="/reports/branding/templates" className="text-sm font-medium text-teal-600 hover:underline">
+            Manage templates →
+          </Link>
+        </div>
+      </Card>
       <form onSubmit={save} className="space-y-4">
         <Card className="p-6">
           <h2 className="text-lg font-semibold">Identity</h2>

@@ -87,6 +87,36 @@ export function CardHeader({ title, sub, actions }: { title: string; sub?: strin
   )
 }
 
+/** Collapse toggle (1.25.0, settings-ux-brief.md §3 D2): the chevron
+ *  header button System Settings' SectionCard uses, shared by My
+ *  Settings and Roles so the three pages cannot drift apart. The
+ *  chevron points right when collapsed, down (rotated) when open. */
+export function CollapseToggle({ collapsed, onToggle, label }: { collapsed: boolean; onToggle: () => void; label: string }) {
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      aria-expanded={!collapsed}
+      aria-label={collapsed ? `Expand ${label}` : `Collapse ${label}`}
+      title={collapsed ? `Expand ${label}` : `Collapse ${label}`}
+      className="shrink-0 rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-700 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+    >
+      <svg
+        className={`h-4 w-4 transition-transform ${collapsed ? '' : 'rotate-90'}`}
+        fill="none"
+        viewBox="0 0 24 24"
+        stroke="currentColor"
+        strokeWidth={2}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M9 6l6 6-6 6" />
+      </svg>
+    </button>
+  )
+}
+
 const badgeStyles: Record<string, string> = {
   green: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-300',
   red: 'bg-red-100 text-red-800 dark:bg-red-900/50 dark:text-red-300',

@@ -1,0 +1,719 @@
+{
+  "Event": {
+    "analysis": "1",
+    "date": "2026-08-13",
+    "extends_uuid": "",
+    "info": "Maltrail IOC for 2026-08-14",
+    "publish_timestamp": "1786701604",
+    "published": true,
+    "threat_level_id": "2",
+    "timestamp": "1786701604",
+    "uuid": "6cb37027-b16f-4d80-aa77-a0dfd2dfe872",
+    "Orgc": {
+      "name": "Krawczyk Industries Limited",
+      "uuid": "593e9fc8-be28-4cb2-a79b-43f8950d210f"
+    },
+    "Tag": [
+      {
+        "colour": "#ffffff",
+        "local": false,
+        "name": "tlp:clear",
+        "relationship_type": ""
+      },
+      {
+        "colour": "#d6f264",
+        "local": false,
+        "name": "MALWARE",
+        "relationship_type": ""
+      },
+      {
+        "colour": "#00833c",
+        "local": false,
+        "name": "misp:threat-level=\"medium-risk\"",
+        "relationship_type": ""
+      },
+      {
+        "colour": "#00ce5f",
+        "local": false,
+        "name": "misp:event-type=\"observation\"",
+        "relationship_type": ""
+      },
+      {
+        "colour": "#009042",
+        "local": false,
+        "name": "misp:automation-level=\"unsupervised\"",
+        "relationship_type": ""
+      },
+      {
+        "colour": "#004646",
+        "local": false,
+        "name": "type:OSINT",
+        "relationship_type": ""
+      },
+      {
+        "colour": "#0071c3",
+        "local": false,
+        "name": "osint:lifetime=\"perpetual\"",
+        "relationship_type": ""
+      },
+      {
+        "colour": "#0064ac",
+        "local": false,
+        "name": "osint:source-type=\"manual-collection\"",
+        "relationship_type": ""
+      }
+    ],
+    "Attribute": [
+      {
+        "category": "External analysis",
+        "comment": "0ktapus",
+        "deleted": false,
+        "disable_correlation": false,
+        "last_seen": "2026-08-14T08:00:04+00:00",
+        "timestamp": "1786694404",
+        "to_ids": false,
+        "type": "url",
+        "uuid": "64226116-81de-41c3-b442-a0a3b82ace8f",
+        "value": "https://api.github.com/repos/stamparm/maltrail/commits/e38b12175a16c6bdc95c984b507f741839b3277c",
+        "Tag": [
+          {
+            "colour": "#00833c",
+            "local": false,
+            "name": "misp:threat-level=\"medium-risk\"",
+            "relationship_type": ""
+          },
+          {
+            "colour": "#004646",
+            "local": false,
+            "name": "type:OSINT",
+            "relationship_type": ""
+          }
+        ]
+      },
+      {
+        "category": "Network activity",
+        "comment": "0ktapus",
+        "deleted": false,
+        "disable_correlation": false,
+        "last_seen": "2026-08-14T08:00:04+00:00",
+        "timestamp": "1786694404",
+        "to_ids": true,
+        "type": "domain",
+        "uuid": "f6d275d7-2b25-4f79-b919-b7b74620b7c5",
+        "value": "shinyhunters.group",
+        "Tag": [
+          {
+            "colour": "#00833c",
+            "local": false,
+            "name": "misp:threat-level=\"medium-risk\"",
+            "relationship_type": ""
+          },
+          {
+            "colour": "#004646",
+            "local": false,
+            "name": "type:OSINT",
+            "relationship_type": ""
+          }
+        ]
+      },
+      {
+        "category": "Network activity",
+        "comment": "0ktapus",
+        "deleted": false,
+        "disable_correlation": false,
+        "last_seen": "2026-08-14T08:00:04+00:00",
+        "timestamp": "1786694404",
+        "to_ids": true,
+        "type": "domain",
+        "uuid": "858a8e1a-bf4a-4d75-b2e9-4218d2403508",
+        "value": "shinyhunters.red",
+        "Tag": [
+          {
+            "colour": "#00833c",
+            "local": false,
+            "name": "misp:threat-level=\"medium-risk\"",
+            "relationship_type": ""
+          },
+          {
+            "colour": "#004646",
+            "local": false,
+            "name": "type:OSINT",
+            "relationship_type": ""
+          }
+        ]
+      },
+      {
+        "category": "External analysis",
+        "comment": "0ktapus",
+        "deleted": false,
+        "disable_correlation": false,
+        "last_seen": "2026-08-14T08:00:04+00:00",
+        "timestamp": "1786694404",
+        "to_ids": false,
+        "type": "url",
+        "uuid": "e2e785d6-bebb-4021-9d8e-9e7516de0edc",
+        "value": "https://api.github.com/repos/stamparm/maltrail/commits/90b8bc9ec80fcd23a05094516696f0e4208f4d9e",
+        "Tag": [
+          {
+            "colour": "#00833c",
+            "local": false,
+            "name": "misp:threat-level=\"medium-risk\"",
+            "relationship_type": ""
+          },
+          {
+            "colour": "#004646",
+            "local": false,
+            "name": "type:OSINT",
+            "relationship_type": ""
+          }
+        ]
+      },
+      {
+        "category": "External analysis",
+        "comment": "0ktapus",
+        "deleted": false,
+        "disable_correlation": false,
+        "last_seen": "2026-08-14T08:00:04+00:00",
+        "timestamp": "1786694405",
+        "to_ids": false,
+        "type": "url",
+        "uuid": "92aa0950-3434-4f31-a952-023b5610b10e",
+        "value": "https://x.com/t43cr0wl3r/status/2088034207478022475",
+        "Tag": [
+          {
+            "colour": "#00833c",
+            "local": false,
+            "name": "misp:threat-level=\"medium-risk\"",
+            "relationship_type": ""
+          },
+          {
+            "colour": "#004646",
+            "local": false,
+            "name": "type:OSINT",
+            "relationship_type": ""
+          }
+        ]
+      },
+      {
+        "category": "Network activity",
+        "comment": "0ktapus",
+        "deleted": false,
+        "disable_correlation": false,
+        "last_seen": "2026-08-14T08:00:05+00:00",
+        "timestamp": "1786694405",
+        "to_ids": true,
+        "type": "ip-dst",
+        "uuid": "656c3a23-b9e7-400d-a04f-9bbbe0c88049",
+        "value": "176.120.22.24",
+        "Tag": [
+          {
+            "colour": "#00833c",
+            "local": false,
+            "name": "misp:threat-level=\"medium-risk\"",
+            "relationship_type": ""
+          },
+          {
+            "colour": "#004646",
+            "local": false,
+            "name": "type:OSINT",
+            "relationship_type": ""
+          }
+        ]
+      },
+      {
+        "category": "Network activity",
+        "comment": "0ktapus",
+        "deleted": false,
+        "disable_correlation": false,
+        "last_seen": "2026-08-14T08:00:05+00:00",
+        "timestamp": "1786694405",
+        "to_ids": true,
+        "type": "ip-dst",
+        "uuid": "e7459ec9-e25b-4a39-9b21-4c203590de9b",
+        "value": "193.24.123.69",
+        "Tag": [
+          {
+            "colour": "#00833c",
+            "local": false,
+            "name": "misp:threat-level=\"medium-risk\"",
+            "relationship_type": ""
+          },
+          {
+            "colour": "#004646",
+            "local": false,
+            "name": "type:OSINT",
+            "relationship_type": ""
+          }
+        ]
+      },
+      {
+        "category": "Network activity",
+        "comment": "0ktapus",
+        "deleted": false,
+        "disable_correlation": false,
+        "last_seen": "2026-08-14T08:00:05+00:00",
+        "timestamp": "1786694405",
+        "to_ids": true,
+        "type": "ip-dst",
+        "uuid": "ac3fc260-7c37-40f3-8cf7-ce747ef8ebf8",
+        "value": "37.77.150.95",
+        "Tag": [
+          {
+            "colour": "#00833c",
+            "local": false,
+            "name": "misp:threat-level=\"medium-risk\"",
+            "relationship_type": ""
+          },
+          {
+            "colour": "#004646",
+            "local": false,
+            "name": "type:OSINT",
+            "relationship_type": ""
+          }
+        ]
+      },
+      {
+        "category": "Network activity",
+        "comment": "0ktapus",
+        "deleted": false,
+        "disable_correlation": false,
+        "last_seen": "2026-08-14T08:00:05+00:00",
+        "timestamp": "1786694405",
+        "to_ids": true,
+        "type": "ip-dst",
+        "uuid": "9463c563-e59c-47a4-a763-c333b11ab60d",
+        "value": "91.202.233.104",
+        "Tag": [
+          {
+            "colour": "#00833c",
+            "local": false,
+            "name": "misp:threat-level=\"medium-risk\"",
+            "relationship_type": ""
+          },
+          {
+            "colour": "#004646",
+            "local": false,
+            "name": "type:OSINT",
+            "relationship_type": ""
+          }
+        ]
+      },
+      {
+        "category": "Network activity",
+        "comment": "0ktapus",
+        "deleted": false,
+        "disable_correlation": false,
+        "last_seen": "2026-08-14T08:00:05+00:00",
+        "timestamp": "1786694405",
+        "to_ids": true,
+        "type": "ip-dst",
+        "uuid": "90649f00-8599-4af1-a491-643dac2c51c3",
+        "value": "91.215.85.103",
+        "Tag": [
+          {
+            "colour": "#00833c",
+            "local": false,
+            "name": "misp:threat-level=\"medium-risk\"",
+            "relationship_type": ""
+          },
+          {
+            "colour": "#004646",
+            "local": false,
+            "name": "type:OSINT",
+            "relationship_type": ""
+          }
+        ]
+      },
+      {
+        "category": "Network activity",
+        "comment": "0ktapus",
+        "deleted": false,
+        "disable_correlation": false,
+        "last_seen": "2026-08-14T08:00:05+00:00",
+        "timestamp": "1786694406",
+        "to_ids": true,
+        "type": "ip-dst",
+        "uuid": "a8056757-a3d0-45d7-8fb0-6716b104ff57",
+        "value": "91.215.85.22",
+        "Tag": [
+          {
+            "colour": "#00833c",
+            "local": false,
+            "name": "misp:threat-level=\"medium-risk\"",
+            "relationship_type": ""
+          },
+          {
+            "colour": "#004646",
+            "local": false,
+            "name": "type:OSINT",
+            "relationship_type": ""
+          }
+        ]
+      },
+      {
+        "category": "Network activity",
+        "comment": "0ktapus",
+        "deleted": false,
+        "disable_correlation": false,
+        "last_seen": "2026-08-14T08:00:06+00:00",
+        "timestamp": "1786694406",
+        "to_ids": true,
+        "type": "domain",
+        "uuid": "e15c16c6-34aa-4ef5-ae60-b6cfb9b3bd92",
+        "value": "joefilters.com",
+        "Tag": [
+          {
+            "colour": "#00833c",
+            "local": false,
+            "name": "misp:threat-level=\"medium-risk\"",
+            "relationship_type": ""
+          },
+          {
+            "colour": "#004646",
+            "local": false,
+            "name": "type:OSINT",
+            "relationship_type": ""
+          }
+        ]
+      },
+      {
+        "category": "Network activity",
+        "comment": "0ktapus",
+        "deleted": false,
+        "disable_correlation": false,
+        "last_seen": "2026-08-14T08:00:06+00:00",
+        "timestamp": "1786694406",
+        "to_ids": true,
+        "type": "domain",
+        "uuid": "e5834661-ee37-451f-ac8b-c26f08919775",
+        "value": "api.joefilters.com",
+        "Tag": [
+          {
+            "colour": "#00833c",
+            "local": false,
+            "name": "misp:threat-level=\"medium-risk\"",
+            "relationship_type": ""
+          },
+          {
+            "colour": "#004646",
+            "local": false,
+            "name": "type:OSINT",
+            "relationship_type": ""
+          }
+        ]
+      },
+      {
+        "category": "External analysis",
+        "comment": "lummac2",
+        "deleted": false,
+        "disable_correlation": false,
+        "last_seen": "2026-08-14T08:00:06+00:00",
+        "timestamp": "1786694406",
+        "to_ids": false,
+        "type": "url",
+        "uuid": "00afe529-32b4-4898-8259-31ac6c9f1728",
+        "value": "https://api.github.com/repos/stamparm/maltrail/commits/586cd5d8d3fc198fe1e9a80b049e1a27ddc787e2",
+        "Tag": [
+          {
+            "colour": "#00833c",
+            "local": false,
+            "name": "misp:threat-level=\"medium-risk\"",
+            "relationship_type": ""
+          },
+          {
+            "colour": "#004646",
+            "local": false,
+            "name": "type:OSINT",
+            "relationship_type": ""
+          }
+        ]
+      },
+      {
+        "category": "Network activity",
+        "comment": "lummac2",
+        "deleted": false,
+        "disable_correlation": false,
+        "last_seen": "2026-08-14T08:00:06+00:00",
+        "timestamp": "1786694406",
+        "to_ids": true,
+        "type": "domain",
+        "uuid": "70b2c85a-ff83-4147-8e89-47f4e2abf296",
+        "value": "digitden.cyou",
+        "Tag": [
+          {
+            "colour": "#00833c",
+            "local": false,
+            "name": "misp:threat-level=\"medium-risk\"",
+            "relationship_type": ""
+          },
+          {
+            "colour": "#004646",
+            "local": false,
+            "name": "type:OSINT",
+            "relationship_type": ""
+          }
+        ]
+      },
+      {
+        "category": "External analysis",
+        "comment": "python_injector",
+        "deleted": false,
+        "disable_correlation": false,
+        "last_seen": "2026-08-14T09:00:03+00:00",
+        "timestamp": "1786698003",
+        "to_ids": false,
+        "type": "url",
+        "uuid": "0e7342dd-9caf-4c8b-866d-3be5768e8693",
+        "value": "https://api.github.com/repos/stamparm/maltrail/commits/c71760d98290d44f63e5bab5edea66a6605cb1b9",
+        "Tag": [
+          {
+            "colour": "#00833c",
+            "local": false,
+            "name": "misp:threat-level=\"medium-risk\"",
+            "relationship_type": ""
+          },
+          {
+            "colour": "#004646",
+            "local": false,
+            "name": "type:OSINT",
+            "relationship_type": ""
+          }
+        ]
+      },
+      {
+        "category": "External analysis",
+        "comment": "python_injector",
+        "deleted": false,
+        "disable_correlation": false,
+        "last_seen": "2026-08-14T09:00:03+00:00",
+        "timestamp": "1786698004",
+        "to_ids": false,
+        "type": "url",
+        "uuid": "064b1a90-1ae0-4a3d-982d-8e23b355b45b",
+        "value": "https://x.com/Fact_Finder03/status/2088178962065457539",
+        "Tag": [
+          {
+            "colour": "#00833c",
+            "local": false,
+            "name": "misp:threat-level=\"medium-risk\"",
+            "relationship_type": ""
+          },
+          {
+            "colour": "#004646",
+            "local": false,
+            "name": "type:OSINT",
+            "relationship_type": ""
+          }
+        ]
+      },
+      {
+        "category": "External analysis",
+        "comment": "python_injector",
+        "deleted": false,
+        "disable_correlation": false,
+        "last_seen": "2026-08-14T09:00:04+00:00",
+        "timestamp": "1786698004",
+        "to_ids": false,
+        "type": "url",
+        "uuid": "6a71218e-a56b-4745-95c2-df392da17d9d",
+        "value": "https://x.com/Fact_Finder03/status/2082782903671595048",
+        "Tag": [
+          {
+            "colour": "#00833c",
+            "local": false,
+            "name": "misp:threat-level=\"medium-risk\"",
+            "relationship_type": ""
+          },
+          {
+            "colour": "#004646",
+            "local": false,
+            "name": "type:OSINT",
+            "relationship_type": ""
+          }
+        ]
+      },
+      {
+        "category": "External analysis",
+        "comment": "python_injector",
+        "deleted": false,
+        "disable_correlation": false,
+        "last_seen": "2026-08-14T09:00:04+00:00",
+        "timestamp": "1786698004",
+        "to_ids": false,
+        "type": "url",
+        "uuid": "908fd7bb-8b0b-4953-93a2-9c076dd4bf2c",
+        "value": "https://www.virustotal.com/gui/file/390c896dd5f9d0a1708751d453d1b60bf2459b017bf829d3f1f3507933fef309/detection",
+        "Tag": [
+          {
+            "colour": "#00833c",
+            "local": false,
+            "name": "misp:threat-level=\"medium-risk\"",
+            "relationship_type": ""
+          },
+          {
+            "colour": "#004646",
+            "local": false,
+            "name": "type:OSINT",
+            "relationship_type": ""
+          }
+        ]
+      },
+      {
+        "category": "External analysis",
+        "comment": "python_injector",
+        "deleted": false,
+        "disable_correlation": false,
+        "last_seen": "2026-08-14T09:00:04+00:00",
+        "timestamp": "1786698004",
+        "to_ids": false,
+        "type": "url",
+        "uuid": "61c642f8-eaf2-4fe9-84bd-1d6bca17793b",
+        "value": "https://www.virustotal.com/gui/file/1191426749c2f3a6e1c5dadf11ad8ce5bd2ae3225fe11103230112b5b9731669/detection",
+        "Tag": [
+          {
+            "colour": "#00833c",
+            "local": false,
+            "name": "misp:threat-level=\"medium-risk\"",
+            "relationship_type": ""
+          },
+          {
+            "colour": "#004646",
+            "local": false,
+            "name": "type:OSINT",
+            "relationship_type": ""
+          }
+        ]
+      },
+      {
+        "category": "Network activity",
+        "comment": "python_injector",
+        "deleted": false,
+        "disable_correlation": false,
+        "last_seen": "2026-08-14T09:00:04+00:00",
+        "timestamp": "1786698004",
+        "to_ids": true,
+        "type": "ip-dst",
+        "uuid": "08f52de7-dce4-4bcf-bac2-f33f7454410e",
+        "value": "45.61.163.8",
+        "Tag": [
+          {
+            "colour": "#00833c",
+            "local": false,
+            "name": "misp:threat-level=\"medium-risk\"",
+            "relationship_type": ""
+          },
+          {
+            "colour": "#004646",
+            "local": false,
+            "name": "type:OSINT",
+            "relationship_type": ""
+          }
+        ]
+      },
+      {
+        "category": "External analysis",
+        "comment": "fakeapp",
+        "deleted": false,
+        "disable_correlation": false,
+        "last_seen": "2026-08-14T10:00:02+00:00",
+        "timestamp": "1786701603",
+        "to_ids": false,
+        "type": "url",
+        "uuid": "d2b8e615-e5ee-40f9-9f5b-51dc44c838c1",
+        "value": "https://api.github.com/repos/stamparm/maltrail/commits/983d754f1dc1aa0cb79c838cadc3328d65e393bb",
+        "Tag": [
+          {
+            "colour": "#00833c",
+            "local": false,
+            "name": "misp:threat-level=\"medium-risk\"",
+            "relationship_type": ""
+          },
+          {
+            "colour": "#004646",
+            "local": false,
+            "name": "type:OSINT",
+            "relationship_type": ""
+          }
+        ]
+      },
+      {
+        "category": "External analysis",
+        "comment": "fakeapp",
+        "deleted": false,
+        "disable_correlation": false,
+        "last_seen": "2026-08-14T10:00:03+00:00",
+        "timestamp": "1786701603",
+        "to_ids": false,
+        "type": "url",
+        "uuid": "105704f7-a2aa-47eb-a8f5-c6de91b32f7b",
+        "value": "https://x.com/patialavii/status/2088084471027482748",
+        "Tag": [
+          {
+            "colour": "#00833c",
+            "local": false,
+            "name": "misp:threat-level=\"medium-risk\"",
+            "relationship_type": ""
+          },
+          {
+            "colour": "#004646",
+            "local": false,
+            "name": "type:OSINT",
+            "relationship_type": ""
+          }
+        ]
+      },
+      {
+        "category": "Network activity",
+        "comment": "fakeapp",
+        "deleted": false,
+        "disable_correlation": false,
+        "last_seen": "2026-08-14T10:00:03+00:00",
+        "timestamp": "1786701603",
+        "to_ids": true,
+        "type": "domain",
+        "uuid": "3d065f40-fd78-409b-8082-06eb90e31c70",
+        "value": "iseopolo.buzz",
+        "Tag": [
+          {
+            "colour": "#00833c",
+            "local": false,
+            "name": "misp:threat-level=\"medium-risk\"",
+            "relationship_type": ""
+          },
+          {
+            "colour": "#004646",
+            "local": false,
+            "name": "type:OSINT",
+            "relationship_type": ""
+          }
+        ]
+      },
+      {
+        "category": "Network activity",
+        "comment": "fakeapp",
+        "deleted": false,
+        "disable_correlation": false,
+        "last_seen": "2026-08-14T10:00:03+00:00",
+        "timestamp": "1786701604",
+        "to_ids": true,
+        "type": "domain",
+        "uuid": "ce5e09d9-eefc-4018-9c02-d7a765617d68",
+        "value": "doc.iseopolo.buzz",
+        "Tag": [
+          {
+            "colour": "#00833c",
+            "local": false,
+            "name": "misp:threat-level=\"medium-risk\"",
+            "relationship_type": ""
+          },
+          {
+            "colour": "#004646",
+            "local": false,
+            "name": "type:OSINT",
+            "relationship_type": ""
+          }
+        ]
+      }
+    ]
+  }
+}

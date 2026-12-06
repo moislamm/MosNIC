@@ -5,6 +5,7 @@ import type { Device, TimelineEntry, TimelineResponse } from '../api/types'
 import { TIMELINE_TYPES, TIMELINE_TYPE_LABELS } from '../api/types'
 import { Badge, Button, Card, EmptyState, ErrorBox, Pagination, Skeleton, formatDateTime } from '../components/ui'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
 
 const PAGE_SIZE = 25
 
@@ -111,6 +112,7 @@ export default function Timeline() {
       <PageHeader
         title="Timeline"
         sub="Every change on the network — new devices, port changes, scans and findings, newest first"
+        actions={<HelpGuideLink guideId="timeline" />}
       />
       <Card className="mb-4 p-4">
         <p className="text-sm text-slate-500 dark:text-slate-400">

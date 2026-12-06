@@ -97,11 +97,13 @@ class OperationStore:
                                   daemon=True, name=f"upgrader-{op.operation_id}")
         thread.start()
 
-    # Script selection by kind (msf-update added 2026-11-28 —
-    # UPGRADER_CONTRACT.md §12). One operation at a time is enforced
-    # by create(); the script itself refuses while a scan runs.
+    # Script selection by kind (msf-update added 2026-11-28,
+    # syslog-reload added 1.18.0 — UPGRADER_CONTRACT.md §12). One
+    # operation at a time is enforced by create(); the script itself
+    # refuses while a scan runs.
     _SCRIPTS = {"upgrade": "upgrade.sh", "rollback": "rollback.sh",
-                "msf-update": "msf_update.sh"}
+                "msf-update": "msf_update.sh",
+                "syslog-reload": "syslog_reload.sh"}
 
     def _run(self, op: Operation, extra_env: dict) -> None:
         op.state = "running"
@@ -114,8 +116,10 @@ class OperationStore:
                 argv += ["--snapshot-id", str(op.params["snapshot_id"])]
         elif op.kind == "msf-update":
             argv += ["--target-tag", str(op.params["target_tag"])]
-        else:
+        elif op.kind == "rollback":
             argv += ["--snapshot-id", str(op.params["snapshot_id"])]
+        # syslog-reload takes no extra args (the backend regenerates
+        # rsyslog.conf into the shared volume before calling).
         env = dict(os.environ)
         env["OPERATION_LOG"] = str(op.log_path)
         env["MOSNIC_PROJECT_DIR"] = str(self.project_dir)

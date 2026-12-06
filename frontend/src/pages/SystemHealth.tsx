@@ -3,6 +3,7 @@ import { api, getDockerStats, getErrorMessage } from '../api/client'
 import type { DockerContainer, DockerStatsResponse, HealthStatus, ServiceHealthValue } from '../api/types'
 import { Badge, Button, Card, CardHeader, EmptyState, ErrorBox, Skeleton, formatDuration, statusColor } from '../components/ui'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
 
 /** Normalise any service health value to a display label.
  *  Backend may return strings ('up'/'down') or objects ({ok: true},
@@ -92,7 +93,9 @@ export default function SystemHealth() {
   if (loading) {
     return (
       <div>
-        <PageHeader title="System Health" sub="Service status and statistics" />
+        <PageHeader title="System Health" sub="Service status and statistics"
+          actions={<HelpGuideLink guideId="system-health" />}
+        />
         <Skeleton className="h-64" />
       </div>
     )
@@ -123,7 +126,7 @@ export default function SystemHealth() {
       <PageHeader
         title="System Health"
         sub="Live status of MosNIC services — refreshes every 15 seconds"
-        actions={<Button variant="secondary" onClick={() => { load(); loadDocker() }}>Refresh now</Button>}
+        actions={<><HelpGuideLink guideId="system-health" />{<Button variant="secondary" onClick={() => { load(); loadDocker() }}>Refresh now</Button>}</>}
       />
       <div className="grid gap-4 md:grid-cols-3">
         <Card className="p-5">
@@ -180,7 +183,7 @@ export default function SystemHealth() {
             ))}
           </ul>
         ) : (
-          <EmptyState title="No service details reported" sub="The backend did not return per-service status." />
+          <EmptyState title="No service details yet" sub="The backend did not return per-service status. Refresh the page — if it stays empty, the backend is not reporting service health." />
         )}
       </Card>
       <Card className="mt-4">

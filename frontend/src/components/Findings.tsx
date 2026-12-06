@@ -18,6 +18,7 @@ export function findingSource(f: Finding): FindingSource {
   const s = (f.source || '').toLowerCase()
   if (s === 'zap' || s === 'metasploit' || s === 'nuclei') return s
   if (s === 'default-creds') return 'default-creds'
+  if (s === 'misp-ioc') return 'misp-ioc'
   return 'nuclei'
 }
 
@@ -26,11 +27,13 @@ export function sourceLabel(source: FindingSource | string): string {
   if (s === 'zap') return 'ZAP'
   if (s === 'metasploit') return 'Metasploit'
   if (s === 'default-creds') return 'Default credentials'
+  if (s === 'misp-ioc') return 'Known bad addresses'
   return 'Nuclei'
 }
 
 /** Badge colour per source: nuclei blue, ZAP purple, Metasploit orange,
- *  default credentials red (a working login is the most urgent kind). */
+ *  default credentials red (a working login is the most urgent kind),
+ *  known-bad addresses red (a listed address is equally urgent). */
 export function sourceColor(source: FindingSource | string): 'blue' | 'purple' | 'orange' | 'red' {
   switch ((source || '').toLowerCase()) {
     case 'zap':
@@ -38,6 +41,8 @@ export function sourceColor(source: FindingSource | string): 'blue' | 'purple' |
     case 'metasploit':
       return 'orange'
     case 'default-creds':
+      return 'red'
+    case 'misp-ioc':
       return 'red'
     default:
       return 'blue'
@@ -373,7 +378,7 @@ export function FindingsBySourceCounts({
   extraParams?: Record<string, string>
 }) {
   if (!findings.length) return null
-  const counts: Record<FindingSource, number> = { nuclei: 0, zap: 0, metasploit: 0, 'default-creds': 0 }
+  const counts: Record<FindingSource, number> = { nuclei: 0, zap: 0, metasploit: 0, 'default-creds': 0, 'misp-ioc': 0 }
   for (const f of findings) counts[findingSource(f)]++
   return (
     <div className="grid grid-cols-3 gap-3">
@@ -628,7 +633,10 @@ export function FindingDetail({ finding, onFilterCve }: { finding: Finding; onFi
         </div>
         {finding.module && finding.module !== finding.template_id && (
           <div className="sm:col-span-2">
-            <dt className="text-slate-500">{findingSource(finding) === 'metasploit' ? 'Metasploit module' : findingSource(finding) === 'zap' ? 'ZAP plugin' : 'Module'}</dt>
+            {/* 1.23.0: a known-bad-address finding's `module` is the
+                feed name in plain words ("CIRCL threat feed"), so
+                the row says Listed by, not Module. */}
+            <dt className="text-slate-500">{findingSource(finding) === 'metasploit' ? 'Metasploit module' : findingSource(finding) === 'zap' ? 'ZAP plugin' : findingSource(finding) === 'misp-ioc' ? 'Listed by' : 'Module'}</dt>
             <dd className="break-all font-mono text-xs">{finding.module}</dd>
           </div>
         )}
@@ -639,8 +647,12 @@ export function FindingDetail({ finding, onFilterCve }: { finding: Finding; onFi
           </div>
         )}
         <div>
-          <dt className="text-slate-500">Matched</dt>
-          <dd>{formatDateTime(finding.matched_at || finding.created_at)}</dd>
+          {/* 1.23.0: a known-bad-address finding's `matched_at` is
+              "IOC value · first seen <date>" — a sentence, not a
+              timestamp — so it is shown verbatim, never parsed as a
+              date. Other sources keep the formatted date. */}
+          <dt className="text-slate-500">{findingSource(finding) === 'misp-ioc' ? 'Known bad address' : 'Matched'}</dt>
+          <dd>{findingSource(finding) === 'misp-ioc' ? (finding.matched_at || '—') : formatDateTime(finding.matched_at || finding.created_at)}</dd>
         </div>
       </dl>
       {finding.remediation && (
@@ -671,7 +683,9 @@ export function FindingDetail({ finding, onFilterCve }: { finding: Finding; onFi
       )}
       {finding.reference && (
         <div>
-          <p className="font-medium">Reference</p>
+          {/* 1.23.0: a known-bad-address finding's `reference` is the
+              feed's own page — labelled as such, not "Reference". */}
+          <p className="font-medium">{findingSource(finding) === 'misp-ioc' ? 'Feed page' : 'Reference'}</p>
           {/^https?:\/\//i.test(finding.reference) ? (
             <a href={finding.reference} target="_blank" rel="noreferrer" className="mt-1 block break-all text-teal-600 hover:underline">
               {finding.reference}

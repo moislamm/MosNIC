@@ -39,6 +39,9 @@ from ...schemas import (BulkActionIn, ScanCreate, ScanOut, ScanPurgeIn,
 from ...services.audit import write_audit
 from ...services.bulk import (BULK_MAX, describe_filter, describe_ids,
                               require_superadmin, resolve_bulk_action)
+from ...services.owner_scope import (apply_owner_param, apply_owner_scope,
+                                     attach_owner_usernames, is_superadmin,
+                                     require_visible)
 from ...services.scope import (expand_targets, http_status_for, parse_targets,
                               validate_preview)
 
@@ -246,6 +249,8 @@ def create_scan(payload: ScanCreate, request: Request,
                                  f"confirm_target={payload.metasploit_confirm_target}"),
                     user=user, ip_address=request.client.host if request.client else None)
     _enqueue_scan(scan.id, db)
+    # 1.21.0: the created scan carries its owner name in the response.
+    attach_owner_usernames(db, [scan])
     return scan
 
 
@@ -278,19 +283,24 @@ def list_scans(response: Response,
                archived: bool = Query(False, description="True lists only archived scans; default lists only non-archived"),
                from_: str | None = Query(None, alias="from", description="Only scans created at or after this ISO 8601 UTC time"),
                to: str | None = Query(None, description="Only scans created before this ISO 8601 UTC time"),
+               owner: str | None = Query(None, description="Superadmin only: a user id, or 'mine' for the caller's own scans. Ignored for anyone else (their scope is already only-theirs)"),
                skip: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=500),
                db: Session = Depends(get_db), user: User = Depends(require_permission("scans.view"))):
     """List scans, newest first. Response is still a bare JSON list (no
     envelope) so existing callers keep working; the total matching count
     (ignoring skip/limit) is returned in the X-Total-Count header for
     pagination. `search` matches targets (IP/hostname/CIDR text), status
-    or scan_type, case-insensitive."""
+    or scan_type, case-insensitive. Per-user visibility (1.21.0): a
+    non-superadmin sees only their own scans; a superadmin sees all
+    and may narrow with `owner`."""
     try:
         from ...services.dashboard_widgets import parse_range_params
         range_from, range_to = parse_range_params(from_, to)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    q = db.query(Scan).filter(Scan.archived == archived)
+    q = apply_owner_scope(
+        db.query(Scan).filter(Scan.archived == archived), Scan, db, user)
+    q = apply_owner_param(q, Scan, db, user, owner)
     if range_from is not None:
         q = q.filter(Scan.created_at >= range_from)
     if range_to is not None:
@@ -322,6 +332,7 @@ def list_scans(response: Response,
         ))
     total = q.count()
     rows = q.order_by(Scan.created_at.desc()).offset(skip).limit(limit).all()
+    attach_owner_usernames(db, rows)
     response.headers["X-Total-Count"] = str(total)
     return rows
 
@@ -354,14 +365,17 @@ def _ip(request: Request) -> str | None:
 _SCAN_FILTER_KEYS = {"status", "scan_type", "search", "archived"}
 
 
-def _filter_scans_query(db: Session, filt: dict):
+def _filter_scans_query(db: Session, filt: dict, user: User):
     """Apply a bulk filter dict to the scans query, with the same
     validation as GET /scans (unknown status -> 400). Archived
-    defaults to False, matching the list endpoint."""
+    defaults to False, matching the list endpoint. Owner-scoped
+    (1.21.0): a bulk action on a filtered list acts only on the
+    rows the user can see."""
     archived = filt.get("archived", False)
     if not isinstance(archived, bool):
         raise HTTPException(status_code=400, detail="filter.archived must be true or false")
-    q = db.query(Scan).filter(Scan.archived == archived)
+    q = apply_owner_scope(
+        db.query(Scan).filter(Scan.archived == archived), Scan, db, user)
     if filt.get("status"):
         try:
             st = ScanStatus(filt["status"])
@@ -388,7 +402,7 @@ def bulk_archive_scans(payload: BulkActionIn, request: Request, db: Session = De
     if mode == "noop":
         return {"archived": 0, "ids": [], "skipped": []}
     if mode == "filter":
-        q = _filter_scans_query(db, filt)
+        q = _filter_scans_query(db, filt, user)
         total = q.count()
         if total > BULK_MAX:
             raise HTTPException(status_code=400,
@@ -412,6 +426,14 @@ def bulk_archive_scans(payload: BulkActionIn, request: Request, db: Session = De
         if not scan:
             skipped.append({"id": str(sid), "reason": "not found"})
             continue
+        # 1.21.0: a bulk action acts only on rows the user can see —
+        # another user's scan is "not found", never an error (an
+        # error would confirm the scan exists).
+        try:
+            require_visible(db, scan, user, detail="Scan not found")
+        except HTTPException:
+            skipped.append({"id": str(sid), "reason": "not found"})
+            continue
         scan.archived = True
         scan.archived_at = datetime.utcnow()
         done.append(str(sid))
@@ -432,7 +454,7 @@ def bulk_delete_scans(payload: BulkActionIn, request: Request, db: Session = Dep
     if mode == "noop":
         return {"deleted": 0, "ids": [], "skipped": []}
     if mode == "filter":
-        q = _filter_scans_query(db, filt)
+        q = _filter_scans_query(db, filt, user)
         total = q.count()
         if total > BULK_MAX:
             raise HTTPException(status_code=400,
@@ -461,6 +483,12 @@ def bulk_delete_scans(payload: BulkActionIn, request: Request, db: Session = Dep
         if not scan:
             skipped.append({"id": str(sid), "reason": "not found"})
             continue
+        # 1.21.0: another user's scan is "not found" (see bulk-archive).
+        try:
+            require_visible(db, scan, user, detail="Scan not found")
+        except HTTPException:
+            skipped.append({"id": str(sid), "reason": "not found"})
+            continue
         if scan.status in (ScanStatus.PENDING, ScanStatus.RUNNING):
             skipped.append({"id": str(sid),
                             "reason": f"scan is {scan.status.value} — cancel the scan first"})
@@ -481,8 +509,10 @@ def purge_scans(payload: ScanPurgeIn, request: Request, db: Session = Depends(ge
                 user: User = Depends(require_permission("scans.purge"))):
     """Permanently delete scans matching the filters. No filters deletes
     everything (the UI gates this with typed confirmation). Running /
-    pending scans are never deleted — they are counted in `skipped`."""
-    q = db.query(Scan)
+    pending scans are never deleted — they are counted in `skipped`.
+    Owner-scoped (1.21.0): a purge acts only on the caller's own
+    scans (a superadmin's purge is unaffected)."""
+    q = apply_owner_scope(db.query(Scan), Scan, db, user)
     if payload.archived_only:
         q = q.filter(Scan.archived == True)  # noqa: E712
     if payload.older_than_days is not None:
@@ -517,12 +547,12 @@ def purge_scans(payload: ScanPurgeIn, request: Request, db: Session = Depends(ge
 def archive_scan(scan_id: uuid.UUID, request: Request, db: Session = Depends(get_db),
                  user: User = Depends(require_permission("scans.archive"))):
     scan = db.query(Scan).filter(Scan.id == scan_id).first()
-    if not scan:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scan not found")
+    require_visible(db, scan, user, detail="Scan not found")
     scan.archived = True
     scan.archived_at = datetime.utcnow()
     db.commit()
     db.refresh(scan)
+    attach_owner_usernames(db, [scan])
     write_audit(db, action="scan_archived", component="scans",
                 description=f"Scan {scan.id} archived", user=user, ip_address=_ip(request))
     return scan
@@ -532,12 +562,12 @@ def archive_scan(scan_id: uuid.UUID, request: Request, db: Session = Depends(get
 def restore_scan(scan_id: uuid.UUID, request: Request, db: Session = Depends(get_db),
                  user: User = Depends(require_permission("scans.archive"))):
     scan = db.query(Scan).filter(Scan.id == scan_id).first()
-    if not scan:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scan not found")
+    require_visible(db, scan, user, detail="Scan not found")
     scan.archived = False
     scan.archived_at = None
     db.commit()
     db.refresh(scan)
+    attach_owner_usernames(db, [scan])
     write_audit(db, action="scan_restored", component="scans",
                 description=f"Scan {scan.id} restored", user=user, ip_address=_ip(request))
     return scan
@@ -547,8 +577,7 @@ def restore_scan(scan_id: uuid.UUID, request: Request, db: Session = Depends(get
 def delete_scan(scan_id: uuid.UUID, request: Request, db: Session = Depends(get_db),
                 user: User = Depends(require_permission("scans.delete"))):
     scan = db.query(Scan).filter(Scan.id == scan_id).first()
-    if not scan:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scan not found")
+    require_visible(db, scan, user, detail="Scan not found")
     if scan.status in (ScanStatus.PENDING, ScanStatus.RUNNING):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
                             detail="Cancel the scan first — running/pending scans cannot be deleted")
@@ -564,8 +593,8 @@ def delete_scan(scan_id: uuid.UUID, request: Request, db: Session = Depends(get_
 def get_scan(scan_id: uuid.UUID, db: Session = Depends(get_db),
              user: User = Depends(require_permission("scans.view"))):
     scan = db.query(Scan).filter(Scan.id == scan_id).first()
-    if not scan:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scan not found")
+    require_visible(db, scan, user, detail="Scan not found")
+    attach_owner_usernames(db, [scan])
     return scan
 
 
@@ -573,8 +602,7 @@ def get_scan(scan_id: uuid.UUID, db: Session = Depends(get_db),
 def cancel_scan(scan_id: uuid.UUID, request: Request, db: Session = Depends(get_db),
                 user: User = Depends(require_permission("scans.cancel"))):
     scan = db.query(Scan).filter(Scan.id == scan_id).first()
-    if not scan:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scan not found")
+    require_visible(db, scan, user, detail="Scan not found")
     if scan.status in (ScanStatus.COMPLETED, ScanStatus.FAILED, ScanStatus.CANCELLED):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Scan already {scan.status.value}")
     # Cancel is a DB flag + (best-effort) Celery revoke — NEVER os.kill.
@@ -621,8 +649,7 @@ def cancel_scan(scan_id: uuid.UUID, request: Request, db: Session = Depends(get_
 def restart_scan(scan_id: uuid.UUID, request: Request, db: Session = Depends(get_db),
                  user: User = Depends(require_permission("scans.restart"))):
     scan = db.query(Scan).filter(Scan.id == scan_id).first()
-    if not scan:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scan not found")
+    require_visible(db, scan, user, detail="Scan not found")
     if scan.status == ScanStatus.RUNNING:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Scan is running")
     scan.status = ScanStatus.PENDING
@@ -656,6 +683,7 @@ def restart_scan(scan_id: uuid.UUID, request: Request, db: Session = Depends(get
             _enqueue_scan(scan.id, db)
     except Exception:
         logger.exception("Failed to enqueue restarted scan %s", scan.id)
+    attach_owner_usernames(db, [scan])
     return scan
 
 
@@ -663,8 +691,7 @@ def restart_scan(scan_id: uuid.UUID, request: Request, db: Session = Depends(get
 def scan_output(scan_id: uuid.UUID, db: Session = Depends(get_db),
                 user: User = Depends(require_permission("scans.view"))):
     scan = db.query(Scan).filter(Scan.id == scan_id).first()
-    if not scan:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scan not found")
+    require_visible(db, scan, user, detail="Scan not found")
     raw = ""
     if scan.raw_output_path and os.path.exists(scan.raw_output_path):
         try:

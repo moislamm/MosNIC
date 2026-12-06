@@ -1,8 +1,9 @@
 """Global search registries + per-kind queries (MosNIC 1.17.0,
 global-search-brief.md).
 
-One endpoint (GET /api/v1/search?q=) searches six kinds in a fixed
-order — Pages, Settings, Devices, Scans, Findings, Reports — and
+One endpoint (GET /api/v1/search?q=) searches seven kinds in a fixed
+order — Pages, Settings, Devices, Scans, Findings, Config drift,
+Reports — and
 returns at most 5 rows per data kind with honest totals. Every kind
 is gated server-side by its existing view permission before the
 query runs, so a user never receives a result they cannot open.
@@ -26,7 +27,9 @@ from sqlalchemy import String as SAString
 from sqlalchemy import cast, func, or_
 from sqlalchemy.orm import Session
 
-from ..models import Device, Report, Scan, Setting, VulnerabilityFinding
+from ..models import (ConfigDriftFinding, Device, Report, Scan, Setting,
+                      VulnerabilityFinding)
+from .owner_scope import (apply_findings_scope, apply_owner_scope)
 
 MAX_QUERY_LEN = 100
 PER_KIND_LIMIT = 5
@@ -36,11 +39,14 @@ _CVE_IN_TEXT_RE = re.compile(r"CVE-\d{4}-\d{4,7}", re.IGNORECASE)
 
 # ---------------------------------------------------------------------------
 # Page registry — a copy of frontend/src/components/Layout.tsx NAV_ITEMS
-# (42 entries) + /profile + the 13 dashboard-tab routes (1.17.7, below),
-# with the group label each entry belongs to (NAV_GROUP_DEFS; Dashboard
-# and My settings are top-level).
+# (55 entries) + /profile + the 14 dashboard-tab routes (1.17.7, below),
+# with the group label each entry belongs to (NAV_GROUP_DEFS; Dashboard,
+# My settings and Help index are top-level).
 # ---------------------------------------------------------------------------
-# Each entry: to / label / group / perm / admin_only / hide_when_off.
+# Each entry: to / label / group / perm / admin_only /
+# disabled_when_off / disabled_when_setting_off. 1.30.1 D1: the nav
+# greys out off engines instead of hiding them, so these fields are
+# parity metadata only — search never hides a page for being off.
 PAGE_REGISTRY: list[dict] = [
     {"to": "/", "label": "Dashboard", "group": "MosNIC", "perm": "dashboard.view"},
     {"to": "/scans/new", "label": "New Scan", "group": "Scans", "perm": "scans.create"},
@@ -53,27 +59,66 @@ PAGE_REGISTRY: list[dict] = [
     {"to": "/timeline", "label": "Timeline", "group": "Discovery", "perm": "inventory.view"},
     {"to": "/topology", "label": "Topology", "group": "Discovery", "perm": "inventory.view"},
     {"to": "/vulnerabilities", "label": "Vulnerabilities", "group": "Discovery", "perm": "findings.view"},
+    # 1.28.0 patch tracking: the Patch page, right after
+    # Vulnerabilities (its sibling — patch status is judged
+    # vulnerability data). NOTE: the parity test
+    # (test_global_search_1_17_0.py::test_parity_pages) requires a
+    # matching "Patch tracking" NAV_ITEMS entry in frontend
+    # Layout.tsx — until that lands, the parity test fails on this
+    # entry alone.
+    {"to": "/patches", "label": "Patch tracking", "group": "Discovery", "perm": "patch.view", "disabled_when_setting_off": "patch_tracking_enabled"},
     {"to": "/exposure", "label": "External Exposure", "group": "Discovery", "perm": "findings.view"},
     {"to": "/nmap", "label": "Nmap", "group": "Discovery", "perm": "scans.create"},
-    {"to": "/harvester", "label": "theHarvester", "group": "Discovery", "perm": "harvester.view"},
-    {"to": "/masscan", "label": "Masscan", "group": "Discovery", "perm": "masscan.view"},
-    {"to": "/amass", "label": "Amass", "group": "Discovery", "perm": "amass.view"},
-    {"to": "/whatweb", "label": "WhatWeb", "group": "Discovery", "perm": "whatweb.view"},
-    {"to": "/nikto", "label": "Nikto", "group": "Discovery", "perm": "nikto.view"},
-    {"to": "/gobuster", "label": "Gobuster", "group": "Discovery", "perm": "gobuster.view"},
-    {"to": "/ffuf", "label": "ffuf", "group": "Discovery", "perm": "ffuf.view"},
-    {"to": "/snmp", "label": "SNMP", "group": "Discovery", "perm": "snmp.view"},
-    {"to": "/zmap", "label": "ZMap", "group": "Discovery", "perm": "zmap.view"},
-    {"to": "/prowler", "label": "Prowler", "group": "Discovery", "perm": "prowler.view", "hide_when_off": "prowler"},
-    {"to": "/massdns", "label": "massdns", "group": "Discovery", "perm": "massdns.view", "hide_when_off": "massdns"},
-    {"to": "/subfinder", "label": "subfinder", "group": "Discovery", "perm": "subfinder.view", "hide_when_off": "subfinder"},
+    {"to": "/harvester", "label": "theHarvester", "group": "Discovery", "perm": "harvester.view", "disabled_when_off": "harvester"},
+    {"to": "/masscan", "label": "Masscan", "group": "Discovery", "perm": "masscan.view", "disabled_when_off": "masscan"},
+    {"to": "/amass", "label": "Amass", "group": "Discovery", "perm": "amass.view", "disabled_when_off": "amass"},
+    {"to": "/whatweb", "label": "WhatWeb", "group": "Discovery", "perm": "whatweb.view", "disabled_when_off": "whatweb"},
+    {"to": "/nikto", "label": "Nikto", "group": "Discovery", "perm": "nikto.view", "disabled_when_off": "nikto"},
+    {"to": "/gobuster", "label": "Gobuster", "group": "Discovery", "perm": "gobuster.view", "disabled_when_off": "gobuster"},
+    {"to": "/ffuf", "label": "ffuf", "group": "Discovery", "perm": "ffuf.view", "disabled_when_off": "ffuf"},
+    {"to": "/snmp", "label": "SNMP", "group": "Deep Discovery", "perm": "snmp.view", "disabled_when_off": "snmp"},
+    {"to": "/zmap", "label": "ZMap", "group": "Discovery", "perm": "zmap.view", "disabled_when_off": "zmap"},
+    # 1.27.0 Deep Discovery: one page per method, each in the Deep
+    # Discovery nav group (SNMP moved there too — same entry,
+    # extended in place). disabledWhenOff mirrors Layout.tsx NAV_ITEMS;
+    # correlation follows correlation_enabled instead (no engine toggle).
+    {"to": "/neighbours", "label": "Neighbours", "group": "Deep Discovery", "perm": "neighbours.view", "disabled_when_off": "neighbours"},
+    {"to": "/wmi", "label": "WMI", "group": "Deep Discovery", "perm": "wmi.view", "disabled_when_off": "wmi"},
+    # 1.28.0 SSH collector (parallel agent's page; the frontend nav
+    # row already exists — this entry is the backend half the parity
+    # test requires). Label/perm/disabledWhenOff/group copied from
+    # Layout.tsx NAV_ITEMS.
+    {"to": "/ssh", "label": "SSH", "group": "Deep Discovery", "perm": "ssh.view", "disabled_when_off": "ssh"},
+    {"to": "/sweep", "label": "LAN sweep", "group": "Deep Discovery", "perm": "sweep.view", "disabled_when_off": "sweep"},
+    {"to": "/zeroconf", "label": "mDNS / SSDP", "group": "Deep Discovery", "perm": "zeroconf.view", "disabled_when_off": "zeroconf"},
+    {"to": "/banner", "label": "Banner", "group": "Deep Discovery", "perm": "banner.view", "disabled_when_off": "banner"},
+    {"to": "/flow", "label": "Flow", "group": "Deep Discovery", "perm": "flow.view", "disabled_when_off": "flow"},
+    {"to": "/correlation", "label": "Correlation", "group": "Deep Discovery", "perm": "correlation.view", "disabled_when_setting_off": "correlation_enabled"},
+    {"to": "/firewall", "label": "Firewall", "group": "Deep Discovery", "perm": "firewall.view", "disabled_when_off": "firewall"},
+    {"to": "/prowler", "label": "Prowler", "group": "Discovery", "perm": "prowler.view", "disabled_when_off": "prowler"},
+    {"to": "/massdns", "label": "massdns", "group": "Discovery", "perm": "massdns.view", "disabled_when_off": "massdns"},
+    {"to": "/subfinder", "label": "subfinder", "group": "Discovery", "perm": "subfinder.view", "disabled_when_off": "subfinder"},
     {"to": "/reports", "label": "Reports", "group": "Reports", "perm": "reports.view"},
     {"to": "/reports/branding", "label": "Report Branding", "group": "Reports", "perm": "reports.view"},
     {"to": "/reports/scheduled", "label": "Scheduled Reports", "group": "Reports", "perm": "reports.view"},
     {"to": "/integrations", "label": "API", "group": "Administration", "perm": "dashboard.view"},
     {"to": "/netbox", "label": "NetBox", "group": "Discovery", "perm": "inventory.view"},
     {"to": "/arp-sync", "label": "ARP sync", "group": "Discovery", "perm": "arpsync.view"},
+    # 1.29.0 Config drift (parallel agent's page; the frontend nav row
+    # already exists — this entry is the backend half the parity test
+    # requires). Label/perm/disabledWhenOff/group copied from Layout.tsx
+    # NAV_ITEMS. Like /patches, a Discovery-group page with a desc but
+    # no subgroup in the nav.
+    {"to": "/config-drift", "label": "Config drift", "group": "Discovery", "perm": "config_drift.view", "disabled_when_off": "config_drift"},
     {"to": "/syslog", "label": "Syslog / SIEM", "group": "Administration", "perm": "syslog.view"},
+    {"to": "/syslog-ingest", "label": "Syslog ingest", "group": "Logs", "perm": "syslog_ingest.view", "disabled_when_off": "syslog_ingest"},
+    # 1.30.5 NetFlow traffic analysis: the Traffic page, in the Logs
+    # group next to Syslog ingest (both are ingest/analysis engines).
+    # disabled_when_setting_off reads the single traffic_enabled
+    # toggle directly — there is no "traffic" ENGINE_SPECS slug
+    # (only traffic.view/traffic.manage keys exist by design, so no
+    # engine row would ever resolve a disabledWhenOff slug).
+    {"to": "/traffic", "label": "Traffic", "group": "Logs", "perm": "traffic.view", "disabled_when_setting_off": "traffic_enabled"},
     {"to": "/schedules", "label": "Scheduled Scans", "group": "Scans", "perm": "schedules.manage"},
     {"to": "/profiles", "label": "Scan Profiles", "group": "Scans", "perm": "profiles.manage"},
     {"to": "/notifications", "label": "Notifications", "group": "Administration", "perm": "notifications.manage"},
@@ -82,6 +127,10 @@ PAGE_REGISTRY: list[dict] = [
     {"to": "/logs", "label": "System Logs", "group": "System", "perm": "audit.view"},
     {"to": "/settings", "label": "System settings", "group": "Administration", "perm": "settings.view"},
     {"to": "/my-settings", "label": "My settings", "group": "My settings", "perm": "dashboard.view"},
+    # 1.30.4 Help index: top-level nav item (dashboard.view). Group
+    # "MosNIC" mirrors the Dashboard — the parity test does not check
+    # the group of top-level items.
+    {"to": "/help", "label": "Help index", "group": "MosNIC", "perm": "dashboard.view"},
     {"to": "/health", "label": "System Health", "group": "System", "perm": "system.view"},
     {"to": "/updates", "label": "Updates", "group": "Administration", "perm": "updates.manage", "admin_only": True},
     # Not in NAV_ITEMS (reached from the header chip) — the parity
@@ -89,8 +138,10 @@ PAGE_REGISTRY: list[dict] = [
     {"to": "/profile", "label": "Profile", "group": "My settings", "perm": "dashboard.view"},
     # Dashboard tabs (1.17.7): one route per engine tab, reached from
     # the tab strip on /dashboard — not in NAV_ITEMS, so the parity
-    # test allows these thirteen extra entries. Labels match the tab
-    # strip; hide_when_off matches the tab hiding rule.
+    # test allows these fourteen extra entries. Labels match the tab
+    # strip; hide_when_off matches the tab hiding rule. 1.30.1 D2
+    # adds the Deep Discovery group tab (no hide_when_off — the
+    # /dashboard/tabs endpoint decides its visibility).
     {"to": "/dashboard/nmap", "label": "Nmap dashboard", "group": "Dashboard", "perm": "scans.create"},
     {"to": "/dashboard/masscan", "label": "Masscan dashboard", "group": "Dashboard", "perm": "masscan.view"},
     {"to": "/dashboard/zmap", "label": "ZMap dashboard", "group": "Dashboard", "perm": "zmap.view"},
@@ -104,11 +155,12 @@ PAGE_REGISTRY: list[dict] = [
     {"to": "/dashboard/ffuf", "label": "ffuf dashboard", "group": "Dashboard", "perm": "ffuf.view"},
     {"to": "/dashboard/snmp", "label": "SNMP dashboard", "group": "Dashboard", "perm": "snmp.view"},
     {"to": "/dashboard/prowler", "label": "Prowler dashboard", "group": "Dashboard", "perm": "prowler.view", "hide_when_off": "prowler"},
+    {"to": "/dashboard/deep-discovery", "label": "Deep Discovery dashboard", "group": "Dashboard", "perm": "dashboard.view"},
 ]
 
 # ---------------------------------------------------------------------------
 # Settings registry — a copy of frontend/src/pages/Settings.tsx
-# SECTION_KEYS (24 sections; 'purge' joined the registry in 1.17.11
+# SECTION_KEYS (35 sections; 'purge' joined the registry in 1.17.11
 # when it gained its first settings key, arp_runs_keep_last) plus the
 # five My Settings cards from frontend/src/pages/MySettings.tsx.
 # Each entry: id / title / page / perm / keys (backend key names) /
@@ -124,7 +176,12 @@ SETTINGS_REGISTRY: list[dict] = [
                   "classification", "hosts", "dns", "domain", "server"]},
     {"id": "seed-discovery", "title": "Seed discovery — SNMP & WMI", "page": "/settings", "perm": "settings.view",
      "keys": ["snmp_community", "snmp_use_default_community", "wmi_username", "wmi_password", "wmi_domain"],
-     "keywords": ["seed", "discovery", "snmp", "wmi", "community", "username", "password", "domain"]},
+     # 1.28.0: ssh_username / ssh_password are NOT settings keys —
+     # the SSH login lives in the vault (kind ssh_password), so they
+     # must never appear here: the parity test requires this list to
+     # match SECTION_KEYS['seed-discovery'] exactly, and the
+     # frontend deliberately leaves them out of SECTION_KEYS.
+     "keywords": ["seed", "discovery", "snmp", "wmi", "ssh", "community", "username", "password", "domain"]},
     {"id": "engine-harvester", "title": "theHarvester", "page": "/settings", "perm": "settings.view",
      "keys": ["harvester_enabled", "harvester_default_sources", "harvester_limit_per_source",
               "harvester_timeout_seconds", "harvester_dns_lookup"],
@@ -148,8 +205,77 @@ SETTINGS_REGISTRY: list[dict] = [
      "keys": ["ffuf_enabled", "ffuf_threads", "ffuf_auto_calibrate", "ffuf_match_codes", "ffuf_wordlist"],
      "keywords": ["ffuf", "fuzzing", "fuzz", "threads", "calibrate", "match codes", "wordlist"]},
     {"id": "engine-snmp", "title": "SNMP", "page": "/settings", "perm": "settings.view",
-     "keys": ["snmp_enabled", "snmp_version", "snmp_timeout_seconds", "snmp_retries", "snmp_communities"],
-     "keywords": ["snmp", "snmpwalk", "onesixtyone", "version", "timeout", "retries", "communities"]},
+     "keys": ["snmp_enabled", "snmp_version", "snmp_timeout_seconds", "snmp_retries", "snmp_communities",
+              "snmp_mib_groups", "snmp_v3_default_user", "snmp_trap_listener", "snmp_trap_port",
+              "snmp_poll_minutes"],
+     "keywords": ["snmp", "snmpwalk", "onesixtyone", "version", "timeout", "retries", "communities",
+                  "mib", "groups", "v3", "user", "trap", "listener", "port", "poll"]},
+    # 1.27.0 Deep Discovery methods (brief §8.2) — one section per
+    # method, each with its own Save. Titles are the bare engine names
+    # the EngineRows carry (1.17.13 parity rule).
+    {"id": "engine-neighbours", "title": "Neighbours", "page": "/settings", "perm": "settings.view",
+     "keys": ["neighbours_enabled", "neighbours_cdp", "neighbours_lldp", "neighbours_capture_helper",
+              "neighbours_max_hops", "neighbours_max_hosts"],
+     "keywords": ["neighbours", "cdp", "lldp", "capture", "helper", "hops", "hosts", "topology", "links"]},
+    {"id": "engine-wmi", "title": "WMI", "page": "/settings", "perm": "settings.view",
+     "keys": ["wmi_enabled", "wmi_domain", "wmi_username", "wmi_transport_preference", "wmi_timeout_seconds"],
+     "keywords": ["wmi", "windows", "winrm", "cim", "dcim", "psremoting", "domain", "username", "transport", "timeout"]},
+    {"id": "engine-sweep", "title": "LAN sweep", "page": "/settings", "perm": "settings.view",
+     "keys": ["sweep_enabled", "sweep_arp", "sweep_icmp", "sweep_dns", "sweep_netbios", "sweep_dhcp",
+              "sweep_seeds", "sweep_exclusions", "sweep_max_hosts"],
+     "keywords": ["sweep", "lan", "arp", "icmp", "dns", "netbios", "dhcp", "census", "seeds", "exclusions", "hosts"]},
+    {"id": "engine-zeroconf", "title": "mDNS / SSDP", "page": "/settings", "perm": "settings.view",
+     "keys": ["zeroconf_enabled", "zeroconf_listen_seconds"],
+     "keywords": ["zeroconf", "mdns", "bonjour", "ssdp", "upnp", "advertised", "services", "listen"]},
+    {"id": "engine-banner", "title": "Banner", "page": "/settings", "perm": "settings.view",
+     "keys": ["banner_enabled", "banner_ssh_ports", "banner_http_ports"],
+     "keywords": ["banner", "ssh", "http", "fingerprint", "host-key", "ports"]},
+    # 1.30.5 NetFlow traffic analysis (netflow-brief.md §6.2): the
+    # Traffic section replaces the Flow section — traffic_enabled is
+    # the single toggle for the listener and the aggregation, and
+    # flow_ports (the listener ports) lives here too so the whole
+    # traffic story is one section. flow_enabled /
+    # flow_retention_days / flow_max_rows are dormant after
+    # migration 0046 and are not registry keys any more.
+    {"id": "traffic", "title": "Traffic (NetFlow)", "page": "/settings", "perm": "settings.view",
+     "keys": ["traffic_enabled", "flow_ports", "traffic_5m_retention_days", "traffic_hourly_retention_days",
+              "traffic_raw_retention_hours", "traffic_raw_cap_rows", "traffic_ioc_matching"],
+     "keywords": ["traffic", "netflow", "sflow", "ipfix", "flow", "listener", "collector", "rollup", "retention", "ports", "ioc"]},
+    {"id": "engine-firewall", "title": "Firewall", "page": "/settings", "perm": "settings.view",
+     "keys": ["firewall_enabled", "firewall_vendor", "firewall_collection", "firewall_unused_days",
+              "firewall_poll_minutes"],
+     "keywords": ["firewall", "opnsense", "rules", "nat", "vpn", "objects", "collection", "unused", "poll"]},
+    # 1.28.0 SSH collector (parallel agent's section; the frontend
+    # SECTION_KEYS['engine-ssh'] already exists — this entry is the
+    # backend half the parity test requires). Keys copied from the
+    # frontend; title is the EngineRow name ('SSH').
+    {"id": "engine-ssh", "title": "SSH", "page": "/settings", "perm": "settings.view",
+     "keys": ["ssh_enabled", "ssh_command_timeout_seconds", "ssh_connect_timeout_seconds"],
+     "keywords": ["ssh", "linux", "packages", "inventory", "timeout", "connect"]},
+    # 1.28.0 patch tracking: the Updates section (Settings → Updates)
+    # — patch_tracking_enabled is the kill-switch, patch_score_enabled
+    # gates the posture-score component. Keys must match the frontend
+    # SECTION_KEYS['updates'] exactly (parity test).
+    {"id": "updates", "title": "Updates", "page": "/settings", "perm": "settings.view",
+     "keys": ["patch_tracking_enabled", "patch_score_enabled"],
+     "keywords": ["updates", "patch", "tracking", "score", "advisories", "nvd", "kev"]},
+    # 1.29.0 Config drift: the Config drift section (Settings → Config
+    # drift) — enabled is the kill-switch, hour/minute the nightly
+    # run, retention the purge window. Keys must match the frontend
+    # SECTION_KEYS['config-drift'] exactly (parity test).
+    {"id": "config-drift", "title": "Config drift", "page": "/settings", "perm": "settings.view",
+     "keys": ["config_drift_enabled", "config_drift_hour", "config_drift_minute", "config_drift_retention_days"],
+     "keywords": ["config", "drift", "baseline", "golden", "collector", "credentials", "nightly", "retention", "assignment"]},
+    {"id": "discovery-correlation", "title": "Correlation", "page": "/settings", "perm": "settings.view",
+     "keys": ["correlation_enabled", "correlation_auto_resolve_dhcp_churn", "correlation_disappeared_polls",
+              "correlation_run_on_ingest"],
+     "keywords": ["correlation", "conflicts", "merge", "devices", "auto-resolve", "dhcp", "churn", "ingest"]},
+    {"id": "discovery-polling", "title": "Discovery polling", "page": "/settings", "perm": "settings.view",
+     "keys": ["discovery_poll_enabled", "discovery_poll_interval_minutes", "discovery_poll_targets"],
+     "keywords": ["polling", "discovery", "poll", "interval", "targets", "schedule"]},
+    {"id": "appearance", "title": "Appearance", "page": "/settings", "perm": "settings.view",
+     "keys": [],
+     "keywords": ["appearance", "theme", "dark", "light", "icons", "colour", "color"]},
     {"id": "engine-zmap", "title": "ZMap", "page": "/settings", "perm": "settings.view",
      "keys": ["zmap_enabled", "zmap_default_rate", "zmap_timeout_seconds", "zmap_max_runtime_seconds", "zmap_cooldown_seconds"],
      "keywords": ["zmap", "port scanner", "rate", "timeout", "runtime", "cooldown"]},
@@ -163,9 +289,13 @@ SETTINGS_REGISTRY: list[dict] = [
     {"id": "engine-subfinder", "title": "subfinder", "page": "/settings", "perm": "settings.view",
      "keys": ["subfinder_enabled", "subfinder_all", "subfinder_recursive", "subfinder_sources", "subfinder_timeout_seconds"],
      "keywords": ["subfinder", "subdomain", "discovery", "passive", "recursive", "sources"]},
-    {"id": "engine-credentials", "title": "Engine credentials", "page": "/settings", "perm": "settings.view",
+    # 1.30.1 D4: the one home for credentials (title renamed from
+    # "Engine credentials" — the SectionCard title changed with
+    # it, and the parity test requires the two to match).
+    {"id": "engine-credentials", "title": "Credentials", "page": "/settings", "perm": "settings.view",
      "keys": [],
-     "keywords": ["credentials", "cloud", "aws", "azure", "gcp", "keys", "secrets", "api"]},
+     "keywords": ["credentials", "cloud", "aws", "azure", "gcp", "keys", "secrets", "api",
+                  "snmp", "community", "wmi", "ssh", "login", "scope", "device", "group", "tag", "engine"]},
     {"id": "radius", "title": "RADIUS authentication", "page": "/settings", "perm": "settings.view",
      "keys": ["radius_enabled", "radius_host", "radius_port", "radius_secret", "radius_timeout",
               "radius_retries", "radius_role_map"],
@@ -182,7 +312,15 @@ SETTINGS_REGISTRY: list[dict] = [
     {"id": "syslog", "title": "Syslog / SIEM", "page": "/settings", "perm": "settings.view",
      "keys": ["syslog_enabled", "syslog_hostname", "syslog_pen", "syslog_max_queued"],
      "keywords": ["syslog", "siem", "logs", "destination", "hostname", "pen", "queue"]},
-    {"id": "totp", "title": "Two-factor authentication (roles)", "page": "/settings", "perm": "settings.view",
+    {"id": "syslog-ingest", "title": "Syslog ingest", "page": "/settings", "perm": "settings.view",
+     "keys": ["syslog_ingest_enabled", "syslog_ingest_owned_networks", "syslog_ingest_raw_retention_hours", "syslog_ingest_raw_cap_rows", "syslog_ingest_minute_retention_days", "syslog_ingest_hourly_retention_days", "syslog_ingest_rate_threshold", "syslog_ingest_rate_window_minutes", "syslog_ingest_flood_threshold", "syslog_ingest_silent_minutes", "syslog_ingest_alert_cooldown_minutes", "syslog_ingest_global_rate_cap", "syslog_ingest_dns_enabled"],
+     "keywords": ["syslog", "ingest", "logs", "receiver", "owned", "rollup", "retention", "rate", "flood", "silent", "dns", "opnsense", "suricata", "unbound", "cisco-ios", "cisco-nxos", "cisco-asa", "cisco", "paloalto", "fortigate", "fortinet", "juniper", "checkpoint", "sophos", "meraki", "aruba", "vmware", "windows", "linux"]},
+    {"id": "threat-intel", "title": "Threat intelligence feeds", "page": "/settings", "perm": "settings.view",
+     "keys": ["ioc_enabled", "ioc.feeds", "ioc_event_max_age_days", "ioc_allowlist", "ioc_blocklist_token",
+              "abusech_auth_key", "cve_watch_list"],
+     "keywords": ["threat", "intelligence", "ioc", "feeds", "circl", "botvrij", "spamhaus", "drop",
+                  "blocklist", "suricata", "cve", "watch", "allowlist", "token", "known bad"]},
+    {"id": "totp", "title": "Two-factor authentication", "page": "/settings", "perm": "settings.view",
      "keys": ["totp_required_roles"],
      "keywords": ["two-factor", "2fa", "authenticator", "roles", "totp"]},
     {"id": "arp-sources", "title": "ARP sources", "page": "/settings", "perm": "settings.view",
@@ -193,6 +331,10 @@ SETTINGS_REGISTRY: list[dict] = [
      "keywords": ["arp", "retention", "runs", "sync", "keep", "purge", "data retention"]},
     # My Settings cards (frontend/src/pages/MySettings.tsx) — the
     # user's own settings, gated by dashboard.view, not settings.view.
+    # 1.27.0 adds the Appearance card (theme + topology icon set).
+    {"id": "appearance", "title": "Appearance", "page": "/my-settings", "perm": "dashboard.view",
+     "keys": [],
+     "keywords": ["appearance", "theme", "dark", "light", "icons", "colour", "color"]},
     {"id": "dashboard", "title": "Dashboard", "page": "/my-settings", "perm": "dashboard.view",
      "keys": [],
      "keywords": ["dashboard", "widgets", "layout", "reset", "empty"]},
@@ -223,6 +365,14 @@ REPORT_TYPE_LABELS = {
     "arp-changes": "ARP changes",
     "arp-conflicts": "ARP conflicts",
     "arp-sources": "ARP sources",
+    # 1.27.0 Deep Discovery report types (brief §7).
+    "topology": "Topology",
+    "device-detail": "Device detail",
+    "change": "Discovery changes",
+    "correlation": "Correlation",
+    "firewall-rules": "Firewall rules",
+    "firewall-nat": "Firewall NAT",
+    "firewall-security": "Firewall security",
 }
 
 
@@ -245,14 +395,15 @@ def _engine_enabled_map(db: Session) -> dict[str, bool]:
 
 
 def _page_visible(entry: dict, perms: set[str], is_superadmin: bool,
-                  engine_enabled: dict[str, bool]) -> bool:
-    """The same rule as Layout.tsx isVisible(): permission first,
-    then engine-off hiding for hideWhenOff entries. A page is also
-    visible when the user is a superadmin and the entry is adminOnly
-    (the frontend shows it for isAdmin even without the perm)."""
-    slug = entry.get("hide_when_off")
-    if slug and not engine_enabled.get(slug, False):
-        return False
+                  engine_enabled: dict[str, bool] | None = None) -> bool:
+    """The same rule as Layout.tsx isVisible() (1.30.1 D1):
+    permission only — an off engine greys out in the nav, it never
+    hides, so search never hides its page either. `engine_enabled`
+    is kept (callers still pass it) but deliberately ignored; the
+    disabled_when_off fields above are parity metadata only. A page
+    is also visible when the user is a superadmin and the entry is
+    adminOnly (the frontend shows it for isAdmin even without the
+    perm)."""
     if entry["perm"] in perms:
         return True
     return bool(entry.get("admin_only")) and is_superadmin
@@ -344,9 +495,11 @@ def _scan_result(scan: Scan) -> dict:
             "to": f"/scans/{scan.id}"}
 
 
-def search_scans(db: Session, query: str) -> tuple[int, list[dict]]:
+def search_scans(db: Session, query: str, user=None) -> tuple[int, list[dict]]:
     """Same predicates as GET /scans ?search= (targets JSON cast to
-    text, status, scan_type — all ilike)."""
+    text, status, scan_type — all ilike). Per-user scoped (1.21.0)
+    when `user` is given: a non-superadmin's search never surfaces
+    another user's scan (the result links straight to the scan)."""
     like = f"%{query}%"
     q = (db.query(Scan)
          .filter(Scan.archived == False)  # noqa: E712
@@ -354,6 +507,8 @@ def search_scans(db: Session, query: str) -> tuple[int, list[dict]]:
                      cast(Scan.status, SAString).ilike(like),
                      Scan.scan_type.ilike(like)))
          .order_by(Scan.created_at.desc()))
+    if user is not None:
+        q = apply_owner_scope(q, Scan, db, user)
     total = q.count()
     rows = q.limit(PER_KIND_LIMIT).all()
     return total, [_scan_result(s) for s in rows]
@@ -381,10 +536,11 @@ def _finding_result(finding: VulnerabilityFinding, query: str) -> dict:
     return {"title": finding.name, "subtitle": subtitle, "to": to}
 
 
-def search_findings(db: Session, query: str) -> tuple[int, list[dict]]:
+def search_findings(db: Session, query: str, user=None) -> tuple[int, list[dict]]:
     """Same predicates as GET /findings ?search= (template id, name,
     host, matched URL — ilike) plus the CVE branch: a CVE-shaped
-    query also matches the reference/description cve path."""
+    query also matches the reference/description cve path.
+    Per-user scoped (1.21.0, D3) when `user` is given."""
     like = f"%{query}%"
     conditions = [VulnerabilityFinding.template_id.ilike(like),
                   VulnerabilityFinding.name.ilike(like),
@@ -399,6 +555,8 @@ def search_findings(db: Session, query: str) -> tuple[int, list[dict]]:
          .filter(VulnerabilityFinding.archived == False)  # noqa: E712
          .filter(or_(*conditions))
          .order_by(VulnerabilityFinding.created_at.desc()))
+    if user is not None:
+        q = apply_findings_scope(q, db, user)
     total = q.count()
     rows = q.limit(PER_KIND_LIMIT).all()
     return total, [_finding_result(r, query) for r in rows]
@@ -414,18 +572,54 @@ def _report_result(report: Report) -> dict:
             "to": f"/reports?search={quote(report.title)}"}
 
 
-def search_reports(db: Session, query: str) -> tuple[int, list[dict]]:
+def search_reports(db: Session, query: str, user=None) -> tuple[int, list[dict]]:
     """Title or report type (ilike) — the same filter the new
-    ?search= on GET /reports applies."""
+    ?search= on GET /reports applies. Per-user scoped (1.21.0)
+    when `user` is given."""
     like = f"%{query}%"
     q = (db.query(Report)
          .filter(Report.archived == False)  # noqa: E712
          .filter(or_(Report.title.ilike(like),
                      Report.report_type.ilike(like)))
          .order_by(Report.created_at.desc()))
+    if user is not None:
+        q = apply_owner_scope(q, Report, db, user)
     total = q.count()
     rows = q.limit(PER_KIND_LIMIT).all()
     return total, [_report_result(r) for r in rows]
+
+
+def _drift_finding_result(finding: ConfigDriftFinding, device_label: str | None) -> dict:
+    subtitle = f"{device_label or 'Unknown device'} · {finding.severity}"
+    if finding.device_id:
+        to = f"/config-drift?device={finding.device_id}"
+    else:
+        to = "/config-drift"
+    return {"title": finding.change_summary, "subtitle": subtitle, "to": to}
+
+
+def search_drift_findings(db: Session, query: str, user=None) -> tuple[int, list[dict]]:
+    """1.29.0 Config drift: change_summary or severity (ilike),
+    mirroring search_findings. Owner-scoped (1.21.0) when `user` is
+    given — nightly NULL-owner findings are superadmin-only (Q11),
+    exactly like GET /config-drift, so a junior never sees them in
+    search either. Change summaries never carry secret values
+    (phase 1), so the title is safe to show."""
+    like = f"%{query}%"
+    q = (db.query(ConfigDriftFinding)
+         .filter(or_(ConfigDriftFinding.change_summary.ilike(like),
+                     ConfigDriftFinding.severity.ilike(like)))
+         .order_by(ConfigDriftFinding.created_at.desc()))
+    if user is not None:
+        q = apply_owner_scope(q, ConfigDriftFinding, db, user)
+    total = q.count()
+    rows = q.limit(PER_KIND_LIMIT).all()
+    labels: dict = {}
+    ids = [r.device_id for r in rows if r.device_id]
+    if ids:
+        for d in db.query(Device).filter(Device.id.in_(ids)).all():
+            labels[d.id] = d.hostname or d.ip
+    return total, [_drift_finding_result(r, labels.get(r.device_id)) for r in rows]
 
 
 # show_all targets (brief §4.2): the list page with the query applied.
@@ -434,21 +628,26 @@ _SHOW_ALL_TO = {
     "scan": "/history?search={q}",
     "finding": "/vulnerabilities?search={q}",
     "report": "/reports?search={q}",
+    # 1.29.0: the drift page has no free-text filter, so show-all
+    # lands on the unfiltered findings list (the page IS the list).
+    "drift_finding": "/config-drift",
 }
 _SHOW_ALL_LABEL = {
     "device": "devices",
     "scan": "scans",
     "finding": "findings",
     "report": "reports",
+    "drift_finding": "drift findings",
 }
 
 
 def run_search(db: Session, perms: set[str], is_superadmin: bool,
-               query: str) -> dict:
-    """One response with all six groups, in the fixed order. A group
+               query: str, user=None) -> dict:
+    """One response with all seven groups, in the fixed order. A group
     with no matches is absent; a group the user has no permission
     for is absent too (never shown empty — the user must not learn
-    what exists behind a permission they lack)."""
+    what exists behind a permission they lack). When `user` is given,
+    the Scans/Findings/Reports/Config-drift groups are per-user scoped (1.21.0)."""
     groups: list[dict] = []
 
     pages = search_pages(query, perms, is_superadmin,
@@ -467,12 +666,18 @@ def run_search(db: Session, perms: set[str], is_superadmin: bool,
         ("scan", "Scans", "scans.view", search_scans),
         ("finding", "Findings", "findings.view", search_findings),
         ("report", "Reports", "reports.view", search_reports),
+        # 1.29.0 Config drift findings — last, after the existing
+        # kinds, so the six-kind order is untouched.
+        ("drift_finding", "Config drift", "config_drift.view", search_drift_findings),
     ]
     encoded_q = quote(query)
     for kind, label, perm, fn in data_kinds:
         if perm not in perms:
             continue
-        total, results = fn(db, query)
+        if kind in ("scan", "finding", "report", "drift_finding"):
+            total, results = fn(db, query, user)
+        else:
+            total, results = fn(db, query)
         if total == 0:
             continue
         group: dict = {"kind": kind, "label": label, "total": total,

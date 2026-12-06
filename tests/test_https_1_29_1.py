@@ -1,5 +1,11 @@
 """TCP DNS fallback + PortExplorer limit fix (1.17.10) — version pin + HTTPS :8443 regression tests.
-Renamed for 1.17.17 (/reports 390px overflow fix): the pin now asserts 1.17.17 and no migration past 0035.
+Renamed for 1.27.0 (Deep Discovery): the pin now asserts the current
+version and migration 0038. Updated for 1.27.2 (flow session ports normalisation).
+Renamed for 1.28.0 (authenticated deep scan): version 1.28.0, migration 0039.
+1.28.1 (firewall API credential fix): version 1.28.1, migration head stays 0040.
+1.28.2 (patch list-vs-detail fix): version 1.28.2, migration head stays 0040.
+1.29.0 (config drift): version 1.29.0, migration 0041.
+1.29.1 (migration 0041 checkfirst fix): version 1.29.1, migration head stays 0041.
 
 This build adds Firefox-style dashboard tabs (Global + 13 engine
 tabs). It must NOT contain any sign-in / SSO / TACACS+ / Entra code,
@@ -52,17 +58,26 @@ def test_no_hsts_while_http_stays():
 def test_no_sso_in_https_build():
     conf = _read("nginx/default.conf")
     assert "location /auth/" not in conf
+    # "entra"/"tacacs" are matched as standalone tokens (letter-boundary
+    # regex), not substrings: the 1.18.0 model class SyslogEventRaw
+    # contains "entra" inside "eventraw" and is not SSO code.
+    import re as _re
+    def _has_sso(text):
+        return any(_re.search(r"(?<![a-z])" + bad + r"(?![a-z])",
+                              text, _re.IGNORECASE)
+                   for bad in ("entra", "tacacs"))
     for rel in ("nginx/default.conf", "docker-compose.yml"):
         text = _read(rel)
-        for bad in ("entra", "tacacs", "auth_source", "Sign in with Microsoft"):
-            assert bad.lower() not in text.lower(), f"{bad} in {rel}"
+        assert not _has_sso(text), f"SSO token in {rel}"
+        assert "Sign in with Microsoft" not in text, rel
+        assert "auth_source" not in text, rel
     # No SSO code anywhere in backend / frontend source.
     for top in ("backend/app", "frontend/src"):
         for path in (ROOT / top).rglob("*"):
             if path.is_file() and path.suffix in {".py", ".ts", ".tsx"}:
                 text = path.read_text(encoding="utf-8", errors="ignore")
-                for bad in ("tacacs", "entra", "Sign in with Microsoft"):
-                    assert bad.lower() not in text.lower(), f"{bad} in {path}"
+                assert not _has_sso(text), f"SSO token in {path}"
+                assert "Sign in with Microsoft" not in text, path
     # The one benign auth_source mention is a comment in radius.py
     # noting the column does NOT exist; nothing else may reference it.
     hits = []
@@ -74,11 +89,18 @@ def test_no_sso_in_https_build():
         ("backend/app/services/radius.py", 5,
          "rows (there is no auth_source column). A provisioned account gets an")
     ], f"unexpected auth_source references: {hits}"
-    # No SSO service modules, no 0036 migration.
+    # No SSO service modules, and the 0036 migration (syslog ingest,
+    # 1.18.0) must not be a TACACS/SSO migration — the number was
+    # reserved for TACACS when this test was written; queue order
+    # moved syslog ingest onto 0036 instead.
     assert not (ROOT / "backend/app/services/tacacs.py").exists()
     assert not (ROOT / "backend/app/services/entra.py").exists()
     assert not (ROOT / "backend/app/services/auth_methods.py").exists()
-    assert not list((ROOT / "backend/alembic/versions").glob("0036_*"))
+    mig0036 = list((ROOT / "backend/alembic/versions").glob("0036_*"))
+    assert len(mig0036) == 1, f"want exactly one 0036 migration, got {mig0036}"
+    mig_text = mig0036[0].read_text(encoding="utf-8").lower()
+    assert "tacacs" not in mig_text and "entra" not in mig_text
+    assert "syslog" in mig_text
 
 
 def test_certs_volume_mounted():
@@ -99,15 +121,15 @@ def test_upgrade_script_root_cause_fix():
     assert 'health through nginx: ok' in rollback
 
 
-def test_version_is_1_17_17_and_no_migration():
+def test_version_is_1_30_9_and_migration_0047():
     from backend.app.version import get_app_version
 
-    assert _read("VERSION").strip() == "1.17.17"
-    assert get_app_version() == "1.17.17"
+    assert _read("VERSION").strip() == "1.30.9"
+    assert get_app_version() == "1.30.9"
     migrations = sorted(p.name for p in (ROOT / "backend/alembic/versions").glob("*.py"))
     assert migrations, "no migration files found"
-    assert migrations[-1].startswith("0035_"), f"newest migration is {migrations[-1]}, want 0035"
-    assert re.search(r'APP_VERSION: str = "1\.17\.17"', _read("backend/app/config.py"))
+    assert migrations[-1].startswith("0047_"), f"newest migration is {migrations[-1]}, want 0047"
+    assert re.search(r'APP_VERSION: str = "1\.30\.9"', _read("backend/app/config.py"))
 
 
 def test_reports_grid_items_can_shrink():

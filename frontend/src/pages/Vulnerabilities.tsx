@@ -6,12 +6,14 @@ import type { AssetClass, Finding, FindingsSummary, TagInfo } from '../api/types
 import { SEVERITY_ORDER } from '../api/types'
 import { Badge, Button, Card, EmptyState, ErrorBox, Modal, Pagination, Skeleton, formatDateTime, useToast } from '../components/ui'
 import { ConfirmDialog } from '../components/ConfirmDialog'
+import DateRangePicker from '../components/DateRangePicker'
 import { LifecycleBar } from '../components/LifecycleBar'
 import { PermissionNote } from '../components/Access'
 import { usePermissions } from '../context/AuthContext'
 import { FindingDetail, FindingsByHostCards, FindingsBySourceCards, FindingsCveCard, FindingsSummaryCards, SeverityBadge, SourceBadge, findingSource } from '../components/Findings'
 import { FINDING_SOURCES, SOURCE_LABELS } from '../api/types'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
 
 const PAGE_SIZE = 25
 
@@ -22,6 +24,28 @@ const SORT_OPTIONS: { value: SortKey; label: string }[] = [
   { value: 'name', label: 'Name (A–Z)' },
   { value: 'host', label: 'Host (A–Z)' },
 ]
+
+/** The CVE id in a finding's reference (e.g. "CVE-2024-1234"),
+ *  or null — the Patch page is searched by CVE id, so only a real
+ *  CVE id ever gets a "Patch status" link. */
+function findingReferenceCve(f: Finding): string | null {
+  const m = /CVE-\d{4}-\d{4,}/i.exec(f.reference || '')
+  return m ? m[0].toUpperCase() : null
+}
+
+/** "Patch status" link for a finding row whose reference carries
+ *  a CVE id — opens the Patch page pre-searched for that CVE. */
+function PatchStatusLink({ finding }: { finding: Finding }) {
+  const cve = findingReferenceCve(finding)
+  if (!cve) return null
+  return (
+    <span className="block text-xs font-normal" onClick={(e) => e.stopPropagation()}>
+      <Link to={`/patches?search=${encodeURIComponent(cve)}`} className="text-teal-600 hover:underline">
+        Patch status
+      </Link>
+    </span>
+  )
+}
 
 /** Client-side sort of the loaded page. The /findings contract exposes
  *  no sort parameter, so sorting applies to the findings shown on this
@@ -54,12 +78,14 @@ function emptyFindingsSub(filtersActive: boolean, source: string, scanId: string
     if (source === 'zap') return 'No ZAP findings match the current filters.'
     if (source === 'metasploit') return 'No Metasploit findings match the current filters.'
     if (source === 'default-creds') return 'No default-credential findings match the current filters.'
+    if (source === 'misp-ioc') return 'No known-bad-address findings match the current filters.'
     return 'No findings match the current filters.'
   }
   if (scanId || deviceId) return 'No vulnerabilities were found in this scope.'
   if (source === 'zap') return 'No ZAP findings yet — enable “Check websites for common weaknesses (OWASP ZAP)” on a scan.'
   if (source === 'metasploit') return 'No Metasploit findings yet — enable “Exploit checks (Metasploit)” on a scan and choose a tier.'
   if (source === 'default-creds') return 'No default-credential findings yet — enable “Default credential check” on a scan (on by default for vulnerability scans).'
+  if (source === 'misp-ioc') return 'No known-bad-address findings yet — enable “Threat intelligence feeds” in Settings and wait for the next nightly update.'
   return 'No vulnerabilities found yet. Run a scan with “Include vulnerability scan (Nuclei)” enabled, or add the ZAP website check or Metasploit exploit checks.'
 }
 
@@ -97,6 +123,10 @@ export default function Vulnerabilities() {
   // A10: findings on devices in this class / carrying this tag.
   const [assetClass, setAssetClass] = useState(params.get('asset_class') || '')
   const [tagFilter, setTagFilter] = useState(params.get('tag') || '')
+  // 1.22.0: date filter on created_at ("Findings found in this
+  // range") — page state, not URL.
+  const [dateFrom, setDateFrom] = useState<string | undefined>(undefined)
+  const [dateTo, setDateTo] = useState<string | undefined>(undefined)
   const [assetClasses, setAssetClasses] = useState<AssetClass[]>([])
   const [allTags, setAllTags] = useState<TagInfo[]>([])
   const [scanId] = useState(params.get('scan_id') || '')
@@ -117,6 +147,9 @@ export default function Vulnerabilities() {
   const canArchive = hasPermission('vuln.run')
   const canDelete = hasPermission('vuln.run')
   const canPurge = hasPermission('purge.run')
+  // 1.29.0: the "Config drift" chip (below, in the header actions)
+  // jumps to the drift page pre-filtered by this device.
+  const canSeeDrift = hasPermission('config_drift.view')
   // Bulk delete is superadmin-only (Round 2, workstream A1) — a senior
   // holds vuln.run for per-row deletes but may not bulk-delete.
   const isSuperadmin = roleName === 'superadmin'
@@ -169,6 +202,9 @@ export default function Vulnerabilities() {
           asset_class: assetClass || undefined,
           tag: tagFilter || undefined,
           archived: tab === 'archived' ? true : undefined,
+          // 1.22.0: findings found in this range.
+          from: dateFrom || undefined,
+          to: dateTo || undefined,
         })}`,
       )
       saveBlob(blob, filename)
@@ -199,6 +235,8 @@ export default function Vulnerabilities() {
           asset_class: assetClass || undefined,
           tag: tagFilter || undefined,
           archived: tab === 'archived' ? true : undefined,
+          from: dateFrom || undefined,
+          to: dateTo || undefined,
           skip: (page - 1) * PAGE_SIZE,
           limit: PAGE_SIZE + 1,
         })}`,
@@ -227,6 +265,8 @@ export default function Vulnerabilities() {
             asset_class: assetClass || undefined,
             tag: tagFilter || undefined,
             archived: archived ? true : undefined,
+            from: dateFrom || undefined,
+            to: dateTo || undefined,
             limit: 1,
           })}`,
         )
@@ -253,6 +293,8 @@ export default function Vulnerabilities() {
           asset_class: assetClass || undefined,
           tag: tagFilter || undefined,
           archived: tab === 'archived' ? true : undefined,
+          from: dateFrom || undefined,
+          to: dateTo || undefined,
         })}`,
       )
       .then((s) => {
@@ -263,7 +305,7 @@ export default function Vulnerabilities() {
         setSummary(null)
         setSummaryError(getErrorMessage(e))
       })
-  }, [scanId, deviceId, severity, source, search, sort, page, tab, hasCve, host, cve, assetClass, tagFilter])
+  }, [scanId, deviceId, severity, source, search, sort, page, tab, hasCve, host, cve, assetClass, tagFilter, dateFrom, dateTo])
 
   // A10 option lists for the class/tag filters.
   useEffect(() => {
@@ -277,7 +319,7 @@ export default function Vulnerabilities() {
   useEffect(() => {
     setSelectedIds(new Set())
     setAllMatchingSelected(false)
-  }, [severity, source, search, scanId, deviceId, tab, hasCve, host, cve, assetClass, tagFilter])
+  }, [severity, source, search, scanId, deviceId, tab, hasCve, host, cve, assetClass, tagFilter, dateFrom, dateTo])
 
   useEffect(() => {
     if (!allMatchingRef.current) setSelectedIds(new Set())
@@ -512,7 +554,7 @@ export default function Vulnerabilities() {
 
   useEffect(() => {
     setPage(1)
-  }, [severity, source, search, scanId, deviceId, hasCve, host, cve, assetClass, tagFilter])
+  }, [severity, source, search, scanId, deviceId, hasCve, host, cve, assetClass, tagFilter, dateFrom, dateTo])
 
   function clearFilters() {
     setSeverity('')
@@ -523,10 +565,12 @@ export default function Vulnerabilities() {
     setCve('')
     setAssetClass('')
     setTagFilter('')
+    setDateFrom(undefined)
+    setDateTo(undefined)
     setPage(1)
   }
 
-  const filtersActive = severity !== '' || source !== '' || search.trim() !== '' || hasCve || host !== '' || cve !== '' || assetClass !== '' || tagFilter !== ''
+  const filtersActive = severity !== '' || source !== '' || search.trim() !== '' || hasCve || host !== '' || cve !== '' || assetClass !== '' || tagFilter !== '' || dateFrom !== undefined || dateTo !== undefined
   // Pagination total: prefer the X-Total-Count header; otherwise derive
   // it from the page held plus the known next-page flag (as Inventory).
   const paginationTotal = total !== null ? total : (page - 1) * PAGE_SIZE + findings.length + (hasMore ? 1 : 0)
@@ -552,7 +596,7 @@ export default function Vulnerabilities() {
               ? 'Findings for this host'
               : 'Findings from Nuclei, ZAP and Metasploit across all scans — click a number above to filter the list, click a row for full detail'
         }
-        actions={
+        actions={<><HelpGuideLink guideId="vulnerabilities" />{
           <>
             {scanId ? (
               <Link to={`/scans/${scanId}`}>
@@ -563,11 +607,19 @@ export default function Vulnerabilities() {
                 <Button variant="secondary">View host</Button>
               </Link>
             ) : null}
+            {/* 1.29.0 Config drift: when this page is showing one
+                host's findings, jump to its drift — the drift page
+                pre-filters by the same device. */}
+            {deviceId && canSeeDrift ? (
+              <Link to={`/config-drift?device=${encodeURIComponent(deviceId)}`}>
+                <Button variant="secondary">Config drift</Button>
+              </Link>
+            ) : null}
             <Button variant="secondary" disabled={exportBusy} onClick={() => void exportCsv()}>
               {exportBusy ? 'Exporting…' : 'Export CSV'}
             </Button>
           </>
-        }
+        }</>}
       />
 
       {summary ? (
@@ -687,6 +739,13 @@ export default function Vulnerabilities() {
             </option>
           ))}
         </select>
+        {/* 1.22.0: date filter — findings found in this range. */}
+        <DateRangePicker
+          label="Findings found in this range"
+          from={dateFrom ?? null}
+          to={dateTo ?? null}
+          onChange={({ from: f, to: t }) => { setDateFrom(f); setDateTo(t); setPage(1) }}
+        />
         {filtersActive && (
           <Button variant="secondary" onClick={clearFilters}>
             Clear filters
@@ -709,6 +768,12 @@ export default function Vulnerabilities() {
           {host && <FilterChip label={`Host: ${host}`} onClear={() => setHost('')} />}
           {assetClass && <FilterChip label={`Class: ${assetClass}`} onClear={() => setAssetClass('')} />}
           {tagFilter && <FilterChip label={`Tag: ${tagFilter}`} onClear={() => setTagFilter('')} />}
+          {(dateFrom || dateTo) && (
+            <FilterChip
+              label={`Found: ${dateFrom ? new Date(dateFrom).toLocaleDateString('en-GB') : '…'} – ${dateTo ? new Date(dateTo).toLocaleDateString('en-GB') : 'now'}`}
+              onClear={() => { setDateFrom(undefined); setDateTo(undefined) }}
+            />
+          )}
           {search.trim() && <FilterChip label={`Search: “${search.trim()}”`} onClear={() => setSearch('')} />}
         </div>
       )}
@@ -839,7 +904,7 @@ export default function Vulnerabilities() {
                     <td className="px-4 py-3">
                       <SourceBadge source={findingSource(f)} />
                     </td>
-                    <td className="px-4 py-3 font-medium">{f.name}</td>
+                    <td className="px-4 py-3 font-medium">{f.name}<PatchStatusLink finding={f} /></td>
                     <td className="px-4 py-3 font-mono text-xs">{f.template_id}</td>
                     <td className="px-4 py-3 font-mono text-xs" onClick={(e) => e.stopPropagation()}>
                       {f.device_id ? (

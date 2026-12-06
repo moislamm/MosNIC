@@ -96,7 +96,7 @@ export function PostureBreakdown({ breakdown }: { breakdown: PostureBreakdownIte
   )
 }
 
-export function PostureHistoryChart({ history }: { history: PostureHistoryRow[] }) {
+export function PostureHistoryChart({ history, fontSize = 12 }: { history: PostureHistoryRow[]; fontSize?: number }) {
   if (!history.length) {
     return <p className="text-sm text-slate-500 dark:text-slate-400">No score history yet — history is recorded whenever a scan completes.</p>
   }
@@ -108,15 +108,19 @@ export function PostureHistoryChart({ history }: { history: PostureHistoryRow[] 
       <ResponsiveContainer width="100%" height="100%">
         <AreaChart data={data} margin={{ top: 8, right: 16, left: 0, bottom: 0 }}>
           <CartesianGrid strokeDasharray="3 3" stroke="#94a3b8" opacity={0.3} />
-          <XAxis dataKey="date" tick={{ fontSize: 11 }} stroke="#94a3b8" />
-          <YAxis domain={[0, 100]} tick={{ fontSize: 12 }} stroke="#94a3b8" />
+          {/* fontSize is the text-size scale's tick (1.24.0): the X
+              axis was 11 and the Y axis 12, so they sit one notch
+              either side of it; the tooltip one above. Medium (12)
+              renders exactly today's 11/12/13. */}
+          <XAxis dataKey="date" tick={{ fontSize: fontSize - 1 }} stroke="#94a3b8" />
+          <YAxis domain={[0, 100]} tick={{ fontSize }} stroke="#94a3b8" />
           <Tooltip
             contentStyle={{
               backgroundColor: 'var(--mosnic-tooltip-bg)',
               borderRadius: 8,
               border: '1px solid var(--mosnic-tooltip-border)',
               color: 'var(--mosnic-tooltip-text)',
-              fontSize: 13,
+              fontSize: fontSize + 1,
             }}
           />
           <Area type="monotone" dataKey="score" name="Score" stroke="#0d9488" fill="#0d9488" fillOpacity={0.25} strokeWidth={2} />

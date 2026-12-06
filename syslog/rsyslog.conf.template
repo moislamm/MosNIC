@@ -1,0 +1,101 @@
+# MosNIC syslog ingest receiver config — REFERENCE TEMPLATE (1.18.0).
+#
+# This file documents the shape of the config the backend generates
+# into the shared volume (backend/app/services/syslog_ingest.py:
+# _render_rsyslog_conf). It is NOT read by the receiver or the backend
+# at runtime — the backend's generator is authoritative, and the
+# entrypoint writes a minimal discard-all default when the volume is
+# empty. Keep this file in step with the generator when the shape
+# changes.
+#
+# Placeholders:
+#   {{CONFIG_DIR}}     the shared config volume (/etc/rsyslog.d in the
+#                      receiver, /srv/syslog-config in the backend)
+#   {{SPOOL_DIR}}      /var/spool/rsyslog (disk-assisted queue)
+#   {{PG_HOST}} {{PG_DB}} {{PG_USER}} {{PG_PASSWORD}}   Postgres (ompgsql)
+#   {{SOURCE_RULESETS}}  one `if $.source_id == "<uuid>" then call ...`
+#                      line per enabled source, plus one ruleset per
+#                      source with its own ompgsql action + rate cap
+#   {{TLS_INPUT}}      the TLS listener (fingerprint mode when any
+#                      source has a tls_client_fingerprint, else
+#                      x509/certvalid)
+#
+# Key properties (brief §2.2, §8.2):
+# - Listeners: 514 UDP, 514 TCP, 6514 TLS (LAN-only binding is the
+#   compose publish rule — never 0.0.0.0).
+# - Sender gate: only senders in sender_to_source.lkp (JSON lookup
+#   table, sender IP -> source id) are accepted; anything else is
+#   discarded by an omfile action to /dev/null (1.18.3: rsyslog
+#   8.2302.0 has no dyn_stats(), and `rsyslogd -N1` warns on every
+#   `stop` — so the drop is an action, not a stop, and is no longer
+#   counted).
+# - Per-source rate cap: 1.18.3 — rsyslog 8.2302.0 has NO
+#   action-level rate limiting, so the per-source cap is NOT
+#   enforced in the config (the setting is kept for a future
+#   rsyslog). The GLOBAL cap is enforced per INPUT instead
+#   (ratelimit.interval/burst on the three listeners, 0 = no cap).
+#   Each source's ompgsql action has its OWN queue file
+#   (queue.filename="pgq_<source-uuid>") — two actions sharing one
+#   name fail validation ("already used").
+# - Message stored is the FULL raw line (`%rawmsg%` — the backend
+#   parsers expect the envelope; `%msg%` alone never parses) and
+#   SQL-escaped by the TEMPLATE-level `option.stdsql="on"`
+#   (1.18.3: standard SQL doubling — the MySQL `option.sql="on"`
+#   backslash-escapes and breaks Postgres, and the `:sql:` /
+#   `:stdsql:` property options are no-ops in rsyslog 8.2302.0).
+#   The `id` is `gen_random_uuid()` (the 0036 column has no server
+#   default). The boolean columns take `false, false` — `0, 0`
+#   failed every INSERT in 1.18.2. The 8 KiB truncation is lost in
+#   this form; a message is stored whole.
+# - Disk-assisted queue: LinkedList, 100k in memory, 1 GB spool,
+#   saveOnShutdown, infinite retries (never blocks, never crashes).
+# - impstats every 60 s as JSON (the watchdog reads it for the
+#   heartbeat). 1.18.3: the parameter is `log.file`, NOT `file`.
+# - The ruleset ends with an omfile discard action to /dev/null —
+#   without it, messages would fall through to the main ruleset and
+#   be written to the local log file. 1.18.3: NOT `stop` (see above).
+# - Paths in the config are the RECEIVER's view (/etc/rsyslog.d),
+#   never the backend's mount (/srv/syslog-config) — 1.18.3.
+#
+# Example (one source, no fingerprints, no disk guard):
+#
+#   module(load="imudp")
+#   module(load="imtcp")
+#   module(load="ompgsql")
+#   module(load="imuxsock")
+#   module(load="impstats" interval="60" format="json" log.file="/var/log/rsyslog/impstats.json")
+#   global(workDirectory="/var/spool/rsyslog")
+#
+#   lookup_table(name="sender_to_source" file="/etc/rsyslog.d/sender_to_source.lkp" reloadOnHUP="on")
+#
+#   global(
+#     DefaultNetstreamDriver="gtls"
+#     DefaultNetstreamDriverCAFile="/etc/rsyslog.d/ca.crt"
+#     DefaultNetstreamDriverCertFile="/etc/rsyslog.d/server.crt"
+#     DefaultNetstreamDriverKeyFile="/etc/rsyslog.d/server.key"
+#   )
+#
+#   template(name="pgInsert" type="string" string="INSERT INTO syslog_events_raw (id, received_at, sender_ip, source_id, facility, severity, program, message, parsed, processed) VALUES (gen_random_uuid(), '%timegenerated:::date-pgsql%', '%fromhost-ip%', '%$.source_id%', %syslogfacility%, %syslogseverity%, '%programname%', '%rawmsg%', false, false)" option.stdsql="on")
+#
+#   ruleset(name="syslog_ingest") {
+#     set $.source_id = lookup("sender_to_source", $fromhost-ip);
+#     if $.source_id == "" then {
+#       action(type="omfile" file="/dev/null")
+#     }
+#     if $.source_id == "<source-uuid>" then {
+#       call rs_<source_uuid_with_underscores>
+#     }
+#     action(type="omfile" file="/dev/null")
+#   }
+#
+#   ruleset(name="rs_<source_uuid_with_underscores>") {
+#     action(type="ompgsql" server="{{PG_HOST}}" db="{{PG_DB}}" uid="{{PG_USER}}" pwd="{{PG_PASSWORD}}" template="pgInsert" queue.type="LinkedList" queue.filename="pgq_<source_uuid_with_underscores>" queue.spoolDirectory="{{SPOOL_DIR}}" queue.size="100000" queue.maxDiskSpace="1g" queue.saveOnShutdown="on" action.resumeRetryCount="-1")
+#   }
+#
+#   input(type="imudp" port="514" ruleset="syslog_ingest" ratelimit.interval="60" ratelimit.burst="5000")
+#   input(type="imtcp" port="514" ruleset="syslog_ingest" ratelimit.interval="60" ratelimit.burst="5000")
+#   input(type="imtcp" port="6514" ruleset="syslog_ingest"
+#     StreamDriver.Name="gtls" StreamDriver.Mode="1"
+#     StreamDriver.AuthMode="x509/certvalid" ratelimit.interval="60" ratelimit.burst="5000")
+#
+#   *.* /var/log/rsyslog/syslog.log

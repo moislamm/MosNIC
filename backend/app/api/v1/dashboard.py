@@ -12,8 +12,8 @@ from ...models import (
 )
 from ...permissions import require_permission, user_permissions
 from ...services.dashboard_widgets import (
-    TAB_LABELS, TAB_ORDER, parse_dashboard_tabs, parse_range_params,
-    tab_permission,
+    DEEP_DISCOVERY_ENGINES, DEEP_DISCOVERY_PERMISSIONS, TAB_LABELS,
+    TAB_ORDER, parse_dashboard_tabs, parse_range_params, tab_permission,
 )
 from ...services.user_settings import get_user_setting
 from ._engine_factory import _engine_enabled, _require_enabled
@@ -321,6 +321,14 @@ def engine_summary(slug: str,
     has no data for are null, never invented."""
     if slug not in TAB_ORDER:
         raise HTTPException(status_code=400, detail=f"Unknown dashboard tab: {slug!r}")
+    if slug == "deep-discovery":
+        # 1.30.1 D2: a group tab, not an engine — it has no engine
+        # summary. Its content is the three scoped widgets
+        # (config-drift-summary, syslog-ingest, flow-summary).
+        raise HTTPException(
+            status_code=400,
+            detail="Deep Discovery has no engine summary — its tab holds "
+                   "the config-drift, syslog-ingest and flow widgets")
     _tab_gate(db, user, slug)
     try:
         range_from, range_to = parse_range_params(from_, to)
@@ -375,10 +383,10 @@ def dashboard_tabs(db: Session = Depends(get_db),
                    user: User = Depends(require_permission("dashboard.view"))):
     """One row per visible tab (§2.6): Global first, then the engine
     tabs in TAB_ORDER. A tab is visible only when the caller holds
-    its permission and the engine is on (Nmap is always on). `running`
-    is the running dot; `critical_since_seen` is the badge — critical
-    findings since the caller last opened that tab (null for the eight
-    engines that produce no findings; Global counts every source)."""
+    its permission and the engine is on (Nmap is always on). The
+    Deep Discovery group tab (1.30.1 D2) is visible when the caller
+    holds any of its three widgets' permissions and any of the three
+    engines is on; it carries no running dot or critical badge."""
     perms = user_permissions(user)
     tabs_state = parse_dashboard_tabs(
         get_user_setting(db, user.id, "dashboard_tabs", user=user))
@@ -386,10 +394,22 @@ def dashboard_tabs(db: Session = Depends(get_db),
     any_running = (
         db.query(Scan).filter(Scan.status == ScanStatus.RUNNING).count() > 0
         or any(_tab_running(db, s) for s in TAB_ORDER
-               if s not in ("nmap", "masscan", "zmap")))
+               if s not in ("nmap", "masscan", "zmap", "deep-discovery")))
     rows = [{"slug": "global", "label": "Global", "running": any_running,
              "critical_since_seen": _critical_since(db, None, seen.get("global"))}]
     for slug in TAB_ORDER:
+        if slug == "deep-discovery":
+            # 1.30.1 D2: a group tab — visible when the caller holds
+            # at least one of the three widgets' permissions and at
+            # least one of the three engines is on. No run/finding
+            # badge: the tab has no runs of its own.
+            if not any(p in perms for p in DEEP_DISCOVERY_PERMISSIONS):
+                continue
+            if not any(_engine_enabled(db, s) for s in DEEP_DISCOVERY_ENGINES):
+                continue
+            rows.append({"slug": slug, "label": TAB_LABELS[slug],
+                         "running": False, "critical_since_seen": None})
+            continue
         if tab_permission(slug) not in perms:
             continue
         if slug != "nmap" and not _engine_enabled(db, slug):

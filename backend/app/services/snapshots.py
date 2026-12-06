@@ -10,7 +10,7 @@ routes through the upgrader sidecar (``POST /snapshot`` — Pass 2,
 2026-11-28), which owns ``/project`` and runs the same canonical
 script. The Python fallback in this module (:func:`create_snapshot_python`)
 exists ONLY for environments with neither a script nor a reachable
-upgrader (tests, the build VM): it writes archives in
+upgrader (tests, the build environment): it writes archives in
 the exact same layout + manifest schema so the two paths stay
 interchangeable, and it is clearly labelled as the fallback.
 
@@ -254,7 +254,7 @@ def run_snapshot_script(*, snapshot_id: str | None = None, no_prune: bool = Fals
 
 
 # ---------------------------------------------------------------------------
-# Fallback path: pure-Python snapshot (tests / build VM / no script)
+# Fallback path: pure-Python snapshot (tests / build environment / no script)
 # ---------------------------------------------------------------------------
 
 def _parse_database_url(url: str) -> dict:
@@ -441,7 +441,7 @@ def create_snapshot(db: Session, *, created_by=None, name: str | None = None,
        re-verify an archive it cannot see. The returned manifest is
        what the row records.
     3. Python fallback: only when there is neither a script nor a
-       token (tests / build VM with no upgrader either) — it needs a
+       token (tests / build environment with no upgrader either) — it needs a
        pg_dump binary and fails loudly without one.
     The row is inserted unverified and only marked verified=True after
     the archive check passes. Retention pruning runs afterwards (never

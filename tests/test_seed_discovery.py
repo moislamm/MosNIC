@@ -133,7 +133,7 @@ def test_seed_flags_default_off_for_old_rows():
 
 
 # ---------------------------------------------------------------------------
-# Fake SNMP agent — IN-PROCESS, no real socket. The build VM's sandbox
+# Fake SNMP agent — IN-PROCESS, no real socket. The build environment's sandbox
 # blocks UDP sendto (PermissionError), so the agent answers requests
 # through a fake socket object substituted for _make_udp_socket (the
 # module's socket factory). The literal-bytes tests above pin the BER
@@ -503,7 +503,7 @@ def test_device_out_carries_seed_fields(client, auth_headers):
 def test_migration_0022_renders_offline():
     # Offline render of just the 0017 -> 0022 step (the full-chain
     # render fails on pre-existing 000X, which calls sa.inspect(bind)
-    # — that is not this migration's defect).
+    # — see the project notes; that is not this migration's defect).
     env = dict(**__import__("os").environ)
     proc = subprocess.run(
         [sys.executable, "-m", "alembic", "upgrade", "0017:0022", "--sql"],

@@ -6,6 +6,7 @@ import { WEBHOOK_EVENTS } from '../api/types'
 import { Badge, Button, Card, EmptyState, ErrorBox, Field, Skeleton, formatDateTime, inputCls, useToast } from '../components/ui'
 import { ConfirmDialog } from '../components/ConfirmDialog'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
 import { useAuth } from '../context/AuthContext'
 
 /** Integrations (WS-C): API keys + webhooks.
@@ -229,7 +230,9 @@ export default function Integrations() {
   if (loading) {
     return (
       <div>
-        <PageHeader title="API" sub="API keys and outbound webhooks" />
+        <PageHeader title="API" sub="API keys and outbound webhooks"
+          actions={<HelpGuideLink guideId="integrations" />}
+        />
         <Skeleton className="h-80" />
       </div>
     )
@@ -238,7 +241,9 @@ export default function Integrations() {
 
   return (
     <div>
-      <PageHeader title="API" sub="API keys and outbound webhooks" />
+      <PageHeader title="API" sub="API keys and outbound webhooks"
+        actions={<HelpGuideLink guideId="integrations" />}
+      />
 
       {createdKey && (
         <Card className="mb-4 border-amber-300 bg-amber-50 p-6 dark:border-amber-800 dark:bg-amber-950">

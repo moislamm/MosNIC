@@ -4,6 +4,7 @@ import type { ExposureCheck } from '../api/types'
 import { Badge, Button, Card, CardHeader, EmptyState, ErrorBox, Field, Skeleton, inputCls, useToast } from '../components/ui'
 import { IntelButton } from '../components/IntelLookup'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
 
 /** External Exposure (WS-D): is anything on this network reachable
  *  from the internet? The check only ever targets your OWN public IP
@@ -70,7 +71,9 @@ export default function ExternalExposure() {
 
   return (
     <div>
-      <PageHeader title="External Exposure" sub="Is anything on your network reachable from the internet?" />
+      <PageHeader title="External Exposure" sub="Is anything on your network reachable from the internet?"
+        actions={<HelpGuideLink guideId="external-exposure" />}
+      />
       {error && <ErrorBox message={error} onRetry={load} />}
       {loading ? (
         <Skeleton />
@@ -134,7 +137,7 @@ export default function ExternalExposure() {
             {!data?.has_check ? (
               <EmptyState title="No exposure check yet" sub="Run a check to see which of your LAN ports answer from the internet." />
             ) : results.length === 0 ? (
-              <EmptyState title="Nothing to check" sub="No open LAN ports are known, so there was nothing to test." />
+              <EmptyState title="No ports to check yet" sub="No open LAN ports are known, so there was nothing to test — run a scan first to discover them." />
             ) : (
               <table className="w-full text-sm">
                 <thead>

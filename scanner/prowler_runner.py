@@ -44,7 +44,7 @@ tool failure and the run FAILS loudly.
 
 Flags below were verified against the pinned binary's own ``-h``
 (``prowler --help``, ``prowler aws --help`` etc. — see
-``~/workspace/probes/prowler-h.txt``); nothing here is from memory.
+``the design notes/probes/prowler-h.txt``); nothing here is from memory.
 """
 from __future__ import annotations
 
@@ -85,7 +85,7 @@ PROVIDERS = ("aws", "azure", "gcp")
 # credential test (test_prowler_credential): a single real API call
 # proves the credential authenticates. These ids were verified
 # against `prowler <provider> --list-checks` output from the pinned
-# binary (see ~/workspace/probes/prowler-<provider>-checks.txt).
+# binary (see the design notes/probes/prowler-<provider>-checks.txt).
 TEST_CHECKS = {
     "aws": "iam_root_mfa_enabled",
     "azure": "defender_auto_provisioning_log_analytics_agent_vms_on",

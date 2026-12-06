@@ -17,6 +17,33 @@ description names the credential-set name and provider only).
   the secret is the whole service-account JSON, encrypted as one blob.
 - subfinder: one row per provider key; identifiers {} and provider is
   the source name (e.g. virustotal); the secret is the API key.
+- ssh_password (1.28.0): the SSH collector login. identifiers
+  {username}; the secret is the account password, encrypted as one
+  blob. Scope is global (the default login for every Linux host) or
+  device (scope_ref = the inventory device id — auto-applied to that
+  host, so a different login per machine needs no per-run mapping).
+  Since 1.30.1 D4 every kind also takes group (scope_ref = Tag id)
+  and engine (scope_ref_text = engine slug) scopes.
+  The global settings table holds NO SSH password (settings.py
+  update_settings 400s on unknown keys, and ssh_username /
+  ssh_password are not settings keys) — the vault is the only store.
+- firewall_api (1.28.1): the OPNsense API credential for the
+  firewall engine. identifiers {username (= API key id), base_url};
+  the secret is the API secret, encrypted as one blob. Scope is
+  global — one firewall, one credential. The runner reads it from
+  the Celery secrets the factory resolves at run creation
+  ({"firewall_api": {"api_key", "api_secret", "base_url"}}); the
+  firewall does NOT reuse the `fw` ARP source's API key.
+- snmp_v1v2c / snmp_v3 / wmi (1.30.1 D4): the discovery
+  credentials that used to live in Settings (seed-discovery
+  snmp_community + engine-snmp snmp_communities, WMI
+  username/password/domain). One row per community / login;
+  the secret is the community string (v1v2c) or the password
+  (v3/wmi — identifiers {username}, wmi optionally {domain}).
+  Scope is global, device (scope_ref = Device id), group
+  (scope_ref = Tag id — tags are the only device grouping),
+  or engine (scope_ref_text = engine slug). Resolution is
+  most-specific-wins (services/credentials).
 
 Runs reference a credential by id only (options.credential_set_id);
 the runner decrypts inside the scanner container from the DB row.
@@ -42,7 +69,7 @@ from sqlalchemy.orm import Session
 
 from ...auth import get_current_user
 from ...database import get_db
-from ...models import EngineCredential
+from ...models import Device, EngineCredential
 from ...permissions import has_permission, require_permission
 from ...ratelimit import limiter
 from ...services import audit as audit_svc
@@ -57,12 +84,24 @@ KIND_PROVIDER = {
     "prowler_aws": "aws",
     "prowler_azure": "azure",
     "prowler_gcp": "gcp",
+    # 1.28.0 SSH collector login (password-only in v1).
+    "ssh_password": "ssh",
+    # 1.28.1 OPNsense API credential for the firewall engine — the
+    # provider is the engine slug, the value the firewall runner
+    # expects under secrets["firewall_api"].
+    "firewall_api": "firewall",
+    # 1.30.1 D4: the discovery kinds, migrated out of Settings.
+    "snmp_v1v2c": "snmp",
+    "snmp_v3": "snmp",
+    "wmi": "wmi",
 }
 
 
 def _can_list(user) -> bool:
     return (has_permission(user, "prowler.view")
             or has_permission(user, "subfinder.view")
+            or has_permission(user, "ssh.view")
+            or has_permission(user, "firewall.view")
             or has_permission(user, "settings.view"))
 
 
@@ -75,6 +114,10 @@ def _cred_out(cred: EngineCredential) -> dict:
         "identifiers": dict(cred.identifiers or {}),
         "secret": MASKED if cred.secret_encrypted else None,
         "fingerprint": cred.fingerprint,
+        "scope": getattr(cred, "scope", None) or "global",
+        "scope_ref": (str(getattr(cred, "scope_ref", None))
+                      if getattr(cred, "scope_ref", None) else None),
+        "scope_ref_text": getattr(cred, "scope_ref_text", None) or None,
         "last_used_at": cred.last_used_at.isoformat() if cred.last_used_at else None,
         "last_used_ok": cred.last_used_ok,
         "created_by": str(cred.created_by) if cred.created_by else None,
@@ -107,7 +150,68 @@ def _validate_kind_provider(kind: str, provider: str) -> str:
         return provider
     raise HTTPException(
         status_code=400,
-        detail=f"unknown credential kind: {kind!r} (prowler_aws, prowler_azure, prowler_gcp, subfinder)")
+        detail=f"unknown credential kind: {kind!r} (prowler_aws, prowler_azure, prowler_gcp, subfinder, ssh_password, firewall_api, snmp_v1v2c, snmp_v3, wmi)")
+
+
+def _validate_scope(db: Session, scope, scope_ref,
+                    scope_ref_text=None) -> tuple[str, uuid.UUID | None, str | None]:
+    """(scope, scope_ref UUID, scope_ref_text) for a vault row.
+    1.30.1 D4 scopes — global (no ref), device (scope_ref must be
+    an existing inventory device id), group (scope_ref must be an
+    existing tag id — tags are the only device grouping; there is
+    no device-group entity), engine (scope_ref_text must be a
+    known engine slug). A bad ref is a 400, not a silent miss —
+    otherwise the row would never apply to any host."""
+    from ...models import Tag
+    scope = (scope or "global").strip().lower() if isinstance(scope, str) else "global"
+    if scope not in ("global", "device", "group", "engine"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"unknown credential scope: {scope!r} (global, device, group, engine)")
+    if scope == "global":
+        if scope_ref or scope_ref_text:
+            raise HTTPException(
+                status_code=400,
+                detail="a global credential has no scope_ref — pick a scope first")
+        return "global", None, None
+    if scope == "engine":
+        slug = str(scope_ref_text or "").strip()
+        if not slug:
+            raise HTTPException(
+                status_code=400,
+                detail="engine-scoped credential needs scope_ref_text (the engine slug)")
+        if scope_ref:
+            raise HTTPException(
+                status_code=400,
+                detail="engine scope uses scope_ref_text, not scope_ref")
+        from ...engines import ENGINE_SPECS
+        if slug not in ENGINE_SPECS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"unknown engine slug: {slug!r}")
+        return "engine", None, slug
+    if not scope_ref:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{scope}-scoped credential needs scope_ref "
+                   f"({'the device id' if scope == 'device' else 'the tag id'})")
+    try:
+        ref = uuid.UUID(str(scope_ref))
+    except (ValueError, TypeError):
+        raise HTTPException(
+            status_code=400,
+            detail=f"scope_ref is not a {'device' if scope == 'device' else 'tag'} id: {scope_ref!r}")
+    if scope == "device":
+        if db.query(Device).filter(Device.id == ref).first() is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"scope_ref device {ref} does not exist")
+    else:
+        if db.query(Tag).filter(Tag.id == ref).first() is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"scope_ref tag {ref} does not exist")
+    return scope, ref, None
 
 
 def _validate_identifiers(kind: str, identifiers: dict) -> dict:
@@ -117,13 +221,38 @@ def _validate_identifiers(kind: str, identifiers: dict) -> dict:
         "prowler_azure": ("tenant_id", "client_id", "subscription_id"),
         "prowler_gcp": (),
         "subfinder": (),
+        # 1.28.0: the SSH username lives in identifiers (the same
+        # contract as wmi / snmp_v3 in services/credentials.py
+        # KIND_IDENTIFIERS) — the password is the encrypted secret.
+        "ssh_password": ("username",),
+        # 1.28.1: the OPNsense API key id is the username and the
+        # base URL is required — the runner needs a target to call
+        # (it falls back to https://<host> only when no credential
+        # is supplied at all).
+        "firewall_api": ("username", "base_url"),
+        # 1.30.1 D4: discovery kinds. snmp_v1v2c carries no
+        # identifiers (the secret IS the community); snmp_v3 and
+        # wmi carry the username (wmi may also carry "domain" as an
+        # extra identifier — _validate_identifiers keeps extras).
+        "snmp_v1v2c": (),
+        "snmp_v3": ("username",),
+        "wmi": ("username",),
     }[kind]
     missing = [k for k in required if not str(identifiers.get(k) or "").strip()]
     if missing:
         raise HTTPException(
             status_code=400,
             detail=f"missing identifier(s) for {kind}: {', '.join(missing)}")
-    return {k: str(v).strip() for k, v in identifiers.items() if str(v).strip()}
+    cleaned = {k: str(v).strip() for k, v in identifiers.items() if str(v).strip()}
+    if kind == "firewall_api":
+        from urllib.parse import urlparse
+        parts = urlparse(cleaned["base_url"])
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise HTTPException(
+                status_code=400,
+                detail="base_url must be a URL starting with http:// or https:// "
+                       f"(got {cleaned['base_url']!r})")
+    return cleaned
 
 
 def _secret_blob(kind: str, secret: str, payload: dict) -> str:
@@ -143,7 +272,7 @@ def list_credentials(response: Response,
                      db: Session = Depends(get_db),
                      user=Depends(get_current_user)):
     if not _can_list(user):
-        raise HTTPException(status_code=403, detail="Requires permission 'prowler.view' or 'subfinder.view'")
+        raise HTTPException(status_code=403, detail="Requires permission 'prowler.view', 'subfinder.view', 'ssh.view', 'firewall.view' or 'settings.view'")
     q = db.query(EngineCredential)
     total = q.count()
     rows = q.order_by(EngineCredential.created_at.desc()).offset(skip).limit(limit).all()
@@ -164,6 +293,9 @@ def create_credential(payload: dict, request: Request,
         raise HTTPException(status_code=400, detail="kind is required")
     provider = _validate_kind_provider(kind, str(payload.get("provider") or ""))
     identifiers = _validate_identifiers(kind, payload.get("identifiers") or {})
+    scope, scope_ref, scope_ref_text = _validate_scope(
+        db, payload.get("scope"), payload.get("scope_ref"),
+        payload.get("scope_ref_text"))
     secret = str(payload.get("secret") or "").strip()
     if not secret or secret == MASKED:
         raise HTTPException(status_code=400, detail="secret is required")
@@ -179,6 +311,7 @@ def create_credential(payload: dict, request: Request,
         name=name, kind=kind, provider=provider, identifiers=identifiers,
         secret_encrypted=encrypt_secret(blob),
         fingerprint=secret_fingerprint(blob),
+        scope=scope, scope_ref=scope_ref, scope_ref_text=scope_ref_text,
         created_by=user.id)
     db.add(cred)
     db.commit()
@@ -194,7 +327,7 @@ def create_credential(payload: dict, request: Request,
 def get_credential(cred_id: uuid.UUID, db: Session = Depends(get_db),
                    user=Depends(get_current_user)):
     if not _can_list(user):
-        raise HTTPException(status_code=403, detail="Requires permission 'prowler.view' or 'subfinder.view'")
+        raise HTTPException(status_code=403, detail="Requires permission 'prowler.view', 'subfinder.view', 'ssh.view', 'firewall.view' or 'settings.view'")
     return _cred_out(_get_or_404(db, cred_id))
 
 
@@ -213,6 +346,29 @@ def update_credential(cred_id: uuid.UUID, payload: dict, request: Request,
         cred.name = name
     if payload.get("identifiers") is not None:
         cred.identifiers = _validate_identifiers(cred.kind, payload.get("identifiers") or {})
+    if "scope" in payload or "scope_ref" in payload or "scope_ref_text" in payload:
+        # A scope change without a scope_ref keeps the row's device
+        # / tag only when the scope is unchanged; moving to global
+        # drops both refs, moving to device/group without one is a
+        # 400 (see _validate_scope). An engine scope keeps its slug
+        # the same way.
+        new_scope = payload.get("scope", cred.scope)
+        new_scope_norm = str(new_scope or "global").strip().lower()
+        cur_scope = cred.scope or "global"
+        if "scope_ref" in payload:
+            new_ref = payload.get("scope_ref")
+        elif new_scope_norm == cur_scope:
+            new_ref = cred.scope_ref
+        else:
+            new_ref = None
+        if "scope_ref_text" in payload:
+            new_ref_text = payload.get("scope_ref_text")
+        elif new_scope_norm == cur_scope:
+            new_ref_text = getattr(cred, "scope_ref_text", None)
+        else:
+            new_ref_text = None
+        cred.scope, cred.scope_ref, cred.scope_ref_text = _validate_scope(
+            db, new_scope, new_ref, new_ref_text)
     secret = payload.get("secret")
     if secret is not None and str(secret).strip() and str(secret) != MASKED:
         secret = str(secret).strip()

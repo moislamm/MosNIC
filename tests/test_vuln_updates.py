@@ -319,6 +319,23 @@ def test_beat_schedule_mirrored():
     routes = celery_app.conf.task_routes
     assert routes["worker.celery_app.refresh_vuln_data"]["queue"] == "reports"
     assert routes["worker.celery_app.refresh_nuclei_templates"]["queue"] == "scans"
+    # 1.29.0 Config drift: nightly 03:30 (config_drift_hour/minute in
+    # Settings, read at import; a change needs a scheduler restart),
+    # on the reports queue — never a scan slot. Mirrored in both
+    # files, same as the vuln updater above.
+    assert "collect-config-drift-nightly" in live
+    assert "collect-config-drift-nightly" in BEAT_SCHEDULE
+    for sched in (live, BEAT_SCHEDULE):
+        entry = sched["collect-config-drift-nightly"]
+        assert entry["task"] == "worker.celery_app.collect_config_drift"
+        assert isinstance(entry["schedule"], crontab)
+    live_cron = live["collect-config-drift-nightly"]["schedule"]
+    mirror_cron = BEAT_SCHEDULE["collect-config-drift-nightly"]["schedule"]
+    assert live_cron.hour == mirror_cron.hour
+    assert live_cron.minute == mirror_cron.minute
+    assert set(live_cron.hour) == {3}
+    assert set(live_cron.minute) == {30}
+    assert routes["worker.celery_app.collect_config_drift"]["queue"] == "reports"
 
 
 # ---------------------------------------------------------------------------

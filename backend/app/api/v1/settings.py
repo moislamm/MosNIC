@@ -104,6 +104,14 @@ cannot silently write dead keys):
                           kill-switch for the IPAM lookup tab (1.11.0).
                           When false, the Lookup tab hides and
                           POST /netbox/lookup returns 403.
+  patch_tracking_enabled  true/false (default "true") — the global
+                          kill-switch for patch tracking (1.28.0,
+                          registered 1.28.1). When false, the Patch
+                          page hides, GET /patch/* returns 403, and
+                          the nightly advisory step records "skipped".
+  patch_score_enabled     true/false (default "true") — when false,
+                          the patch deduction is never handed to the
+                          posture score (Mo's Q4 answer, 1.28.0).
   syslog_enabled          true/false (default "false") — the global
                           kill-switch for syslog / SIEM streaming
                           (1.12.0). When false (the default) no
@@ -274,6 +282,33 @@ DEFAULT_SETTINGS = {
     # global, not per-user, because it is an off-switch for the
     # feature, not a connection setting.
     "netbox_lookup_enabled": "true",
+    # Patch tracking (1.28.0 authenticated deep scan, registered
+    # 1.28.1 — Bug 2: the readers in services/patch.py defaulted to
+    # "true" but the keys were never in this registry, so every
+    # Settings save 400'd on "Unknown setting key(s)"). Both default
+    # ON: patch_tracking_enabled is the global kill-switch (false →
+    # GET /patch/* 403, Patch page hides, nightly advisory step
+    # records "skipped"); patch_score_enabled gates the patch
+    # deduction in the posture score (Mo's Q4 answer). Plain settings
+    # keys, NOT engine settings: patch is a feature page + nightly
+    # step, not an ENGINE_SPECS engine, and the Settings page sends
+    # them in the top-level / Updates-section save (Settings.tsx).
+    "patch_tracking_enabled": "true",
+    "patch_score_enabled": "true",
+    # Config drift (1.29.0, brief §8.3 / Rev. 4 point 4): the
+    # kill-switch (default ON — the brief decides it; the page hides
+    # and the beat task no-ops when off), the nightly time (default
+    # 03:30 — a change needs a scheduler restart, same as
+    # VULN_UPDATE_HOUR; the Settings page says so), and retention
+    # (default 90 days flat, Mo's Q7 answer). These are ALSO in
+    # engines.ENGINE_SETTINGS["config_drift"] — the merge at the end
+    # of this dict would register them on its own, but they are
+    # listed here literally too so a future merge change can never
+    # 400 a drift save (the 1.28.0 Bug 2 lesson, now a hard rule).
+    "config_drift_enabled": "true",
+    "config_drift_hour": "3",
+    "config_drift_minute": "30",
+    "config_drift_retention_days": "90",
     # Syslog / SIEM streaming (1.12.0): global off-switch (default
     # off — nothing is sent until the user turns it on), the hostname
     # the SIEM sees, an optional IANA PEN for RFC 5424 structured
@@ -286,6 +321,31 @@ DEFAULT_SETTINGS = {
     "syslog_hostname": "mosnic",
     "syslog_pen": "",
     "syslog_max_queued": "10000",
+    # Syslog ingest (1.18.0, inbound log collection — distinct from
+    # the 1.12.0 outbound streaming above). Ports are compose env
+    # vars, not settings keys (§2.2). `syslog_ingest_owned_networks`
+    # is a comma-separated list of entries in the allowlist shapes
+    # (CIDR / IP / range / FQDN / domain / wildcard), each optionally
+    # labelled as "Label": network; empty = seeded from inventory at
+    # first enable (§5.1). Thresholds are 0 = off (§7.2).
+    "syslog_ingest_enabled": "false",
+    "syslog_ingest_owned_networks": "",
+    "syslog_ingest_raw_retention_hours": "24",
+    "syslog_ingest_raw_cap_rows": "500000",
+    "syslog_ingest_minute_retention_days": "90",
+    "syslog_ingest_hourly_retention_days": "365",
+    "syslog_ingest_rate_threshold": "500",
+    "syslog_ingest_rate_window_minutes": "5",
+    "syslog_ingest_flood_threshold": "10000",
+    "syslog_ingest_silent_minutes": "30",
+    "syslog_ingest_alert_cooldown_minutes": "15",
+    # 1.30.1 D5: renamed from syslog_ingest_per_source_rate_cap
+    # (Mo 2026-12-05 — the per-source cap is gone). The value was
+    # always the GLOBAL cap, enforced per listener (ratelimit
+    # interval/burst in services/syslog_ingest.py); only the name
+    # was per-source. Migration 0043 renames the stored row.
+    "syslog_ingest_global_rate_cap": "5000",
+    "syslog_ingest_dns_enabled": "true",
     # Telegram bot token (Alembic 0025): SYSTEM-level, superadmin-only.
     # The token identifies the bot itself, so it is shared by every
     # user's Telegram alerts — each user supplies only their own
@@ -319,6 +379,24 @@ DEFAULT_SETTINGS = {
     # NVD_API_KEY env var is the fallback when no row is stored.
     # No key is ever signed up for on the user's behalf.
     "nvd_api_key": "",
+    # Threat intelligence feeds (1.23.0, misp-brief.md): MISP light
+    # IOC feeds (CIRCL, botvrij, Spamhaus DROP) + the merged CVE
+    # watch (D11). ioc_enabled off until Mo enables it. ioc.feeds is
+    # a JSON blob: per-feed enabled flag + optional key field (for a
+    # future abuse.ch Auth-Key Mo already has — never signed up for).
+    # ioc_blocklist_token / abusech_auth_key are secrets (masked on
+    # GET, same convention as nvd_api_key, never logged); the token
+    # is generated lazily on first enable. cve_watch_list is a JSON
+    # list of vendor/product strings (default empty = nothing
+    # watched). ioc_allowlist is comma-separated IPs/domains judged
+    # "not bad".
+    "ioc_enabled": "false",
+    "ioc.feeds": "{\"circl\": {\"enabled\": true}, \"botvrij\": {\"enabled\": true}, \"drop\": {\"enabled\": true}}",
+    "ioc_event_max_age_days": "730",
+    "ioc_allowlist": "",
+    "ioc_blocklist_token": "",
+    "abusech_auth_key": "",
+    "cve_watch_list": "",
     # 1.10.0 engines (backend/app/engines.py ENGINE_SETTINGS): one
     # toggle per engine, default OFF, plus each engine's defaults.
     # NO cap settings anywhere (user instruction): masscan_default_rate
@@ -423,6 +501,38 @@ def _validate(key: str, value, db: Session | None = None,
         if str(value).lower() in ("true", "false"):
             return str(value).lower()
         raise HTTPException(status_code=400, detail="syslog_enabled must be true or false")
+    if key in ("patch_tracking_enabled", "patch_score_enabled"):
+        # Patch tracking kill-switch + posture-score gate (1.28.0,
+        # registered 1.28.1): same boolean shape as
+        # netbox_lookup_enabled. Frontend sends strings ("true" /
+        # "false"); JSON booleans are accepted too.
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if str(value).lower() in ("true", "false"):
+            return str(value).lower()
+        raise HTTPException(status_code=400, detail=f"{key} must be true or false")
+    if key in ("config_drift_hour", "config_drift_minute"):
+        # Config drift nightly time (1.29.0): hour 0-23, minute
+        # 0-59. A change needs a scheduler restart (the beat entries
+        # read the settings at import); the Settings page says so.
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"{key} must be an integer")
+        hi = 23 if key.endswith("_hour") else 59
+        if not 0 <= n <= hi:
+            raise HTTPException(status_code=400, detail=f"{key} must be between 0 and {hi}")
+        return str(n)
+    if key == "config_drift_retention_days":
+        # Config drift retention (1.29.0): 90 days flat by Mo's Q7
+        # answer; the range matches scan_retention_days (1-3650).
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="config_drift_retention_days must be an integer")
+        if not 1 <= n <= 3650:
+            raise HTTPException(status_code=400, detail="config_drift_retention_days must be between 1 and 3650")
+        return str(n)
     if key == "syslog_hostname":
         # The name the SIEM sees: a plain hostname (letters, digits,
         # hyphens, dots), 1-253 chars. Empty = the default "mosnic".
@@ -451,6 +561,119 @@ def _validate(key: str, value, db: Session | None = None,
             raise HTTPException(status_code=400, detail="syslog_max_queued must be an integer")
         if n < 1:
             raise HTTPException(status_code=400, detail="syslog_max_queued must be at least 1")
+        return str(n)
+    if key in ("traffic_enabled", "traffic_ioc_matching"):
+        # NetFlow traffic analysis kill-switches (1.30.5): same
+        # boolean shape as syslog_ingest_enabled. traffic_enabled
+        # is the single toggle for the listener AND the aggregation
+        # (migration 0046 copies flow_enabled onto it).
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if str(value).lower() in ("true", "false"):
+            return str(value).lower()
+        raise HTTPException(status_code=400, detail=f"{key} must be true or false")
+    if key in ("traffic_5m_retention_days", "traffic_hourly_retention_days"):
+        # Traffic rollup retention (1.30.5, brief §3.3): 1-3650 days,
+        # the same range as scan_retention_days / config_drift.
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"{key} must be an integer")
+        if not 1 <= n <= 3650:
+            raise HTTPException(status_code=400, detail=f"{key} must be between 1 and 3650")
+        return str(n)
+    if key in ("traffic_raw_retention_hours", "traffic_raw_cap_rows"):
+        # Raw flow ring (1.30.5, brief §3.3): mapped onto the live
+        # ring (7 days / 1,000,000 rows). Hours and rows, at least 1
+        # — a 0-hour ring or 0-row cap is meaningless. No upper
+        # bound (user instruction: no limits).
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"{key} must be an integer")
+        if n < 1:
+            raise HTTPException(status_code=400, detail=f"{key} must be at least 1")
+        return str(n)
+    if key in ("syslog_ingest_enabled", "syslog_ingest_dns_enabled"):
+        # Syslog-ingest kill-switches (1.18.0): same boolean shape as
+        # syslog_enabled. dns_enabled is the master switch for all
+        # outbound DNS lookups — "false" means no rDNS/ASN lookup is
+        # made anywhere (§9.2).
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if str(value).lower() in ("true", "false"):
+            return str(value).lower()
+        raise HTTPException(status_code=400, detail=f"{key} must be true or false")
+    if key == "syslog_ingest_owned_networks":
+        # Owned networks (1.18.0, §5.1): a comma-separated list of
+        # allowlist entries (CIDR / IP / range / FQDN / domain /
+        # wildcard), each optionally labelled as "Label": network.
+        # Name entries must RESOLVE via the shared scope parser or
+        # the save is a 400 naming the entry (the allowlist's
+        # resolve-or-fail rule) — never a silent runtime gap. Empty
+        # = seeded from inventory at first enable.
+        if isinstance(value, (list, tuple)):
+            parts = [str(p).strip() for p in value if str(p).strip()]
+        elif isinstance(value, str):
+            parts = [p.strip() for p in value.split(",") if p.strip()]
+        else:
+            raise HTTPException(status_code=400,
+                                detail="syslog_ingest_owned_networks must be a comma-separated string (or a list of entries)")
+        if not parts:
+            return ""
+        from backend.app.services.scope import (
+            TargetValidationError, dns_config_for_scope, load_scope,
+            resolve_allowlist_entry,
+        )
+        dns_cfg = dns or dns_config_for_scope(load_scope(db))
+        canonical = []
+        for p in parts:
+            m = re.fullmatch(r'"([^"]+)"\s*:\s*(.+)', p)
+            if m:
+                label, network = m.group(1).strip(), m.group(2).strip()
+            else:
+                label, network = "", p
+            try:
+                resolve_allowlist_entry(network, dns=dns_cfg)
+            except TargetValidationError as e:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"syslog_ingest_owned_networks: {e}")
+            canonical.append(f'"{label}": {network}' if label else network)
+        return ",".join(canonical)
+    if key in ("syslog_ingest_raw_retention_hours",
+               "syslog_ingest_raw_cap_rows",
+               "syslog_ingest_minute_retention_days",
+               "syslog_ingest_hourly_retention_days",
+               "syslog_ingest_rate_threshold",
+               "syslog_ingest_rate_window_minutes",
+               "syslog_ingest_flood_threshold",
+               "syslog_ingest_silent_minutes",
+               "syslog_ingest_alert_cooldown_minutes",
+               "syslog_ingest_global_rate_cap"):
+        # Syslog-ingest numeric thresholds (1.18.0, §9.2). 0 = off
+        # (or "keep no raw lines" for raw_retention_hours, "no cap"
+        # for the global rate cap) — the masscan-timeout rule: 0
+        # means no bound, and the UI says so.
+        _ranges = {
+            "syslog_ingest_raw_retention_hours": (0, 8760),
+            "syslog_ingest_raw_cap_rows": (0, 10000000),
+            "syslog_ingest_minute_retention_days": (0, 3650),
+            "syslog_ingest_hourly_retention_days": (0, 3650),
+            "syslog_ingest_rate_threshold": (0, 1000000),
+            "syslog_ingest_rate_window_minutes": (1, 1440),
+            "syslog_ingest_flood_threshold": (0, 10000000),
+            "syslog_ingest_silent_minutes": (0, 10080),
+            "syslog_ingest_alert_cooldown_minutes": (0, 1440),
+            "syslog_ingest_global_rate_cap": (0, 1000000),
+        }
+        lo, hi = _ranges[key]
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"{key} must be an integer")
+        if not lo <= n <= hi:
+            raise HTTPException(status_code=400, detail=f"{key} must be between {lo} and {hi}")
         return str(n)
     if key == "max_scan_hosts":
         try:
@@ -776,6 +999,67 @@ def _validate(key: str, value, db: Session | None = None,
         if len(token) > 255:
             raise HTTPException(status_code=400, detail="nvd_api_key is too long")
         return token
+    if key == "ioc_enabled":
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if str(value).lower() in ("true", "false"):
+            return str(value).lower()
+        raise HTTPException(status_code=400, detail="ioc_enabled must be true or false")
+    if key == "ioc.feeds":
+        # JSON blob: per-feed enabled flag + optional key field.
+        from backend.app.services.ioc import parse_feeds_config
+        try:
+            parsed = parse_feeds_config(value)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return json.dumps(parsed, sort_keys=True)
+    if key == "ioc_event_max_age_days":
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="ioc_event_max_age_days must be an integer")
+        if not 1 <= n <= 3650:
+            raise HTTPException(status_code=400, detail="ioc_event_max_age_days must be between 1 and 3650")
+        return str(n)
+    if key == "ioc_allowlist":
+        # Comma-separated IPs / CIDRs / domains; every entry must
+        # be a valid one of those (a typo must fail loudly, not be
+        # silently ignored — the allowlist decides what never matches).
+        from backend.app.services.ioc import (
+            normalise_domain, parse_ip, parse_network)
+        entries = [p.strip() for p in str(value or "").split(",") if p.strip()]
+        for entry in entries:
+            if parse_ip(entry) is not None:
+                continue
+            if "/" in entry and parse_network(entry) is not None:
+                continue
+            if normalise_domain(entry) is not None:
+                continue
+            raise HTTPException(
+                status_code=400,
+                detail=f"ioc_allowlist entry {entry!r} is not a valid IP, CIDR or domain")
+        return ", ".join(entries)
+    if key in ("ioc_blocklist_token", "abusech_auth_key"):
+        # Secrets: any string, including "" (keep) and "********"
+        # (keep stored). The actual store/keep decision is made in
+        # update_settings. Never logged.
+        token = str(value or "")
+        if len(token) > 255:
+            raise HTTPException(status_code=400, detail=f"{key} is too long")
+        return token
+    if key == "cve_watch_list":
+        # JSON list of vendor/product strings (empty = nothing watched).
+        from backend.app.services.ioc import parse_cve_watch_list
+        try:
+            terms = parse_cve_watch_list(value)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        if len(terms) > 20:
+            raise HTTPException(status_code=400, detail="cve_watch_list holds at most 20 terms")
+        for term in terms:
+            if len(term) > 255:
+                raise HTTPException(status_code=400, detail="cve_watch_list terms are at most 255 characters")
+        return json.dumps(terms)
     if key in BRANDING_DEFAULTS:
         # Report branding (A7): validated in services/branding.py.
         # branding_logo via PUT is rejected here — it is managed by
@@ -1033,6 +1317,137 @@ def _validate(key: str, value, db: Session | None = None,
         if not 0 <= n <= 300:
             raise HTTPException(status_code=400, detail="zmap_cooldown_seconds must be between 0 and 300")
         return str(n)
+    # --- 1.27.0 Deep Discovery (neighbours/WMI/sweep/zeroconf/banner/
+    # flow/firewall/correlation/polling + the SNMP deep-discovery keys)
+    # Booleans use the same true/false rule as the 1.10.0 engine flags.
+    if key in ("neighbours_cdp", "neighbours_lldp",
+               "neighbours_capture_helper", "sweep_arp", "sweep_icmp",
+               "sweep_dns", "sweep_netbios", "sweep_dhcp",
+               "snmp_trap_listener", "correlation_auto_resolve_dhcp_churn",
+               "correlation_run_on_ingest"):
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if str(value).lower() in ("true", "false"):
+            return str(value).lower()
+        raise HTTPException(status_code=400, detail=f"{key} must be true or false")
+    # Counts / intervals: integers, at least 1 (a 0 poll interval or
+    # 0-row flow ring is meaningless). No upper bound (user instruction).
+    # 1.30.5: flow_retention_days / flow_max_rows are dormant — the
+    # ring is now owned by traffic_raw_retention_hours /
+    # traffic_raw_cap_rows (migration 0046 copies the values over).
+    if key in ("neighbours_max_hops", "neighbours_max_hosts",
+               "sweep_max_hosts",
+               "firewall_unused_days", "firewall_poll_minutes",
+               "snmp_poll_minutes", "discovery_poll_interval_minutes",
+               "correlation_disappeared_polls"):
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"{key} must be an integer")
+        if n < 1:
+            raise HTTPException(status_code=400, detail=f"{key} must be at least 1")
+        return str(n)
+    # Timeouts: 1..300 seconds (same shape as the other engine
+    # timeouts — a 0 timeout is meaningless here).
+    if key in ("wmi_timeout_seconds", "zeroconf_listen_seconds"):
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"{key} must be an integer")
+        if not 1 <= n <= 300:
+            raise HTTPException(status_code=400, detail=f"{key} must be between 1 and 300")
+        return str(n)
+    # 1.28.0 SSH collector timeouts (brief §3.1): same 1..300 shape
+    # as the WMI timeout — the SSH collector's sibling engine.
+    if key in ("ssh_connect_timeout_seconds", "ssh_command_timeout_seconds"):
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"{key} must be an integer")
+        if not 1 <= n <= 300:
+            raise HTTPException(status_code=400, detail=f"{key} must be between 1 and 300")
+        return str(n)
+    # 1.30.1 D3: ssh_accepted_host_keys was deleted (Mo 2026-12-05)
+    # — it is no longer a known setting, so PUT 400s on it as an
+    # unknown key (the check above) and GET never returns it.
+    if key == "snmp_trap_port":
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="snmp_trap_port must be an integer")
+        if not 1 <= n <= 65535:
+            raise HTTPException(status_code=400, detail="snmp_trap_port must be between 1 and 65535")
+        return str(n)
+    # Port lists: comma-separated 1..65535, non-empty.
+    if key in ("banner_ssh_ports", "banner_http_ports", "flow_ports"):
+        raw = str(value or "").strip()
+        if not raw:
+            raise HTTPException(status_code=400, detail=f"{key} must not be empty")
+        for part in raw.split(","):
+            part = part.strip()
+            if not part.isdigit() or not 1 <= int(part) <= 65535:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{key} must be comma-separated ports 1-65535 — {part!r} is not one")
+        return ",".join(p.strip() for p in raw.split(",") if p.strip())
+    if key == "snmp_mib_groups":
+        # The MIB groups the deep SNMP walk covers (brief §2.1).
+        allowed = {"system", "interfaces", "ip", "arp", "bridge", "vlan",
+                   "stp", "lacp", "poe", "lldp-cdp", "ospf-bgp",
+                   "host-resources", "wireless"}
+        raw = str(value or "").strip().lower()
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        unknown = sorted(set(parts) - allowed)
+        if not parts or unknown:
+            raise HTTPException(
+                status_code=400,
+                detail=f"snmp_mib_groups must be a comma-separated list of "
+                       f"{', '.join(sorted(allowed))} — unknown: {', '.join(unknown)}")
+        return ",".join(sorted(set(parts), key=parts.index))
+    if key in ("snmp_v3_default_user", "wmi_domain", "wmi_username"):
+        # Plain strings (empty = none set), at most 255 chars.
+        text = str(value or "")
+        if len(text) > 255:
+            raise HTTPException(status_code=400, detail=f"{key} is too long")
+        return text
+    if key == "wmi_transport_preference":
+        allowed = {"winrm", "dcim", "psremoting"}
+        raw = str(value or "").strip().lower()
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        unknown = sorted(set(parts) - allowed)
+        if not parts or unknown:
+            raise HTTPException(
+                status_code=400,
+                detail="wmi_transport_preference must be a comma-separated list of "
+                       f"winrm, dcim, psremoting — unknown: {', '.join(unknown)}")
+        return ",".join(parts)
+    if key == "firewall_vendor":
+        # OPNsense ONLY in v1 (brief §2.8) — anything else is rejected
+        # plainly rather than stored and silently ignored.
+        vendor = str(value or "").strip().lower()
+        if vendor != "opnsense":
+            raise HTTPException(
+                status_code=400,
+                detail="firewall_vendor must be opnsense (the only firewall in v1)")
+        return vendor
+    if key == "firewall_collection":
+        allowed = {"api", "snmp", "ssh"}
+        raw = str(value or "").strip().lower()
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        unknown = sorted(set(parts) - allowed)
+        if not parts or unknown:
+            raise HTTPException(
+                status_code=400,
+                detail="firewall_collection must be a comma-separated list of "
+                       f"api, snmp, ssh — unknown: {', '.join(unknown)}")
+        return ",".join(parts)
+    if key in ("sweep_seeds", "sweep_exclusions", "discovery_poll_targets"):
+        # Free text (comma-separated hosts / IPs / CIDRs, parsed at
+        # run time) — length-checked only, like snmp_communities.
+        text = str(value or "")
+        if len(text) > 2000:
+            raise HTTPException(status_code=400, detail=f"{key} is too long")
+        return text
     raise HTTPException(status_code=400, detail=f"Unknown setting: {key!r}")
 
 
@@ -1081,6 +1496,12 @@ def get_settings_api(db: Session = Depends(get_db), user: User = Depends(require
     # is shown masked, sending the mask back keeps it unchanged.
     _nvd_row = next((r for r in rows if r.key == "nvd_api_key"), None)
     out["nvd_api_key"] = MASKED_SECRET if (_nvd_row and _nvd_row.value) else ""
+    # 1.23.0 IOC blocklist token + abuse.ch key: never returned — a
+    # stored secret is shown masked, sending the mask back keeps it
+    # unchanged (same convention as nvd_api_key).
+    for _secret_key in ("ioc_blocklist_token", "abusech_auth_key"):
+        _row = next((r for r in rows if r.key == _secret_key), None)
+        out[_secret_key] = MASKED_SECRET if (_row and _row.value) else ""
     # 1.10.0 SNMP communities (saved): masked secret, same convention.
     _snmp_comms = next((r for r in rows if r.key == "snmp_communities"), None)
     out["snmp_communities"] = MASKED_SECRET if (_snmp_comms and _snmp_comms.value) else ""
@@ -1179,6 +1600,12 @@ def update_settings(payload: dict, request: Request, db: Session = Depends(get_d
         # (same convention as the other secrets).
         if k == "nvd_api_key" and (not payload[k] or payload[k] == MASKED_SECRET):
             continue
+        # ioc_blocklist_token / abusech_auth_key are only overwritten
+        # by a real new value: an empty string or the masked
+        # placeholder means "keep what is stored" (same convention
+        # as the other secrets).
+        if k in ("ioc_blocklist_token", "abusech_auth_key") and (not payload[k] or payload[k] == MASKED_SECRET):
+            continue
         # snmp_communities (saved SNMP communities) is only overwritten
         # by a real new value: empty or the masked placeholder means
         # "keep what is stored" (same convention as the other secrets).
@@ -1189,6 +1616,44 @@ def update_settings(payload: dict, request: Request, db: Session = Depends(get_d
             row.value = v
         else:
             db.add(Setting(key=k, value=v))
+    # Syslog ingest (1.18.0, §5.1): first enable seeds the owned
+    # networks from inventory when the list is still empty — the
+    # networks the user already knows, as /24s of the devices' IPs.
+    # Only when this save flips the feature on; an explicit owned
+    # list in the same save (or an existing one) is never overwritten.
+    if stored.get("syslog_ingest_enabled") == "true":
+        _owned_row = db.query(Setting).filter(
+            Setting.key == "syslog_ingest_owned_networks").first()
+        if not (_owned_row and _owned_row.value and _owned_row.value.strip()):
+            from backend.app.services.syslog_ingest import (
+                seed_owned_networks_from_inventory,
+            )
+            _seeded = seed_owned_networks_from_inventory(db)
+            if _seeded:
+                if _owned_row:
+                    _owned_row.value = _seeded
+                else:
+                    db.add(Setting(key="syslog_ingest_owned_networks",
+                                   value=_seeded))
+    # Report branding (1.26.0): PUT /settings is the API equivalent
+    # of PUT /branding — a branding key saved here updates the
+    # Default template row too, so the row and the keys never
+    # disagree. (branding_logo is excluded: it is managed by the
+    # logo endpoints, and _validate already rejects it here.)
+    _branding_keys = {k for k in stored
+                      if k in BRANDING_DEFAULTS and k != "branding_logo"}
+    if _branding_keys:
+        from backend.app.services.branding import ensure_default_template
+        _default = ensure_default_template(db)
+        _field_map = {
+            "branding_org_name": "org_name",
+            "branding_header_text": "header_text",
+            "branding_footer_text": "footer_text",
+            "branding_accent_color": "accent_color",
+            "branding_sections": "sections",
+        }
+        for _k in _branding_keys:
+            setattr(_default, _field_map[_k], stored[_k])
     db.commit()
     write_audit(db, action="settings_updated", component="settings",
                 description=f"Settings updated: {', '.join(payload.keys())}", user=user,

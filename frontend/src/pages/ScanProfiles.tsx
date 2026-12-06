@@ -6,6 +6,7 @@ import { ConfirmDialog } from '../components/ConfirmDialog'
 import { LifecycleBar } from '../components/LifecycleBar'
 import { usePermissions } from '../context/AuthContext'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
 
 const BUILTIN_PROFILES: Omit<ScanProfile, 'id'>[] = [
   { name: 'Quick Scan', description: 'Top 100 ports, fast host discovery', scan_type: 'quick', ports: '', timing: 'T4', os_detection: false, service_detection: true, udp_scan: false, is_builtin: true },
@@ -247,7 +248,7 @@ export default function ScanProfiles() {
 
   return (
     <div>
-      <PageHeader title="Scan Profiles" sub="Reusable scan configurations" actions={<Button onClick={openNew}>New profile</Button>} />
+      <PageHeader title="Scan Profiles" sub="Reusable scan configurations" actions={<><HelpGuideLink guideId="scan-profiles" />{<Button onClick={openNew}>New profile</Button>}</>} />
       <div className="mb-4 flex rounded-lg border border-slate-300 dark:border-slate-600" role="tablist" aria-label="Active or archived profiles">
         {(['active', 'archived'] as const).map((t) => (
           <button

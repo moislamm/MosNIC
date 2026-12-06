@@ -14,7 +14,7 @@ The fix removes the local import (the module imports `re` at line
 150). These tests PUT the exact payloads that 500'd before the fix
 and assert 200 + persisted values, and that bad values still 400.
 """
-from backend.app.engines import ENGINE_SETTINGS
+from backend.app.engines import ENGINE_SETTINGS, engine_enabled_key
 
 # The exact payload the Settings page global Save sends for the
 # engine keys (Settings.tsx settingsPayload: every ENGINE_SETTING_KEYS
@@ -49,17 +49,20 @@ def test_engine_toggle_sections_save_individually(client, auth_headers):
     for slug, spec in ENGINE_SETTINGS.items():
         payload = dict(spec)
         # Flip the toggle on so the save proves a changed value persists.
-        payload[f"{slug}_enabled"] = "true"
+        # 1.30.5: the flow engine's toggle key is traffic_enabled, not
+        # the dormant flow_enabled row (one-toggle reconciliation).
+        key = engine_enabled_key(slug)
+        payload[key] = "true"
         r = client.put("/api/v1/settings", json=payload,
                        headers=auth_headers)
         assert r.status_code == 200, f"{slug}: {r.text}"
-        assert r.json()[f"{slug}_enabled"] == "true"
+        assert r.json()[key] == "true"
         # And back off again.
         r = client.put("/api/v1/settings",
-                       json={f"{slug}_enabled": "false"},
+                       json={key: "false"},
                        headers=auth_headers)
         assert r.status_code == 200, f"{slug}: {r.text}"
-        assert r.json()[f"{slug}_enabled"] == "false"
+        assert r.json()[key] == "false"
 
 
 def test_re_validate_uses_after_local_import_removed(client, auth_headers):

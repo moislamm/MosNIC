@@ -1,9 +1,11 @@
 import { Fragment, useCallback, useEffect, useState, type FormEvent } from 'react'
 import { api, asArray, getErrorMessage } from '../api/client'
+import { REPORT_TYPES } from '../api/reportTypes'
 import type { ReportDelivery, ScheduledReport } from '../api/types'
 import { Badge, Button, Card, EmptyState, ErrorBox, Field, Skeleton, formatDateTime, inputCls, statusColor, useToast } from '../components/ui'
 import { ConfirmDialog } from '../components/ConfirmDialog'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
 import { useAuth } from '../context/AuthContext'
 
 /** Scheduled emailed reports (WS-C). Weekly: a weekday, sent ~08:00 UTC.
@@ -18,14 +20,11 @@ import { useAuth } from '../context/AuthContext'
  *  scheduled reports, and the create form is prefilled from the
  *  caller's My settings (default tier + report email). Leaving the
  *  recipients blank sends the report to the caller's own report
- *  email instead of erroring. */
-const REPORT_TYPES = [
-  { value: 'inventory', label: 'Inventory' },
-  { value: 'scan', label: 'Scan results' },
-  { value: 'vulnerability', label: 'Vulnerability report' },
-  { value: 'executive', label: 'Executive summary' },
-  { value: 'ports', label: 'Port changes' },
-] as const
+ *  email instead of erroring.
+ *
+ *  1.30.0 audit G2/G6/G16: the type list is the ONE shared list in
+ *  api/reportTypes.ts — this page used to carry its own copy, which
+ *  was missing 14 types and mislabelled 'ports' as 'Port changes'. */
 
 const TIERS = [
   { value: 'executive', label: 'For leadership (Executive)' },
@@ -263,7 +262,9 @@ export default function ScheduledReports() {
   if (loading) {
     return (
       <div>
-        <PageHeader title="Scheduled reports" sub="Reports emailed on a weekly or monthly schedule — this list shows only your own scheduled reports" />
+        <PageHeader title="Scheduled reports" sub="Reports emailed on a weekly or monthly schedule — this list shows only your own scheduled reports"
+          actions={<HelpGuideLink guideId="scheduled-reports" />}
+        />
         <Skeleton className="h-80" />
       </div>
     )
@@ -272,7 +273,9 @@ export default function ScheduledReports() {
 
   return (
     <div>
-      <PageHeader title="Scheduled reports" sub="Reports emailed on a weekly or monthly schedule — this list shows only your own scheduled reports" />
+      <PageHeader title="Scheduled reports" sub="Reports emailed on a weekly or monthly schedule — this list shows only your own scheduled reports"
+        actions={<HelpGuideLink guideId="scheduled-reports" />}
+      />
       <div className="grid gap-4 lg:grid-cols-3">
         <Card className="p-6">
           <h2 className="mb-4 text-base font-semibold">New scheduled report</h2>

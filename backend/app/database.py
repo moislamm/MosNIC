@@ -13,10 +13,21 @@ settings = get_settings()
 _connect_args = {}
 if settings.DATABASE_URL.startswith("sqlite"):
     _connect_args = {"check_same_thread": False}
+else:
+    # 1.30.0 audit (worker flakiness): bound the hang — a connect
+    # that never completes waited forever (no timeout anywhere on
+    # the DB path). application_name attributes connections in
+    # pg_stat_activity (this engine is shared with the backend, so
+    # the backend's connections carry the same name — distinguish
+    # processes by backend pid).
+    _connect_args = {"connect_timeout": 10, "application_name": "mosnic-worker"}
 
 engine = create_engine(
     settings.DATABASE_URL,
     pool_pre_ping=True,
+    # 1.30.0 audit (worker flakiness): refresh idle pooled
+    # connections — kills the 51-minute-idle class of stale socket.
+    pool_recycle=1800,
     echo=settings.DEBUG,
     connect_args=_connect_args,
 )

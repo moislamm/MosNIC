@@ -1,7 +1,8 @@
 # MosNIC — Troubleshooting
 
-Common failures, their causes, and the fix. Most of these were
-learned the hard way — check here first.
+Common failures, their causes, and the fix — check here first.
+For install and ports see [DEPLOYMENT.md](DEPLOYMENT.md); for
+the security model see [SECURITY.md](SECURITY.md).
 
 ## First: where to look
 
@@ -55,11 +56,13 @@ requires redis-py >= 6.1.0` or `ModuleNotFoundError: No module
 named 'packaging'`.
 
 **Cause:** kombu's Redis transport imports `packaging` and needs
-redis-py ≥ 6.1. Both bite on first boot if the pins are wrong.
+redis-py ≥ 6.1.
 
-**Fix:** pin `redis>=6.4.0` (e.g. `redis==6.4.0`) and add
-`packaging==26.4` to the worker, scanner and scheduler
-requirements. Rebuild: `docker compose up -d --build worker
+**Fix:** verify the pins are present — `redis==6.4.0` and
+`packaging==26.4` are already pinned in
+`backend/requirements.txt` (kept in sync in the scanner/worker
+requirements). If a requirements file has lost them, restore
+the pins and rebuild: `docker compose up -d --build worker
 nmap-scanner scheduler`.
 
 ## 4. Frontend / nginx report (unhealthy) but serve 200s
@@ -77,26 +80,12 @@ IPv4 only.
 Python urllib against `localhost:8000` — Python resolves that to
 IPv4 first, so it is unaffected.)
 
-## 5. Tailscale SSH sessions drop after ~30 s
-
-**Symptom:** long commands (builds, installs) get killed mid-run
-over the Tailscale SSH proxy.
-
-**Fix:** run them detached and poll the log with short commands:
-
-```bash
-setsid nohup ./install.sh > /tmp/mosnic-install.log 2>&1 &
-tail -n 50 /tmp/mosnic-install.log        # short, safe commands
-docker compose ps                       # short status checks
-```
-
-Never leave a `docker compose up --build` attached to a proxied
-SSH session.
-
-## 6. Disk full / builds failing for space
+## 5. Disk full / builds failing for space
 
 **Symptom:** `no space left on device`, image pulls fail, builds
-abort. The server disk is 15 GB total with ~4.3 GB free.
+abort. The ZAP and Metasploit services are active by default
+and their images are large, so a fresh install needs several
+GB of free disk.
 
 **Fix:**
 
@@ -108,27 +97,27 @@ docker system df
 ```
 
 `update.sh` prunes the builder cache after every upgrade.
-Do not keep old images around (`docker images` — remove
-superseded `mosnic-*:1.0` builds). Keep `backups/` copied off-host
-and pruned (retention 7 by default).
+Keep `backups/` copied off-host and pruned (retention 7 by
+default; archives contain `.env`).
 
-## 7. Port already in use
+## 6. Port already in use
 
-**Symptom:** `Bind for 0.0.0.0:80 failed: port is already allocated`
-(or 443 / 3000 / 8000 / 5432).
+**Symptom:** `Bind for 0.0.0.0:8080 failed: port is already allocated`
+(or another MosNIC port).
 
-**Cause:** another service already owns the port MosNIC wants
-(commonly 80, 443, 3000, 8000 or 5432 on a shared host).
-MosNIC defaults to 8080 / 8443 / 3001 / 8001 / 5433 to avoid the
-common ones.
+**Cause:** another service on the host already owns one of
+MosNIC's default ports (8080, 8443, 3001, 8001, 5433, 5514,
+6514, or UDP 2055/6343/4739).
 
-**Fix:** check `.env` — `HTTP_PORT=8080`, `HTTPS_PORT=8443`,
-`FRONTEND_PORT=3001`, `BACKEND_PORT=8001`, `POSTGRES_PORT=5433`.
-Find the culprit with `ss -ltnp | grep :<port>` and confirm it is
-an expected service, not a stray MosNIC one
-(`docker ps --format '{{.Names}} {{.Ports}}'`).
+**Fix:** change the clashing port in `.env` (`HTTP_PORT`,
+`HTTPS_PORT`, `FRONTEND_PORT`, `BACKEND_PORT`,
+`POSTGRES_PORT`) and re-run `docker compose up -d`. Find the
+culprit with `ss -ltnp | grep :<port>` (or `ss -lunp` for UDP)
+and confirm it is not a stray MosNIC container
+(`docker ps --format '{{.Names}} {{.Ports}}'`). Full port
+table: [DEPLOYMENT.md](DEPLOYMENT.md) §2.
 
-## 8. Scans fail with permission errors / no results
+## 7. Scans fail with permission errors / no results
 
 **Symptom:** nmap errors like `Operation not permitted`,
 `SYN scan needs root`, or OS detection silently returns nothing.
@@ -142,12 +131,15 @@ privilege. Verify with:
 `docker compose exec nmap-scanner capsh --print | grep -i cap_net`
 and check scanner logs: `docker compose logs -f nmap-scanner`.
 
-Also check the target is inside `ALLOWED_TARGET_NETWORKS`
-(default: RFC1918 + loopback). Out-of-allowlist targets are
-refused by the backend with 403 before any packet is sent —
-that is by design, not a bug (see docs/SECURITY.md).
+Also check the target itself: loopback, link-local, multicast
+and reserved addresses are always blocked, and a scan is
+capped at 1024 expanded hosts by default (`max_scan_hosts` in
+Settings). Scope failures return `400` before any packet is
+sent — that is by design, not a bug. There is no RFC1918
+allowlist: `ALLOWED_TARGET_NETWORKS` is an inert legacy
+setting (see [SECURITY.md](SECURITY.md) §1).
 
-## 9. Scan stuck in "running" forever
+## 8. Scan stuck in "running" forever
 
 **Symptom:** a scan never completes; no results appear.
 
@@ -156,29 +148,36 @@ that is by design, not a bug (see docs/SECURITY.md).
   alive and consuming the `scans` queue?
 - `docker compose exec redis redis-cli llen scans` / check the
   broker: `docker compose exec worker celery -A worker.celery_app inspect active`
-- `SCAN_TIMEOUT_SECONDS` (default 3600) kills a scan after an
-  hour; if scans legitimately need longer, raise it in `.env`.
+- Note `SCAN_TIMEOUT_SECONDS` is a reserved variable that no
+  service reads — setting it in `.env` has no effect and will
+  not kill or extend a scan.
 - A scan of a large range (e.g. /16) with OS detection is slow by
   nature — prefer smaller ranges and the "quick" profile first.
 
-## 10. 401 / 403 from the API
+## 9. 400 / 401 / 403 from the API
 
+- **400 on a scan target:** scope failure — a blocked range
+  (loopback/link-local/multicast/reserved), more than the
+  host cap (default 1024), or an unresolvable/invalid target.
+  There is no allowlist to widen; `ALLOWED_TARGET_NETWORKS`
+  is inert (see [SECURITY.md](SECURITY.md) §1).
 - **401:** no (or expired) token. Log in again and send
-  `Authorization: Bearer <token>` (see docs/API.md).
-- **403 on a scan target:** target outside
-  `ALLOWED_TARGET_NETWORKS` — widen the allowlist in `.env`
-  deliberately, or scan an in-range target.
-- **403 on an admin endpoint:** your user lacks the admin role;
-  use the admin account created in the setup wizard.
+  `Authorization: Bearer <token>` (see [API.md](API.md)).
+- **403 on an endpoint:** your role lacks the permission key
+  that endpoint requires. Roles are junior (view), senior
+  (+ run/manage engines), manager (+ users/approvals) and
+  superadmin (everything); legacy `admin`/`network_admin`/
+  `readonly` are aliases. Ask a manager/superadmin to adjust
+  your role.
 
-## 11. "Cannot connect to the Docker daemon"
+## 10. "Cannot connect to the Docker daemon"
 
 Either Docker is not installed/running
 (`sudo systemctl enable --now docker`) or your user is not in
 the `docker` group (`sudo usermod -aG docker $USER`, then log
 out and back in). Re-run `./install.sh` afterwards.
 
-## 12. Alembic / migration errors after an upgrade
+## 11. Alembic / migration errors after an upgrade
 
 ```bash
 docker compose logs backend | grep -i alembic

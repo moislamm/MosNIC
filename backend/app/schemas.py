@@ -95,6 +95,9 @@ class UserOut(BaseModel):
     # The secret / backup codes are never exposed here.
     totp_enabled: bool = False
     created_at: Optional[datetime] = None
+    # Last successful login (1.20.0 small UI fixes): set by all three
+    # login paths (local, TOTP second step, RADIUS); None = never.
+    last_login_at: Optional[datetime] = None
 
     model_config = {"from_attributes": True}
 
@@ -336,6 +339,11 @@ class ScanOut(BaseModel):
     # Lifecycle (Alembic 0005): archived rows are hidden from default lists.
     archived: bool = False
     archived_at: Optional[datetime] = None
+    # Per-user visibility (1.21.0): who ran the scan, and the owner's
+    # display name (set by the endpoint; "—" for NULL, "deleted user"
+    # where the id no longer resolves).
+    created_by: Optional[uuid.UUID] = None
+    owner_username: Optional[str] = None
 
     model_config = {"from_attributes": True}
 
@@ -461,6 +469,14 @@ class DeviceOut(BaseModel):
     arp_source: Optional[str] = None
     arp_last_seen: Optional[datetime] = None
     arp_interface: Optional[str] = None
+    # Patch state (1.30.0 audit G1): the device's worst patch state
+    # ("vulnerable-kev" | "vulnerable" | "ok" | "unknown" |
+    # "not-covered"), bulk-computed in _to_device_out for callers who
+    # hold patch.view — null when the caller may not see patch data
+    # (the Inventory page then shows no chip, never a wrong one).
+    # Computed, never stored: a nightly NVD refresh changes it
+    # without touching a device row.
+    patch_state: Optional[str] = None
 
     model_config = {"from_attributes": True}
 
@@ -836,7 +852,19 @@ class ScanValidateOut(BaseModel):
 
 REPORT_TYPES = {"inventory", "scan", "scan_summary", "vulnerability", "executive",
                 "ports", "port-changes", "port_changes",
-                "arp-inventory", "arp-changes", "arp-conflicts", "arp-sources"}
+                "arp-inventory", "arp-changes", "arp-conflicts", "arp-sources",
+                "syslog",
+                # 1.30.5 NetFlow traffic analysis — keep in sync with
+                # backend/app/services/reports.py REPORT_TYPES.
+                "traffic",
+                # 1.27.0 Deep Discovery (brief §7) — keep in sync with
+                # backend/app/services/reports.py REPORT_TYPES.
+                "topology", "device-detail", "change", "correlation",
+                "firewall-rules", "firewall-nat", "firewall-security",
+                # 1.28.0 patch tracking.
+                "patch",
+                # 1.29.0 Config drift.
+                "config_drift"}
 REPORT_TIERS = {"executive", "senior", "junior"}
 REPORT_SECTIONS = {"summary", "devices", "ports", "services", "vulnerabilities",
                    "port_changes", "recommendations", "risks", "changes", "trends",
@@ -851,7 +879,34 @@ REPORT_SECTIONS = {"summary", "devices", "ports", "services", "vulnerabilities",
                    "chart_changes", "chart_trend", "chart_vendors",
                    "chart_interfaces", "chart_arp_changes",
                    "chart_arp_sources", "chart_arp_change_sources",
-                   "chart_conflicts", "chart_age", "chart_runs"}
+                   "chart_conflicts", "chart_age", "chart_runs",
+                   # 1.27.0 Deep Discovery sections.
+                   "topology_summary", "topology_neighbours",
+                   "device_detail", "discovery_changes",
+                   "correlation_conflicts", "firewall_rules",
+                   "firewall_nat", "firewall_security",
+                   # 1.28.0 patch tracking sections.
+                   "patch_summary", "patch_devices", "patch_unknown",
+                   "patch_cves",
+                   # 1.29.0 Config drift sections.
+                   "config_drift_summary", "config_drift_devices",
+                   # 1.18.0 syslog ingest sections — missing here
+                   # until the 1.30.1 post-deploy fix: "log_ingest"
+                   # is the executive tier's "Log ingest" summary
+                   # (§10.2) and the syslog_* keys are the syslog
+                   # report's own sections. Without them no API
+                   # caller could explicitly request a Log ingest
+                   # block at all (422 "unknown report sections").
+                   "syslog_summary", "syslog_talkers", "syslog_alerts",
+                   "syslog_reviews", "log_ingest",
+                   # 1.30.1 D7 (executive roll-up): the flow summary
+                   # section. Same 422 gap as log_ingest above.
+                   "flow_summary",
+                   # 1.30.5 NetFlow traffic analysis: the Traffic
+                   # report's own sections.
+                   "traffic_summary", "traffic_talkers", "traffic_apps",
+                   "traffic_domains", "traffic_unidentified",
+                   "traffic_ioc"}
 REPORT_SEVERITIES = ("critical", "high", "medium", "low", "info")
 
 
@@ -900,6 +955,14 @@ class ReportIn(BaseModel):
     arp_unknown_vendor_only: Optional[bool] = None
     arp_group_by: Optional[str] = None
     arp_sort_by: Optional[str] = None
+    # Syslog ingest scope (1.18.0, §10.1): source ids (None = all
+    # enabled sources). The range reuses date_from / date_to.
+    syslog_source_ids: Optional[list[str]] = None
+    # Branding template (1.26.0): which template the report is
+    # generated with. None = the Default. An unknown id is a 400 at
+    # the API (the endpoint resolves it); the report keeps its
+    # template even when the template is later edited.
+    template_id: Optional[uuid.UUID] = None
 
     @field_validator("tier")
     @classmethod
@@ -911,8 +974,8 @@ class ReportIn(BaseModel):
     @field_validator("scope")
     @classmethod
     def _validate_scope(cls, v):
-        if v not in ("all", "scan", "device", "engine"):
-            raise ValueError("scope must be one of 'all', 'scan', 'device', 'engine'")
+        if v not in ("all", "scan", "device", "engine", "syslog"):
+            raise ValueError("scope must be one of 'all', 'scan', 'device', 'engine', 'syslog'")
         return v
 
     @field_validator("engine")
@@ -975,9 +1038,17 @@ class ReportOut(BaseModel):
     format: str
     status: str
     created_at: Optional[datetime] = None
+    # Branding template (1.26.0): the template this report was
+    # generated with (the Default when none was picked).
+    template_id: Optional[uuid.UUID] = None
     # Lifecycle (Alembic 0005).
     archived: bool = False
     archived_at: Optional[datetime] = None
+    # Per-user visibility (1.21.0): who generated the report, and the
+    # owner's display name (set by the endpoint; "—" for NULL,
+    # "deleted user" where the id no longer resolves).
+    created_by: Optional[uuid.UUID] = None
+    owner_username: Optional[str] = None
 
     model_config = {"from_attributes": True}
 

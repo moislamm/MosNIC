@@ -92,7 +92,7 @@ def _resolve_bundle(bundle_path: str | None, bundle_id: str | None,
 
     Two sources, in order (Pass 2, 2026-11-28 — UPGRADER_CONTRACT.md
     §1/§11.2):
-    1. The local releases dir (tests, build VM, any container with a
+    1. The local releases dir (tests, build environment, any container with a
        mount): ``bundle_id`` -> ``releases/mosnic-<id>.tar.gz`` (or
        legacy ``nnic-<id>.tar.gz``); a ``bundle_path`` must stay
        inside releases/ (path traversal rejected as before).

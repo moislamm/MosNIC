@@ -5,6 +5,7 @@ import type { SyslogDelivery, SyslogDestination, SyslogStatus } from '../api/typ
 import { Badge, Button, Card, EmptyState, ErrorBox, Field, Skeleton, formatDateTime, inputCls, useToast } from '../components/ui'
 import { ConfirmDialog } from '../components/ConfirmDialog'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
 import { useAuth } from '../context/AuthContext'
 
 /** Syslog / SIEM streaming (1.12.0): MosNIC events stream to a SIEM
@@ -148,7 +149,9 @@ export default function Syslog() {
 
   return (
     <div>
-      <PageHeader title="Syslog / SIEM" sub="Stream MosNIC events to a SIEM as syslog" />
+      <PageHeader title="Syslog / SIEM" sub="Stream MosNIC events to a SIEM as syslog"
+        actions={<HelpGuideLink guideId="syslog" />}
+      />
 
       {status && !status.enabled && (
         <Card className="mb-4 border-amber-300 bg-amber-50 p-6 dark:border-amber-800 dark:bg-amber-950">

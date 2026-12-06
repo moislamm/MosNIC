@@ -8,23 +8,35 @@ import {
   DEFAULT_LAYOUT,
   DEFAULT_RANGE,
   DEFAULT_TABS_STATE,
+  displayModeFor,
+  entryDefaultDisplay,
+  entryModes,
+  normaliseTextSize,
   normaliseWidgetsResponse,
   parseColumns,
   parseDashboardTabs,
   parseLayout,
   sizeLabel,
   tabLabel,
+  textSizeFor,
   widgetPermitted,
   withForbiddenHidden,
+  DEFAULT_TEXT_SIZE,
   type CustomWidget,
   type DashboardColumns,
   type DashboardLayout,
   type DashboardTabBadge,
   type DashboardTabs,
+  type DisplayMode,
+  type TextSize,
   type WidgetEntry,
 } from '../api/dashboard'
-import { Badge, Button, Card, CardHeader, ConfirmDialog, EmptyState, ErrorBox, Field, Skeleton, inputCls, selectAutoCls, useToast } from '../components/ui'
+import { Badge, Button, Card, CardHeader, CollapseToggle, ConfirmDialog, EmptyState, ErrorBox, Field, Skeleton, inputCls, selectAutoCls, useToast } from '../components/ui'
+import { DISPLAY_MODE_LABELS } from '../components/WidgetCard'
+import { useCollapseAll } from '../components/useCollapseAll'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
+import AppearancePicker from '../components/AppearancePicker'
 import { useAuth } from '../context/AuthContext'
 
 /** "My settings" — the logged-in user's OWN settings (Alembic 0025).
@@ -43,6 +55,10 @@ const EVENT_TYPES = [
   { value: 'scan_completed', label: 'Scan completed' },
   { value: 'scan_failed', label: 'Scan failed' },
   { value: 'vulnerability_found', label: 'Vulnerability found (critical/high)' },
+  // 1.23.0 MISP light IOC feeds: the nightly CVE-watch step alerts
+  // through deliver_event_notifications ("cve_watch") when a watched
+  // vendor/product gains a new CVE.
+  { value: 'cve_watch', label: 'CVE watch: new CVE for a watched product' },
   { value: 'scheduled_scan_failed', label: 'Scheduled scan failed' },
   { value: 'new_host', label: 'New host discovered' },
   { value: 'rogue_device', label: 'Unknown device discovered (rogue)' },
@@ -67,6 +83,25 @@ const ALL_SECTIONS = [
 ] as const
 
 const MASKED = '********'
+
+/** Collapse state key (1.25.0, settings-ux-brief.md §3 D2b): one key
+ *  per page, same pattern as `mosnic.settingsCollapsed`. */
+const MY_SETTINGS_COLLAPSED_KEY = 'mosnic.mySettingsCollapsed'
+
+/** The five collapsible cards on this page (the Profile link strip
+ *  above the grid is not a card and does not collapse). */
+const MY_SETTINGS_CARD_IDS = ['dashboard', 'appearance', 'notifications', 'telegram', 'reports', 'integrations'] as const
+
+/** Text-size options (1.25.0; 1.26.0 numeric): the same 10–20 px the
+ *  dashboard page offers per widget; 14 is today's sizes. */
+const TEXT_SIZE_OPTIONS: { value: TextSize; label: string }[] = [
+  { value: 10, label: '10 px' },
+  { value: 12, label: '12 px' },
+  { value: 14, label: '14 px' },
+  { value: 16, label: '16 px' },
+  { value: 18, label: '18 px' },
+  { value: 20, label: '20 px' },
+]
 
 type MySettings = Record<string, string>
 
@@ -154,6 +189,16 @@ export default function MySettings() {
   // of width on every widget row.
   const [renamingWidget, setRenamingWidget] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
+
+  // 1.25.0 collapse (settings-ux-brief.md §3, D2b): every card
+  // collapses like System Settings, remembered per browser in
+  // `mosnic.mySettingsCollapsed`. Default expanded.
+  const {
+    isCollapsed: isCardCollapsed,
+    toggle: toggleCard,
+    collapseAll: collapseAllCards,
+    expandAll: expandAllCards,
+  } = useCollapseAll(MY_SETTINGS_COLLAPSED_KEY)
 
   const loadRows = useCallback(() => {
     api
@@ -434,6 +479,38 @@ export default function MySettings() {
     void saveDashboardLayout({ ...dashLayout, labels })
   }
 
+  /** 1.25.0 (dashboard-ux-brief.md §5): the Dashboard card gains
+   *  the same per-widget display-mode and text-size controls the
+   *  dashboard page has — same field names (`display` / `text_size`
+   *  in `dashboard_layout`), same values ('stats'/'graphical'/
+   *  'both', 10/12/14/16/18/20 px), same rule (a default choice
+   *  is not stored — it is deleted from the map, exactly as the
+   *  dashboard page does it). */
+  function setDashboardWidgetMode(w: WidgetEntry, mode: DisplayMode) {
+    const display = { ...dashLayout.display }
+    if (mode === entryDefaultDisplay(w)) delete display[w.key]
+    else display[w.key] = mode
+    void saveDashboardLayout({ ...dashLayout, display })
+  }
+
+  function setDashboardWidgetTextSize(w: WidgetEntry, size: TextSize) {
+    const textSize = { ...dashLayout.text_size }
+    if (size === DEFAULT_TEXT_SIZE) delete textSize[w.key]
+    else textSize[w.key] = size
+    void saveDashboardLayout({ ...dashLayout, text_size: textSize })
+  }
+
+  /** Custom widgets gain text size only (1.24.0): a note/rss/links
+   *  widget has no chart, so no display mode. Same PUT the
+   *  dashboard page uses. */
+  function setCustomWidgetTextSize(w: CustomWidget, size: TextSize) {
+    api
+      .put<CustomWidget>(`/dashboard/custom-widgets/${w.id}`, { text_size: size })
+      .then((updated) => setDashCustomWidgets((prev) => prev.map((x) => (x.id === w.id ? updated : x))))
+      .catch(() => undefined)
+    setDashCustomWidgets((prev) => prev.map((x) => (x.id === w.id ? { ...x, text_size: size } : x)))
+  }
+
   /** Columns per breakpoint (1.17.4, brief §3.3): saved debounced
    *  through PUT /my-settings {dashboard_columns}; the backend
    *  refuses anything outside 1–12, so only a valid number saves.
@@ -525,7 +602,9 @@ export default function MySettings() {
   if (loading) {
     return (
       <div>
-        <PageHeader title="My settings" sub="Your own notification, Telegram, report and integration settings" />
+        <PageHeader title="My settings" sub="Your own notification, Telegram, report and integration settings"
+          actions={<HelpGuideLink guideId="my-settings" />}
+        />
         <Skeleton className="h-80" />
       </div>
     )
@@ -537,7 +616,20 @@ export default function MySettings() {
       <PageHeader
         title="My settings"
         sub={`Signed in as ${user?.username ?? ''} — these are your own settings. Nobody else sees them, and changing them never affects another user.`}
+        actions={<HelpGuideLink guideId="my-settings" />}
       />
+
+      {/* 1.25.0 collapse-all (settings-ux-brief.md §3, D2b): same
+          wording and place as System Settings. Collapse never saves,
+          never discards, and never disables a card's own save. */}
+      <div className="mb-4 flex flex-wrap items-center gap-3">
+        <Button type="button" variant="secondary" onClick={() => collapseAllCards([...MY_SETTINGS_CARD_IDS])}>
+          Collapse all
+        </Button>
+        <Button type="button" variant="secondary" onClick={() => expandAllCards([...MY_SETTINGS_CARD_IDS])}>
+          Expand all
+        </Button>
+      </div>
 
       {/* Profile card (1.13.0): the profile page lives at /profile. */}
       <Link to="/profile" className="mb-4 block rounded-xl border border-slate-200 bg-white p-5 shadow-sm hover:ring-1 hover:ring-teal-500/50 dark:border-slate-800 dark:bg-slate-900">
@@ -545,14 +637,18 @@ export default function MySettings() {
         <p className="mt-0.5 text-sm text-slate-500 dark:text-slate-400">Change your display name, username, email, profile photo and password.</p>
       </Link>
 
-      <div className="grid gap-4 lg:grid-cols-2">
+      {/* 1.25.0: the min-w-0 guards System Settings already has
+          (a wide row inside a grid item used to force the page
+          wider than the screen on a phone). */}
+      <div className="grid min-w-0 gap-4 lg:grid-cols-2 [&>*]:min-w-0">
         {/* Dashboard (1.13.0) */}
         <Card id="section-dashboard" className="scroll-mt-20 p-4 lg:col-span-2">
           <CardHeader
             title="Dashboard"
             sub="Your dashboard starts empty — switch on the widgets you want. A hidden widget keeps its size and comes back at that size when shown again."
+            actions={<CollapseToggle collapsed={isCardCollapsed('dashboard')} onToggle={() => toggleCard('dashboard')} label="Dashboard" />}
           />
-          <div className="space-y-3 p-4">
+          <div className={isCardCollapsed('dashboard') ? 'hidden' : 'space-y-3 p-4'}>
             {!canCustomise && (
               <p className="text-sm text-slate-500 dark:text-slate-400">Your role does not allow changing the dashboard layout.</p>
             )}
@@ -663,6 +759,41 @@ export default function MySettings() {
                                   ))}
                                 </select>
                               )}
+                              {/* 1.25.0 (dashboard-ux-brief.md §5): the
+                                  same display-mode + text-size choice
+                                  the dashboard page offers — mode only
+                                  where the widget has both a number and
+                                  a picture to show. */}
+                              {entryModes(w).length > 1 && (
+                                <select
+                                  className={selectAutoCls}
+                                  value={displayModeFor(dashLayout, w)}
+                                  disabled={!canCustomise}
+                                  aria-label={`Display mode of ${w.label}`}
+                                  title="Numbers, picture, or both"
+                                  onChange={(e) => setDashboardWidgetMode(w, e.target.value as DisplayMode)}
+                                >
+                                  {entryModes(w).map((m) => (
+                                    <option key={m} value={m}>
+                                      {DISPLAY_MODE_LABELS[m]}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                              <select
+                                className={selectAutoCls}
+                                value={textSizeFor(dashLayout, w.key)}
+                                disabled={!canCustomise}
+                                aria-label={`Text size of ${w.label}`}
+                                title="Text size"
+                                onChange={(e) => setDashboardWidgetTextSize(w, Number(e.target.value) as TextSize)}
+                              >
+                                {TEXT_SIZE_OPTIONS.map((o) => (
+                                  <option key={o.value} value={o.value}>
+                                    {o.label}
+                                  </option>
+                                ))}
+                              </select>
                               {renaming ? (
                                 <input
                                   className={`${inputCls} w-40 py-1 text-xs`}
@@ -721,6 +852,23 @@ export default function MySettings() {
                     <li key={w.id} className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-sm dark:border-slate-700">
                       <span className="font-medium">{w.label}</span>
                       <span className="text-xs text-slate-500 dark:text-slate-400">on: {tabLabel(w.tab ?? 'global')}</span>
+                      {/* 1.25.0: custom widgets gain text size only
+                          (no display mode — a note/rss/links widget
+                          has no chart), same as the dashboard page. */}
+                      <select
+                        className={selectAutoCls}
+                        value={normaliseTextSize(w.text_size) ?? DEFAULT_TEXT_SIZE}
+                        disabled={!canCustomise}
+                        aria-label={`Text size of ${w.label}`}
+                        title="Text size"
+                        onChange={(e) => setCustomWidgetTextSize(w, Number(e.target.value) as TextSize)}
+                      >
+                        {TEXT_SIZE_OPTIONS.map((o) => (
+                          <option key={o.value} value={o.value}>
+                            {o.label}
+                          </option>
+                        ))}
+                      </select>
                       <select
                         className={`${selectAutoCls} ml-auto`}
                         value={w.tab ?? 'global'}
@@ -748,10 +896,18 @@ export default function MySettings() {
           </div>
         </Card>
 
+        {/* Appearance (1.27.0): theme + topology icon set, per user. */}
+        <Card id="section-appearance" className="scroll-mt-20 p-4">
+          <CardHeader title="Appearance" sub="Your theme and topology icon set — yours only. The theme applies to the whole of MosNIC." actions={<CollapseToggle collapsed={isCardCollapsed('appearance')} onToggle={() => toggleCard('appearance')} label="Appearance" />} />
+          <div className={isCardCollapsed('appearance') ? 'hidden' : 'space-y-3 p-4'}>
+            <AppearancePicker />
+          </div>
+        </Card>
+
         {/* Notifications */}
         <Card id="section-notifications" className="scroll-mt-20 p-4">
-          <CardHeader title="Notifications" sub="Which events alert you, and how. Turn everything off here to silence your own alerts without affecting anyone else." />
-          <div className="space-y-3 p-4">
+          <CardHeader title="Notifications" sub="Which events alert you, and how. Turn everything off here to silence your own alerts without affecting anyone else." actions={<CollapseToggle collapsed={isCardCollapsed('notifications')} onToggle={() => toggleCard('notifications')} label="Notifications" />} />
+          <div className={isCardCollapsed('notifications') ? 'hidden' : 'space-y-3 p-4'}>
             <label className="flex items-center gap-2 text-sm">
               <input type="checkbox" className="h-4 w-4 accent-teal-600" checked={notificationsEnabled} onChange={(e) => setNotificationsEnabled(e.target.checked)} />
               All notifications for me
@@ -861,8 +1017,8 @@ export default function MySettings() {
 
         {/* Telegram */}
         <Card id="section-telegram" className="scroll-mt-20 p-4">
-          <CardHeader title="Telegram" sub="Your own Telegram chat. Messages are sent via the shared bot — the bot token itself is a system setting, set by a superadmin in System settings." />
-          <div className="space-y-3 p-4">
+          <CardHeader title="Telegram" sub="Your own Telegram chat. Messages are sent via the shared bot — the bot token itself is a system setting, set by a superadmin in System settings." actions={<CollapseToggle collapsed={isCardCollapsed('telegram')} onToggle={() => toggleCard('telegram')} label="Telegram" />} />
+          <div className={isCardCollapsed('telegram') ? 'hidden' : 'space-y-3 p-4'}>
             <Field dense label="My Telegram chat ID" htmlFor="ms-telegram-chat" hint="Your personal or group chat id (e.g. 1537591525). Find it by messaging the bot and asking for your chat id, or from a message you already received.">
               <input id="ms-telegram-chat" className={inputCls} value={telegramChatId} onChange={(e) => setTelegramChatId(e.target.value)} placeholder="e.g. 1537591525" inputMode="numeric" />
             </Field>
@@ -880,8 +1036,8 @@ export default function MySettings() {
 
         {/* Reports */}
         <Card id="section-reports" className="scroll-mt-20 p-4">
-          <CardHeader title="Reports" sub="Where your scheduled reports go, and how detailed they are by default. The organisation's logo and name are set by an admin in Report Branding, not here." />
-          <div className="space-y-3 p-4">
+          <CardHeader title="Reports" sub="Where your scheduled reports go, and how detailed they are by default. The organisation's logo and name are set by an admin in Report Branding, not here." actions={<CollapseToggle collapsed={isCardCollapsed('reports')} onToggle={() => toggleCard('reports')} label="Reports" />} />
+          <div className={isCardCollapsed('reports') ? 'hidden' : 'space-y-3 p-4'}>
             <Field dense label="My report email" htmlFor="ms-report-email" hint="Scheduled reports you create are emailed here unless you give different recipients. Blank means your account email.">
               <input id="ms-report-email" type="email" className={inputCls} value={reportEmail} onChange={(e) => setReportEmail(e.target.value)} placeholder={user?.email ?? 'you@example.com'} />
             </Field>
@@ -949,8 +1105,9 @@ export default function MySettings() {
                   ? 'You are using the shared system NetBox connection. Set your own URL and token below to use a different instance instead.'
                   : 'Connect your own NetBox instance. The API token is stored server-side and never shown here.'
             }
+            actions={<CollapseToggle collapsed={isCardCollapsed('integrations')} onToggle={() => toggleCard('integrations')} label="Integrations — NetBox" />}
           />
-          <div className="space-y-3 p-4">
+          <div className={isCardCollapsed('integrations') ? 'hidden' : 'space-y-3 p-4'}>
             <Field dense label="NetBox URL" htmlFor="ms-netbox-url" hint="Base URL of your NetBox, e.g. http://192.168.1.17:8000">
               <input id="ms-netbox-url" className={inputCls} value={netboxUrl} onChange={(e) => setNetboxUrl(e.target.value)} placeholder="http://192.168.1.17:8000" />
             </Field>

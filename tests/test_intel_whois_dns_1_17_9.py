@@ -845,14 +845,43 @@ def test_is_public_ip_matches_classify_ip():
 
 # --- File assertions: no migration, no new RBAC key, hooks present ---------
 
-def test_no_migration_and_no_new_rbac_key():
+def test_migration_0041_and_config_drift_rbac_keys():
+    # 1.28.0 moved the head to 0040 (0039 SSH collector + 0040
+    # patch.view backfill); 1.29.0 moves it to 0041 (config drift:
+    # 6 tables + 8 keys); 1.30.0 moves it to 0042 (RBAC backfill +
+    # updates.manage); 1.30.1 moves it to 0043 (D3+D5: delete the
+    # SSH host-keys store + the per-source rate cap, no RBAC
+    # change) and to 0044 (D4 credential scopes, no RBAC change
+    # either). 1.30.3 moves it to 0045 (Default executive
+    # backfill, no RBAC change either). 1.30.5 moves it to 0046
+    # (NetFlow: 4 tables + 2 keys, traffic.view/.manage).
+    # 1.30.6 moves it to 0047 (traffic RBAC backfill — the 1.30.5
+    # defect fix; no RBAC change, the keys were already
+    # catalogued in 1.30.5).
+    # The current state is the 212-key grantable catalogue
+    # (213 catalogued — masterscan.view is catalogued but
+    # UNGRANTED, so it is not in ALL_PERMISSIONS).
+    # (201 at 1.28.2 + 8 config.* + 1 updates.manage + 2 traffic.*;
     from backend.app.permissions import ALL_PERMISSIONS
     versions = sorted((ROOT / "backend/alembic/versions").glob("*.py"))
     heads = [p.name.split("_")[0] for p in versions]
-    assert max(heads) == "0035", f"alembic head moved: {max(heads)}"
-    # 1.17.12 added inventory.customise (127 -> 128); this build adds
-    # no migration and no key of its own, so the head stays 0035.
-    assert len(ALL_PERMISSIONS) == 128
+    assert max(heads) == "0047", f"alembic head moved: {max(heads)}"
+    # 1.17.12 added inventory.customise (127 -> 128); 1.18.0 adds
+    # migration 0036 (8 syslog ingest tables) + 9 keys (128 -> 137);
+    # 1.27.0 adds migration 0038 (Deep Discovery) + 56 keys (137 -> 193);
+    # 1.28.0 adds migration 0039 (SSH collector) + 7 ssh keys (193 -> 200)
+    # and the parallel matching-engine build adds patch.view (200 -> 201).
+    # 1.29.0 adds migration 0041 (config drift) + 8 keys (201 -> 209).
+    # 1.30.0 adds migration 0042 (RBAC backfill, no schema change) +
+    # updates.manage (209 -> 210). 1.30.1 adds migration 0043
+    # (D3+D5, no RBAC change — the catalogue stays 210) and
+    # migration 0044 (D4, no RBAC change either). 1.30.3 adds
+    # migration 0045 (Default executive backfill, no RBAC change
+    # either). 1.30.5 adds migration 0046 (NetFlow: 4 tables) +
+    # traffic.view/.manage (210 -> 212 grantable). 1.30.6 adds
+    # migration 0047 (traffic RBAC backfill, no RBAC change —
+    # the keys were already catalogued in 1.30.5).
+    assert len(ALL_PERMISSIONS) == 212
     assert "intel.view" not in ALL_PERMISSIONS
     main = (ROOT / "backend/app/main.py").read_text(encoding="utf-8")
     assert "intel.router" in main
@@ -887,19 +916,23 @@ def test_port_explorer_summary_limit_within_cap():
     (le=100), so the summary — including the Host IPs cell the WHOIS
     hook lives in — 422d and never rendered. Every literal limit in
     the page must fit the cap; the summary URL is limit=100 (the
-    grouped view passes limit as a variable, GROUP_LIMIT)."""
+    grouped view passes limit as a variable, GROUP_LIMIT).
+    1.22.0: the summary fetch is built with buildQuery (so the date
+    range can ride along) instead of a literal URL string — the
+    invariant pinned here is unchanged: limit <= 100 and
+    hosts_limit <= 500."""
     page = (ROOT / "frontend/src/pages/PortExplorer.tsx").read_text(
         encoding="utf-8")
-    # The summary URL is the only literal by-port limit in the page
+    # The summary fetch is the only literal by-port limit in the page
     # (the grouped view passes limit as a variable, GROUP_LIMIT; the
     # /devices?limit=500 lookup is a different endpoint with its own
     # cap). Pin the summary limit inside the endpoint's le=100 cap
     # and hosts_limit inside its le=500 cap.
-    m = re.search(r"/ports/by-port\?state=open&sort=hosts-desc"
-                  r"&limit=(\d+)&hosts_limit=(\d+)", page)
-    assert m, "PortExplorer summary by-port URL not found"
+    m = re.search(r"buildQuery\(\{ state: 'open', sort: 'hosts-desc', "
+                  r"limit: (\d+), hosts_limit: (\d+)", page)
+    assert m, "PortExplorer summary by-port buildQuery call not found"
     assert int(m.group(1)) <= 100, (
         f"PortExplorer summary limit={m.group(1)} exceeds the "
         "/ports/by-port cap of 100")
     assert int(m.group(2)) <= 500
-    assert "limit=100&hosts_limit=500" in page
+    assert "limit: 100, hosts_limit: 500" in page

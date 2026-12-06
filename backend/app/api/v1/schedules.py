@@ -21,6 +21,8 @@ from ...permissions import require_permission
 from ...models import Scan, ScanProfile, ScheduledScan, User
 from ...schemas import BulkIdsIn, ScheduleIn, ScheduleOut
 from ...services.audit import write_audit
+from ...services.owner_scope import (apply_owner_scope,
+                                     attach_owner_usernames)
 from ...services.scope import http_status_for
 
 router = APIRouter()
@@ -280,11 +282,18 @@ def schedule_runs(schedule_id: uuid.UUID, db: Session = Depends(get_db),
     # NB: do not filter `Scan.targets == s.targets` in SQL — Postgres has
     # no `json = json` operator (see scheduler/scheduler.py). Compare in
     # Python after a cheap status/profile pre-filter.
-    q = db.query(Scan)
+    # 1.21.0: a schedule is shared config, but its RUNS are scoped —
+    # a non-superadmin sees only the runs they created (the worker
+    # attributes scheduled runs to the schedule's created_by, and
+    # run-now attributes to the presser).
+    q = apply_owner_scope(db.query(Scan), Scan, db, user)
     if s.profile_id:
         q = q.filter(Scan.profile_id == s.profile_id)
     rows = [r for r in q.order_by(Scan.created_at.desc()).limit(200).all()
             if r.targets == s.targets][:50]
+    attach_owner_usernames(db, rows)
     return [{"id": str(r.id), "status": r.status.value, "scan_type": r.scan_type,
              "hosts_discovered": r.hosts_discovered, "ports_found": r.ports_found,
+             "created_by": str(r.created_by) if r.created_by else None,
+             "owner_username": r.owner_username,
              "created_at": r.created_at.isoformat() if r.created_at else None} for r in rows]

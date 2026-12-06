@@ -79,6 +79,14 @@ USER_SETTING_KEYS = (
     # columns the card grid uses on a wide screen, a tablet and a
     # phone. Validated in validate_user_setting, 1–12 each.
     "dashboard_columns",
+    # Columns per dashboard page (1.26.0): the desktop column count
+    # for one tab, {"global": 6, "nmap": 4, ...} — the choice is made
+    # on the page itself, so it lives per tab, not per breakpoint.
+    # Tablet/phone keep the dashboard_columns values; a tab with no
+    # entry here falls back to dashboard_columns.desktop. Validated
+    # in validate_user_setting: an unknown tab or a bad count is
+    # dropped, never a whole-save 400.
+    "dashboard_columns_by_tab",
     # Inventory columns (1.17.12, inventory-columns-brief.md §3):
     # the user's chosen columns in display order, {"columns": [...]}.
     # Validated in validate_user_setting against the column registry.
@@ -118,6 +126,10 @@ def _default(key: str, user=None) -> str:
         # 1.17.4 (§3.3): the card grid is 6 columns wide on a desktop,
         # 3 on a tablet, 1 on a phone unless the user changed it.
         return '{"desktop": 6, "phone": 1, "tablet": 3}'
+    if key == "dashboard_columns_by_tab":
+        # 1.26.0: no per-tab override yet — every tab uses
+        # dashboard_columns.desktop.
+        return '{}'
     if key == "inventory_columns":
         # 1.17.12 (§2/D14): today's 11 columns mapped through the
         # `mac` split — the default renders identically to today.
@@ -251,6 +263,38 @@ def validate_user_setting(key: str, value, user=None, permissions=None) -> str:
                 raise ValueError(
                     f"dashboard_columns.{bp} must be from 1 to 12 (got {v})")
             out[bp] = v
+        return json.dumps(out, sort_keys=True)
+    if key == "dashboard_columns_by_tab":
+        # 1.26.0: {"global": 6, "nmap": 4, ...} — one desktop column
+        # count per dashboard tab. Unlike dashboard_columns, a bad
+        # entry is DROPPED, never a whole-save 400 (the layout rule):
+        # an unknown tab slug or a count outside 1–12 simply does not
+        # survive, and that tab falls back to dashboard_columns.
+        # A non-object top level is still a 400 — that is a broken
+        # client, not a bad value.
+        raw = value
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw) if raw.strip() else {}
+            except ValueError:
+                raise ValueError(
+                    "dashboard_columns_by_tab must be an object of "
+                    "dashboard tab to a column count")
+        if not isinstance(raw, dict):
+            raise ValueError(
+                "dashboard_columns_by_tab must be an object of "
+                "dashboard tab to a column count")
+        from .dashboard_widgets import TAB_ORDER
+        known = {"global", *TAB_ORDER}
+        out = {}
+        for slug, v in raw.items():
+            if slug not in known:
+                continue
+            if isinstance(v, bool) or not isinstance(v, int):
+                continue
+            if v < 1 or v > 12:
+                continue
+            out[slug] = v
         return json.dumps(out, sort_keys=True)
     if key == "inventory_columns":
         # 1.17.12 (§3.1): {"columns": [...]} in display order,

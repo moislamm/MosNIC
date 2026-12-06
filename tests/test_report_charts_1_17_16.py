@@ -28,7 +28,8 @@ import pytest
 from backend.app.database import SessionLocal
 from backend.app.models import (
     ArpEntry, ArpSource, ArpSyncRun, AssetClass, Device, DeviceHistory,
-    PostureHistory, Port, Report, Scan, ScanStatus, VulnerabilityFinding,
+    PostureHistory, Port, Report, Scan, ScanStatus, User,
+    VulnerabilityFinding,
 )
 from backend.app.services import reports as R
 
@@ -245,6 +246,22 @@ def _make_role_user(client, admin_headers, name, permissions):
                     data={"username": f"u_{name}", "password": "Str0ngPass!"})
     assert r.status_code == 200, r.text
     return {"Authorization": f"Bearer {r.json()['access_token']}"}
+
+
+def _transfer_report(report_id, username):
+    """1.21.0: give an admin-created report to the named user, so a
+    dual-gate test exercises the permission gate (403) instead of
+    the ownership guard (404 for another user's row)."""
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.username == username).first()
+        assert user is not None, f"user {username} not found"
+        rep = db.query(Report).filter(Report.id == uuid.UUID(report_id)).first()
+        assert rep is not None, f"report {report_id} not found"
+        rep.created_by = user.id
+        db.commit()
+    finally:
+        db.close()
 
 
 # --- §3 catalogue ----------------------------------------------------------
@@ -604,6 +621,12 @@ def test_charts_endpoint_404_and_403(client, auth_headers):
     arp_noview = _make_role_user(client, auth_headers, "charts_arp_noview",
                                  ["reports.view", "reports.generate",
                                   "dashboard.view"])
+    # 1.21.0: both reports must be owned by the acting user — otherwise
+    # the ownership guard 404s before the arpsync dual gate is reached
+    # (and the final "CAN read" check needs ownership too). Note the
+    # role user's username is u_<name>, not <name>.
+    _transfer_report(arp_rid, "u_charts_arp_noview")
+    _transfer_report(rid, "u_charts_arp_noview")
     r = client.get(f"/api/v1/reports/{arp_rid}/charts", headers=arp_noview)
     assert r.status_code == 403, r.text
     assert "arpsync.view" in r.json()["detail"]

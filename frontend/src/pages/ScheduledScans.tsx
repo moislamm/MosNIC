@@ -7,6 +7,7 @@ import { LifecycleBar } from '../components/LifecycleBar'
 import { PermissionNote } from '../components/Access'
 import { usePermissions } from '../context/AuthContext'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
 import { TargetBuilder, scopeSummary, splitTargets, type ValidationState } from '../components/TargetScope'
 
 interface ScheduleForm {
@@ -322,7 +323,7 @@ export default function ScheduledScans() {
 
   return (
     <div>
-      <PageHeader title="Scheduled Scans" sub="Recurring scans on a schedule" actions={<Button onClick={openNew}>New schedule</Button>} />
+      <PageHeader title="Scheduled Scans" sub="Recurring scans on a schedule" actions={<><HelpGuideLink guideId="scheduled-scans" />{<Button onClick={openNew}>New schedule</Button>}</>} />
       {!canManage && (
         <div className="mb-4 space-y-1">
           <PermissionNote permission="schedules.manage" action="managing scheduled scans" />

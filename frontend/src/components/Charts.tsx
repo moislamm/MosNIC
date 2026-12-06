@@ -24,25 +24,30 @@ const COLORS = ['#0d9488', '#0ea5e9', '#f59e0b', '#8b5cf6', '#ef4444', '#22c55e'
 /** Theme-aware tooltip: colours come from CSS variables defined in
  *  index.css (:root / .dark), so the tooltip follows the `dark` class
  *  instead of a hardcoded near-white background (which was unreadable
- *  in dark mode). */
-const tooltipStyle = {
-  backgroundColor: 'var(--mosnic-tooltip-bg)',
-  borderRadius: 8,
-  border: '1px solid var(--mosnic-tooltip-border)',
-  color: 'var(--mosnic-tooltip-text)',
-  fontSize: 13,
-} as React.CSSProperties
+ *  in dark mode). `fontSize` is the tick size from the widget's text
+ *  size (1.24.0): 11/12/13 for Small/Medium/Large, tooltip one notch
+ *  up (12/13/14). Defaults are exactly today's values (12/13). */
+function tooltipStyleFor(fontSize = 12) {
+  return {
+    backgroundColor: 'var(--mosnic-tooltip-bg)',
+    borderRadius: 8,
+    border: '1px solid var(--mosnic-tooltip-border)',
+    color: 'var(--mosnic-tooltip-text)',
+    fontSize: fontSize + 1,
+  } as React.CSSProperties
+}
+const tooltipStyle = tooltipStyleFor()
 const tooltipItemStyle = { color: 'var(--mosnic-tooltip-text)' } as React.CSSProperties
 
-export function TrendChart({ data }: { data: { date: string; count: number }[] }) {
+export function TrendChart({ data, fontSize = 12 }: { data: { date: string; count: number }[]; fontSize?: number }) {
   return (
     <div className="h-72 w-full">
       <ResponsiveContainer width="100%" height="100%">
         <AreaChart data={data} margin={{ top: 8, right: 16, left: 0, bottom: 0 }}>
           <CartesianGrid strokeDasharray="3 3" stroke="#94a3b8" opacity={0.3} />
-          <XAxis dataKey="date" tick={{ fontSize: 12 }} stroke="#94a3b8" />
-          <YAxis allowDecimals={false} tick={{ fontSize: 12 }} stroke="#94a3b8" />
-          <Tooltip contentStyle={tooltipStyle} itemStyle={tooltipItemStyle} />
+          <XAxis dataKey="date" tick={{ fontSize }} stroke="#94a3b8" />
+          <YAxis allowDecimals={false} tick={{ fontSize }} stroke="#94a3b8" />
+          <Tooltip contentStyle={tooltipStyleFor(fontSize)} itemStyle={tooltipItemStyle} />
           <Area type="monotone" dataKey="count" name="Hosts discovered" stroke="#0d9488" fill="#0d9488" fillOpacity={0.25} strokeWidth={2} />
         </AreaChart>
       </ResponsiveContainer>
@@ -53,19 +58,21 @@ export function TrendChart({ data }: { data: { date: string; count: number }[] }
 export function TopPortsChart({
   data,
   onSelect,
+  fontSize = 12,
 }: {
   data: { port: number; count: number }[]
   /** When given, bars are clickable and call this with the port number. */
   onSelect?: (port: number) => void
+  fontSize?: number
 }) {
   return (
     <div className="h-72 w-full">
       <ResponsiveContainer width="100%" height="100%">
         <BarChart data={data} layout="vertical" margin={{ top: 8, right: 16, left: 8, bottom: 0 }}>
           <CartesianGrid strokeDasharray="3 3" stroke="#94a3b8" opacity={0.3} horizontal={false} />
-          <XAxis type="number" allowDecimals={false} tick={{ fontSize: 12 }} stroke="#94a3b8" />
-          <YAxis type="category" dataKey="port" tick={{ fontSize: 12 }} stroke="#94a3b8" width={48} />
-          <Tooltip contentStyle={tooltipStyle} itemStyle={tooltipItemStyle} formatter={(v) => [v, 'Hosts']} labelFormatter={(l) => `Port ${l}`} />
+          <XAxis type="number" allowDecimals={false} tick={{ fontSize }} stroke="#94a3b8" />
+          <YAxis type="category" dataKey="port" tick={{ fontSize }} stroke="#94a3b8" width={48} />
+          <Tooltip contentStyle={tooltipStyleFor(fontSize)} itemStyle={tooltipItemStyle} formatter={(v) => [v, 'Hosts']} labelFormatter={(l) => `Port ${l}`} />
           <Bar dataKey="count" name="Hosts" fill="#0d9488" radius={[0, 4, 4, 0]} cursor={onSelect ? 'pointer' : undefined}>
             {onSelect
               ? data.map((d) => <Cell key={d.port} fill="#0d9488" onClick={() => onSelect(d.port)} />)
@@ -80,19 +87,21 @@ export function TopPortsChart({
 export function TopServicesChart({
   data,
   onSelect,
+  fontSize = 12,
 }: {
   data: { service: string; count: number }[]
   /** When given, bars are clickable and call this with the service name. */
   onSelect?: (service: string) => void
+  fontSize?: number
 }) {
   return (
     <div className="h-72 w-full">
       <ResponsiveContainer width="100%" height="100%">
         <BarChart data={data} layout="vertical" margin={{ top: 8, right: 16, left: 8, bottom: 0 }}>
           <CartesianGrid strokeDasharray="3 3" stroke="#94a3b8" opacity={0.3} horizontal={false} />
-          <XAxis type="number" allowDecimals={false} tick={{ fontSize: 12 }} stroke="#94a3b8" />
-          <YAxis type="category" dataKey="service" tick={{ fontSize: 12 }} stroke="#94a3b8" width={110} />
-          <Tooltip contentStyle={tooltipStyle} itemStyle={tooltipItemStyle} formatter={(v) => [v, 'Hosts']} labelFormatter={(l) => `Service ${l}`} />
+          <XAxis type="number" allowDecimals={false} tick={{ fontSize }} stroke="#94a3b8" />
+          <YAxis type="category" dataKey="service" tick={{ fontSize }} stroke="#94a3b8" width={110} />
+          <Tooltip contentStyle={tooltipStyleFor(fontSize)} itemStyle={tooltipItemStyle} formatter={(v) => [v, 'Hosts']} labelFormatter={(l) => `Service ${l}`} />
           <Bar dataKey="count" name="Hosts" radius={[0, 4, 4, 0]} cursor={onSelect ? 'pointer' : undefined}>
             {data.map((d, i) => (
               <Cell
@@ -111,10 +120,12 @@ export function TopServicesChart({
 export function OsPieChart({
   data,
   onSelect,
+  fontSize = 12,
 }: {
   data: { os: string; count: number }[]
   /** When given, slices are clickable and call this with the OS string. */
   onSelect?: (os: string) => void
+  fontSize?: number
 }) {
   return (
     <div className="h-72 w-full">
@@ -135,7 +146,7 @@ export function OsPieChart({
               <Cell key={i} fill={COLORS[i % COLORS.length]} />
             ))}
           </Pie>
-          <Tooltip contentStyle={tooltipStyle} itemStyle={tooltipItemStyle} />
+          <Tooltip contentStyle={tooltipStyleFor(fontSize)} itemStyle={tooltipItemStyle} />
           <Legend />
         </PieChart>
       </ResponsiveContainer>
@@ -150,9 +161,11 @@ export function OsPieChart({
 export function SeverityDonut({
   summary,
   onSelect,
+  fontSize = 12,
 }: {
   summary: FindingsSummary
   onSelect?: (severity: string) => void
+  fontSize?: number
 }) {
   const data = SEVERITY_ORDER.filter((s) => (summary[s] ?? 0) > 0).map((s) => ({
     name: s[0].toUpperCase() + s.slice(1),
@@ -179,7 +192,7 @@ export function SeverityDonut({
               <Cell key={d.severity} fill={SEVERITY_HEX[d.severity]} />
             ))}
           </Pie>
-          <Tooltip contentStyle={tooltipStyle} itemStyle={tooltipItemStyle} />
+          <Tooltip contentStyle={tooltipStyleFor(fontSize)} itemStyle={tooltipItemStyle} />
           <Legend />
         </PieChart>
       </ResponsiveContainer>
@@ -187,7 +200,7 @@ export function SeverityDonut({
   )
 }
 
-export function OutcomeChart({ completed, failed, running }: { completed: number; failed: number; running: number }) {
+export function OutcomeChart({ completed, failed, running, fontSize = 12 }: { completed: number; failed: number; running: number; fontSize?: number }) {
   const data = [
     { name: 'Completed', value: completed },
     { name: 'Failed', value: failed },
@@ -202,7 +215,7 @@ export function OutcomeChart({ completed, failed, running }: { completed: number
             <Cell fill="#ef4444" />
             <Cell fill="#f59e0b" />
           </Pie>
-          <Tooltip contentStyle={tooltipStyle} itemStyle={tooltipItemStyle} />
+          <Tooltip contentStyle={tooltipStyleFor(fontSize)} itemStyle={tooltipItemStyle} />
           <Legend />
         </PieChart>
       </ResponsiveContainer>

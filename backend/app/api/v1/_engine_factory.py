@@ -39,7 +39,7 @@ from sqlalchemy.orm import Session
 
 from ...auth import get_current_user
 from ...database import get_db
-from ...engines import ENGINE_SPECS
+from ...engines import ENGINE_SPECS, engine_enabled_key
 from ...models import Scan, engine_result_model, engine_run_model
 from ...permissions import has_permission, require_permission
 from ...ratelimit import limiter
@@ -49,9 +49,13 @@ from ...services.bulk import (
     BULK_MAX, describe_filter, describe_ids,
     require_superadmin, resolve_bulk_action,
 )
+from ...services.dashboard_widgets import parse_range_params
 from ...services.engine_graph import (
     add_engine_hosts_to_inventory, build_engine_graph, create_nmap_scan_for_ips,
 )
+from ...services.owner_scope import (apply_owner_param, apply_owner_scope,
+                                     owner_display, owner_usernames,
+                                     require_visible)
 from ...services.scope import TargetValidationError, enforce
 
 MAX_IMPORT_BYTES = 10 * 1024 * 1024  # 10 MB (masscan brief §10; harvester imports are small)
@@ -67,7 +71,10 @@ def _setting(db: Session, key: str, default: str) -> str:
 
 
 def _engine_enabled(db: Session, slug: str) -> bool:
-    return _setting(db, f"{slug}_enabled", "false").lower() == "true"
+    # 1.30.5: the flow engine's toggle is traffic_enabled, not
+    # flow_enabled — engine_enabled_key() is the one place that
+    # knows (backend/app/engines.py).
+    return _setting(db, engine_enabled_key(slug), "false").lower() == "true"
 
 
 def _require_enabled(db: Session, slug: str) -> None:
@@ -97,7 +104,9 @@ def _check_concurrency(db: Session) -> None:
             detail=f"Too many runs in progress ({cap} max) — wait for one to finish")
 
 
-def _run_out(run) -> dict:
+def _run_out(run, owner_username: str | None = None) -> dict:
+    """Serialise a run row. `owner_username` is resolved by the caller
+    (see `_run_out_for`) — run dicts carry no ORM attribute for it."""
     return {
         "id": str(run.id), "target": run.target, "options": run.options or {},
         "status": run.status, "stage": run.stage,
@@ -106,6 +115,9 @@ def _run_out(run) -> dict:
         "emails_found": run.emails_found, "hosts_found": run.hosts_found,
         "ips_found": run.ips_found, "results_count": run.results_count,
         "created_by": str(run.created_by) if run.created_by else None,
+        # Per-user visibility (1.21.0): the owner's display name
+        # ("—" for NULL, "deleted user" where the id no longer resolves).
+        "owner_username": owner_username,
         "started_at": run.started_at.isoformat() if run.started_at else None,
         "ended_at": run.ended_at.isoformat() if run.ended_at else None,
         "elapsed_seconds": run.elapsed_seconds,
@@ -113,6 +125,12 @@ def _run_out(run) -> dict:
         "archived": run.archived,
         "archived_at": run.archived_at.isoformat() if run.archived_at else None,
     }
+
+
+def _run_out_for(db: Session, run) -> dict:
+    """_run_out with the owner name resolved (one lookup)."""
+    names = owner_usernames(db, [run.created_by])
+    return _run_out(run, owner_display(names, run.created_by))
 
 
 def _result_out(row) -> dict:
@@ -134,7 +152,19 @@ def _validate_target(slug: str, target: str, options: dict, db: Session) -> None
         if kind == "domain":
             enforce([target], db=db)
         elif kind == "host":
-            enforce([target], db=db)
+            if slug == "ssh":
+                # 1.28.0: SSH targets accept host:port (default 22)
+                # and comma-separated hosts — the scope check runs
+                # on the bare host part of each entry.
+                from scanner.ssh_runner import parse_target
+                hosts = [parse_target(t)[0]
+                         for t in target.split(",") if t.strip()]
+                if not hosts:
+                    raise HTTPException(status_code=400,
+                                        detail="target is required")
+                enforce(hosts, db=db)
+            else:
+                enforce([target], db=db)
         elif kind == "cloud":
             # Prowler: target is "provider:account" (e.g.
             # aws:123456789012) — no IP/domain validation; instead a
@@ -152,7 +182,7 @@ def _validate_target(slug: str, target: str, options: dict, db: Session) -> None
                 raise HTTPException(
                     status_code=400,
                     detail="Prowler needs a credential set — pick one in "
-                           "the run form (Settings → Engine credentials)")
+                           "the run form (Settings → Credentials)")
             from ...models import EngineCredential
             cred = None
             try:
@@ -315,6 +345,80 @@ def _validate_options(slug: str, options: dict, db=None) -> dict:
         if timeout < 0:
             raise HTTPException(status_code=400, detail="timeout_seconds must be 0 or more (0 = no timeout)")
         options["timeout_seconds"] = timeout
+    elif slug == "ssh":
+        # 1.28.0: the run form sends credential_set_id (engineConfigs
+        # sshConfig) but the runner reads credential_id — carry both,
+        # so the credential the user picked is the one that runs. A
+        # missing row, or a row of the wrong kind, fails here at
+        # creation (400 naming it) instead of silently falling back
+        # to the vault global default at run time. host_credentials
+        # maps host -> vault row id for a different login per machine
+        # (Q8); each value must name a real ssh_password row.
+        from ...models import EngineCredential as _SshCred
+        cred = str(options.get("credential_set_id")
+                   or options.get("credential_id") or "").strip()
+        options["credential_set_id"] = cred
+        if cred:
+            options["credential_id"] = cred
+        host_creds = options.get("host_credentials")
+        if host_creds is not None:
+            if not isinstance(host_creds, dict):
+                raise HTTPException(
+                    status_code=400,
+                    detail="host_credentials must be an object mapping host to credential id")
+            cleaned: dict[str, str] = {}
+            for _host, _cid in host_creds.items():
+                _cid = str(_cid or "").strip()
+                if not _cid:
+                    continue
+                cleaned[str(_host).strip()] = _cid
+            options["host_credentials"] = cleaned
+        if db is not None:
+            for _cid in ([cred] if cred else []) + list(
+                    (options.get("host_credentials") or {}).values()):
+                try:
+                    _row = db.query(_SshCred).filter(
+                        _SshCred.id == uuid.UUID(_cid)).first()
+                except (ValueError, TypeError):
+                    _row = None
+                if _row is None:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"SSH credential {_cid!r} does not exist")
+                if _row.kind != "ssh_password":
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"credential '{_row.name}' is kind "
+                               f"'{_row.kind}', not 'ssh_password' — pick "
+                               f"an SSH password credential")
+    elif slug == "firewall":
+        # 1.28.1: the run form sends credential_set_id (engineConfigs
+        # firewallConfig). A supplied id must name a real firewall_api
+        # row at creation (400 naming it) instead of the run silently
+        # skipping API collection at run time. The credential is
+        # optional — without one the runner falls back to SNMP/SSH.
+        # The row NAME is stashed on the run options so a login
+        # failure can name the credential, never the value.
+        from ...models import EngineCredential as _FwCred
+        cred = str(options.get("credential_set_id") or "").strip()
+        options["credential_set_id"] = cred
+        if cred and db is not None:
+            try:
+                _row = db.query(_FwCred).filter(
+                    _FwCred.id == uuid.UUID(cred)).first()
+            except (ValueError, TypeError):
+                _row = None
+            if _row is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"firewall credential {cred!r} does not exist")
+            if _row.kind != "firewall_api":
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"credential '{_row.name}' is kind "
+                           f"'{_row.kind}', not 'firewall_api' — pick "
+                           f"an OPNsense API credential")
+            options["credential_name"] = _row.name
     elif slug == "massdns":
         raw = options.get("record_types")
         if raw is None:
@@ -569,16 +673,31 @@ def _delete_run_rows(db: Session, run_model, result_model, run) -> None:
 # Bulk delete by filter (1.10.1, same A1 pattern as devices/scans):
 # the filter keys are the list endpoint's params (minus
 # skip/limit) — status / search on the target, plus archived.
-_ENGINE_FILTER_KEYS = {"status", "search", "archived"}
+# 1.22.0: from/to narrow the bulk set to runs started in range.
+_ENGINE_FILTER_KEYS = {"status", "search", "archived", "from", "to"}
 
 
-def _filter_runs_query(db: Session, run_model, filt: dict):
+def _filter_runs_query(db: Session, run_model, filt: dict, user=None):
     """Apply a bulk filter dict to a table-engine runs query.
-    Archived defaults to False, matching the list endpoint."""
+    Archived defaults to False, matching the list endpoint.
+    Owner-scoped (1.21.0) — a no-op for the superadmin-only bulk
+    delete today, but the scope is applied here so the rule holds
+    if the gate ever changes. Date-scoped (1.22.0): from/to filter
+    run_model.created_at, exactly as the list endpoint does."""
     archived = filt.get("archived", False)
     if not isinstance(archived, bool):
         raise HTTPException(status_code=400, detail="filter.archived must be true or false")
+    try:
+        range_from, range_to = parse_range_params(filt.get("from"), filt.get("to"))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     q = db.query(run_model).filter(run_model.archived == archived)
+    if user is not None:
+        q = apply_owner_scope(q, run_model, db, user)
+    if range_from is not None:
+        q = q.filter(run_model.created_at >= range_from)
+    if range_to is not None:
+        q = q.filter(run_model.created_at < range_to)
     if filt.get("status"):
         q = q.filter(run_model.status == filt["status"])
     if filt.get("search"):
@@ -634,6 +753,37 @@ def make_engine_router(slug: str) -> APIRouter:
                     and not options.get("use_saved_communities"):
                 raise HTTPException(status_code=400, detail="no SNMP community strings supplied")
             secrets = {"communities": communities}
+        if slug == "firewall":
+            # 1.28.1: resolve the vault firewall_api row into the
+            # transient Celery secrets the runner consumes
+            # ({"firewall_api": {"api_key", "api_secret", "base_url"}} —
+            # scanner/firewall_runner.py). The secret travels only as
+            # the Celery task arg, never on the run row (the snmp
+            # precedent above); the row id + name ride in options.
+            cred_id = str(options.get("credential_set_id") or "").strip()
+            if cred_id:
+                from ...models import EngineCredential as _FwCred
+                from ...services.credentials import decrypt_credential as _decrypt
+                try:
+                    _row = db.query(_FwCred).filter(
+                        _FwCred.id == uuid.UUID(cred_id)).first()
+                except (ValueError, TypeError):
+                    _row = None
+                if _row is None or _row.kind != "firewall_api":
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"firewall credential {cred_id!r} does not exist")
+                _secret = _decrypt(_row) or ""
+                if not _secret:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"credential '{_row.name}' has no usable "
+                               "secret — re-enter it in Settings → Credentials")
+                _ids = dict(_row.identifiers or {})
+                secrets = {"firewall_api": {
+                    "api_key": str(_ids.get("username") or "").strip(),
+                    "api_secret": _secret,
+                    "base_url": str(_ids.get("base_url") or "").strip()}}
         run = run_model(target=target, options=options, status="pending",
                         created_by=user.id)
         db.add(run)
@@ -644,7 +794,7 @@ def make_engine_router(slug: str) -> APIRouter:
                               user=user,
                               ip_address=request.client.host if request.client else None)
         _enqueue_engine_run(slug, run.id, db, secrets=secrets)
-        return _run_out(run)
+        return _run_out(run, user.username)
 
     @router.post(f"{base}/runs/validate")
     def validate_run_targets(payload: dict,
@@ -676,15 +826,30 @@ def make_engine_router(slug: str) -> APIRouter:
     @router.get(f"{base}/runs")
     def list_runs(response: Response,
                   archived: bool = Query(False),
+                  owner: str | None = Query(None, description="Superadmin only: a user id, or 'mine' for the caller's own runs. Ignored for anyone else"),
+                  from_: str | None = Query(None, alias="from", description="Only runs started at or after this ISO 8601 UTC time"),
+                  to: str | None = Query(None, description="Only runs started before this ISO 8601 UTC time"),
                   skip: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=500),
                   db: Session = Depends(get_db),
                   user=Depends(require_permission(f"{slug}.view"))):
         _require_enabled(db, slug)
-        q = db.query(run_model).filter(run_model.archived == archived)
+        try:
+            range_from, range_to = parse_range_params(from_, to)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        q = apply_owner_scope(
+            db.query(run_model).filter(run_model.archived == archived),
+            run_model, db, user)
+        q = apply_owner_param(q, run_model, db, user, owner)
+        if range_from is not None:
+            q = q.filter(run_model.created_at >= range_from)
+        if range_to is not None:
+            q = q.filter(run_model.created_at < range_to)
         total = q.count()
         rows = q.order_by(run_model.created_at.desc()).offset(skip).limit(limit).all()
         response.headers["X-Total-Count"] = str(total)
-        return [_run_out(r) for r in rows]
+        names = owner_usernames(db, [r.created_by for r in rows])
+        return [_run_out(r, owner_display(names, r.created_by)) for r in rows]
 
     @router.post(f"{base}/runs/bulk-delete")
     def bulk_delete_runs(payload: BulkActionIn, request: Request,
@@ -702,7 +867,7 @@ def make_engine_router(slug: str) -> APIRouter:
         if mode == "noop":
             return {"deleted": 0, "ids": [], "skipped": []}
         if mode == "filter":
-            q = _filter_runs_query(db, run_model, filt)
+            q = _filter_runs_query(db, run_model, filt, user)
             total = q.count()
             if total > BULK_MAX:
                 raise HTTPException(
@@ -753,9 +918,8 @@ def make_engine_router(slug: str) -> APIRouter:
                 user=Depends(require_permission(f"{slug}.view"))):
         _require_enabled(db, slug)
         run = db.query(run_model).filter(run_model.id == run_id).first()
-        if not run:
-            raise HTTPException(status_code=404, detail="Run not found")
-        return _run_out(run)
+        require_visible(db, run, user, detail="Run not found")
+        return _run_out_for(db, run)
 
     @router.post(f"{base}/runs/{{run_id}}/cancel")
     def cancel_run_endpoint(run_id: uuid.UUID, request: Request,
@@ -763,8 +927,7 @@ def make_engine_router(slug: str) -> APIRouter:
                             user=Depends(require_permission(f"{slug}.cancel"))):
         _require_enabled(db, slug)
         run = db.query(run_model).filter(run_model.id == run_id).first()
-        if not run:
-            raise HTTPException(status_code=404, detail="Run not found")
+        require_visible(db, run, user, detail="Run not found")
         if run.status in ("completed", "failed", "cancelled"):
             raise HTTPException(status_code=400, detail=f"Run already {run.status}")
         if run.celery_task_id:
@@ -789,32 +952,29 @@ def make_engine_router(slug: str) -> APIRouter:
                     db: Session = Depends(get_db),
                     user=Depends(require_permission(f"{slug}.archive"))):
         run = db.query(run_model).filter(run_model.id == run_id).first()
-        if not run:
-            raise HTTPException(status_code=404, detail="Run not found")
+        require_visible(db, run, user, detail="Run not found")
         run.archived = True
         run.archived_at = datetime.utcnow()
         db.commit()
-        return _run_out(run)
+        return _run_out_for(db, run)
 
     @router.post(f"{base}/runs/{{run_id}}/restore")
     def restore_run(run_id: uuid.UUID, request: Request,
                     db: Session = Depends(get_db),
                     user=Depends(require_permission(f"{slug}.archive"))):
         run = db.query(run_model).filter(run_model.id == run_id).first()
-        if not run:
-            raise HTTPException(status_code=404, detail="Run not found")
+        require_visible(db, run, user, detail="Run not found")
         run.archived = False
         run.archived_at = None
         db.commit()
-        return _run_out(run)
+        return _run_out_for(db, run)
 
     @router.delete(f"{base}/runs/{{run_id}}")
     def delete_run(run_id: uuid.UUID, request: Request,
                    db: Session = Depends(get_db),
                    user=Depends(require_permission(f"{slug}.delete"))):
         run = db.query(run_model).filter(run_model.id == run_id).first()
-        if not run:
-            raise HTTPException(status_code=404, detail="Run not found")
+        require_visible(db, run, user, detail="Run not found")
         if run.status in ("pending", "running"):
             raise HTTPException(status_code=400,
                                 detail="Cancel the run first — running/pending runs cannot be deleted")
@@ -835,8 +995,7 @@ def make_engine_router(slug: str) -> APIRouter:
                      user=Depends(require_permission(f"{slug}.view"))):
         _require_enabled(db, slug)
         run = db.query(run_model).filter(run_model.id == run_id).first()
-        if not run:
-            raise HTTPException(status_code=404, detail="Run not found")
+        require_visible(db, run, user, detail="Run not found")
         q = db.query(result_model).filter(result_model.run_id == run_id)
         if kind:
             q = q.filter(result_model.kind == kind)
@@ -873,8 +1032,7 @@ def make_engine_router(slug: str) -> APIRouter:
                   user=Depends(require_permission(f"{slug}.view"))):
         _require_enabled(db, slug)
         run = db.query(run_model).filter(run_model.id == run_id).first()
-        if not run:
-            raise HTTPException(status_code=404, detail="Run not found")
+        require_visible(db, run, user, detail="Run not found")
         rows = db.query(result_model).filter(result_model.run_id == run_id).all()
         graph = build_engine_graph(slug, run, rows)
         if limit != 200:
@@ -891,8 +1049,7 @@ def make_engine_router(slug: str) -> APIRouter:
                    user=Depends(require_permission(f"{slug}.export"))):
         _require_enabled(db, slug)
         run = db.query(run_model).filter(run_model.id == run_id).first()
-        if not run:
-            raise HTTPException(status_code=404, detail="Run not found")
+        require_visible(db, run, user, detail="Run not found")
         rows = db.query(result_model).filter(
             result_model.run_id == run_id).order_by(result_model.value).all()
         if format == "json":
@@ -985,7 +1142,7 @@ def make_engine_router(slug: str) -> APIRouter:
                               description=f"{label} import {filename}: {len(rows)} rows",
                               user=user,
                               ip_address=request.client.host if request.client else None)
-        return _run_out(run)
+        return _run_out(run, user.username)
 
     if slug in ("harvester", "amass", "subfinder"):
         @router.post(f"{base}/runs/{{run_id}}/hosts/{{host}}/scan", status_code=201)
@@ -995,8 +1152,7 @@ def make_engine_router(slug: str) -> APIRouter:
             """One-click Nmap scan of a discovered host's resolved IP."""
             _require_enabled(db, slug)
             run = db.query(run_model).filter(run_model.id == run_id).first()
-            if not run:
-                raise HTTPException(status_code=404, detail="Run not found")
+            require_visible(db, run, user, detail="Run not found")
             if not has_permission(user, "scans.create"):
                 raise HTTPException(status_code=403, detail="Requires permission 'scans.create'")
             rows = db.query(result_model).filter(
@@ -1030,8 +1186,7 @@ def make_engine_router(slug: str) -> APIRouter:
             rogue notification suppressed — see engine_graph)."""
             _require_enabled(db, slug)
             run = db.query(run_model).filter(run_model.id == run_id).first()
-            if not run:
-                raise HTTPException(status_code=404, detail="Run not found")
+            require_visible(db, run, user, detail="Run not found")
             pairs: list[tuple[str, str | None]] = []
             for row in db.query(result_model).filter(
                     result_model.run_id == run_id, result_model.kind == "host").all():
@@ -1065,8 +1220,7 @@ def make_engine_router(slug: str) -> APIRouter:
             if not has_permission(user, "massdns.run"):
                 raise HTTPException(status_code=403, detail="Requires permission 'massdns.run'")
             run = db.query(run_model).filter(run_model.id == run_id).first()
-            if not run:
-                raise HTTPException(status_code=404, detail="Run not found")
+            require_visible(db, run, user, detail="Run not found")
             hosts = sorted({r.value for r in db.query(result_model).filter(
                 result_model.run_id == run_id, result_model.kind == "host").all()})
             if not hosts:
@@ -1102,8 +1256,7 @@ def make_engine_router(slug: str) -> APIRouter:
             rogue notification suppressed — see engine_graph)."""
             _require_enabled(db, slug)
             run = db.query(run_model).filter(run_model.id == run_id).first()
-            if not run:
-                raise HTTPException(status_code=404, detail="Run not found")
+            require_visible(db, run, user, detail="Run not found")
             pairs: list[tuple[str, str | None]] = []
             for row in db.query(result_model).filter(
                     result_model.run_id == run_id,
@@ -1123,8 +1276,7 @@ def make_engine_router(slug: str) -> APIRouter:
             """One-click Nmap scan of a resolved name's answer IPs."""
             _require_enabled(db, slug)
             run = db.query(run_model).filter(run_model.id == run_id).first()
-            if not run:
-                raise HTTPException(status_code=404, detail="Run not found")
+            require_visible(db, run, user, detail="Run not found")
             if not has_permission(user, "scans.create"):
                 raise HTTPException(status_code=403, detail="Requires permission 'scans.create'")
             ips: list[str] = []

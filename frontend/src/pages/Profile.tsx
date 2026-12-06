@@ -4,6 +4,7 @@ import { api, getErrorMessage } from '../api/client'
 import { bustAvatarCache, fetchMyAvatarUrl, profileIsRadius, setLoginNotice, type MyProfile } from '../api/dashboard'
 import { Button, Card, CardHeader, EmptyState, ErrorBox, Field, Skeleton, inputCls, useToast } from '../components/ui'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
 import { useAuth } from '../context/AuthContext'
 
 /**
@@ -212,7 +213,9 @@ export default function Profile() {
   if (loading) {
     return (
       <div>
-        <PageHeader title="Profile" sub="Your name, photo and password" />
+        <PageHeader title="Profile" sub="Your name, photo and password"
+          actions={<HelpGuideLink guideId="profile" />}
+        />
         <Skeleton className="h-80" />
       </div>
     )
@@ -223,7 +226,9 @@ export default function Profile() {
 
   return (
     <div>
-      <PageHeader title="Profile" sub="Your name, photo, role and password — these are yours only." />
+      <PageHeader title="Profile" sub="Your name, photo, role and password — these are yours only."
+        actions={<HelpGuideLink guideId="profile" />}
+      />
 
       <div className="grid gap-4 lg:grid-cols-2">
         {/* Profile */}

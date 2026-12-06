@@ -34,8 +34,12 @@ ROOT = Path(__file__).resolve().parents[1]
 NOW_FMT = "%d %b %Y"
 
 
-def _seed():
-    """Small search world. Returns the ids the tests need."""
+def _seed(owner_id=None):
+    """Small search world. Returns the ids the tests need.
+    `owner_id` (a user id) attributes the seeded scans/reports to
+    that user — 1.21.0: NULL-created_by rows are superadmin-only,
+    so a test that asserts a junior SEES the seeded scan/report
+    must seed them owned by that junior."""
     db = SessionLocal()
     try:
         ha = Device(ip="192.168.1.18", hostname="homeassistant.corp.example",
@@ -53,11 +57,12 @@ def _seed():
         db.add_all([ha, printer, ghost, *nodes])
         db.flush()
         masscan = Scan(scan_type="masscan", targets=["192.168.1.0/24"],
-                       status=ScanStatus.COMPLETED)
+                       status=ScanStatus.COMPLETED, created_by=owner_id)
         nmap = Scan(scan_type="nmap", targets=["192.168.1.18"],
-                    status=ScanStatus.COMPLETED)
+                    status=ScanStatus.COMPLETED, created_by=owner_id)
         archived_scan = Scan(scan_type="masscan", targets=["10.0.0.0/24"],
-                             status=ScanStatus.COMPLETED, archived=True)
+                             status=ScanStatus.COMPLETED, archived=True,
+                             created_by=owner_id)
         db.add_all([masscan, nmap, archived_scan])
         db.flush()
         nginx = VulnerabilityFinding(
@@ -73,10 +78,11 @@ def _seed():
         db.add_all([nginx, archived_finding])
         db.flush()
         rep = Report(title="Scan results — Team leads", report_type="scan",
-                     format="pdf", status="completed")
+                     format="pdf", status="completed", created_by=owner_id)
         archived_rep = Report(title="Old archived report",
                               report_type="inventory", format="csv",
-                              status="completed", archived=True)
+                              status="completed", archived=True,
+                              created_by=owner_id)
         db.add_all([rep, archived_rep])
         db.commit()
         return {"ha_id": str(ha.id), "masscan_id": str(masscan.id),
@@ -126,6 +132,18 @@ def _make_user(client, admin_headers, username, role):
                     data={"username": username, "password": "Str0ngPass!"})
     assert r.status_code == 200, r.text
     return {"Authorization": f"Bearer {r.json()['access_token']}"}
+
+
+def _user_id(client, admin_headers, username):
+    """Look up a user's UUID via the admin users list."""
+    import uuid
+
+    r = client.get("/api/v1/users?limit=500", headers=admin_headers)
+    assert r.status_code == 200, r.text
+    for u in r.json():
+        if u["username"] == username:
+            return uuid.UUID(u["id"])
+    raise AssertionError(f"user {username} not found")
 
 
 # --- Endpoint contract ------------------------------------------------------
@@ -208,15 +226,15 @@ def test_device_by_vendor(client, auth_headers):
 
 def test_device_cap_five_and_show_all(client, auth_headers):
     _seed()
-    groups = _groups(client, auth_headers, "192.168.1")
+    groups = _groups(client, auth_headers, "192.168.1.")
     dev = groups["device"]
     # HA + six nodes = 7 matches; the ghost is archived, the printer
-    # is on .10 so it does not match.
+    # is on another subnet so it does not match.
     assert dev["total"] == 7
     assert len(dev["results"]) == 5
     assert dev["show_all"] == {
         "label": "Show all 7 devices",
-        "to": "/inventory?search=192.168.1"}
+        "to": "/inventory?search=192.168.1."}
 
 
 # --- Scans ------------------------------------------------------------------
@@ -337,10 +355,12 @@ def test_setting_values_never_leak(client, auth_headers):
 
 def test_group_order_is_fixed(client, auth_headers):
     """Whatever groups a query returns, they are always in the fixed
-    order Pages, Settings, Devices, Scans, Findings, Reports."""
+    order Pages, Settings, Devices, Scans, Findings, Reports,
+    Config drift (1.29.0 — the drift kind is last, after the
+    original six, so the six-kind order is untouched)."""
     _seed()
-    fixed = ["page", "setting", "device", "scan", "finding", "report"]
-    for q in ("192.168.1.18", "scan", "smtp", "192.168.1", "Team leads",
+    fixed = ["page", "setting", "device", "scan", "finding", "report", "drift_finding"]
+    for q in ("192.168.1.18", "scan", "smtp", "192.168.1.", "Team leads",
               "nginx", "masscan"):
         kinds = _kinds_in_order(client, auth_headers, q)
         assert kinds == sorted(kinds, key=fixed.index), (q, kinds)
@@ -370,9 +390,12 @@ def test_junior_builtin_omissions(client, auth_headers):
     """The builtin junior has no settings.view, users.view,
     roles.manage or updates.manage — those groups/pages must be
     absent, never shown empty. Junior DOES have inventory/scans/
-    findings/reports view, so those groups appear."""
-    _seed()
+    findings/reports view, so those groups appear. 1.21.0: the
+    seeded scan/report are owned by the junior, so their groups
+    appear for them (an admin-owned seed would be invisible)."""
     headers = _make_user(client, auth_headers, "gs_junior", "junior")
+    junior_id = _user_id(client, auth_headers, "gs_junior")
+    _seed(owner_id=junior_id)
     groups = _groups(client, headers, "settings")
     assert "setting" not in groups
     page_titles = {r["title"] for r in groups["page"]["results"]}
@@ -428,12 +451,13 @@ def test_no_view_keys_gets_empty_groups(client, auth_headers):
 
 
 def test_engine_off_hiding(client, auth_headers):
-    """hideWhenOff pages follow the engine toggle: with no settings
-    rows (all engines off) massdns/prowler/subfinder pages are
-    absent; enabling one brings its page back."""
+    """1.30.1 D1: off engines grey out in the nav, they never hide —
+    so search never hides their pages either. With no settings rows
+    (all engines off) massdns/prowler/subfinder pages are still
+    present; enabling one keeps them present."""
     _seed()
     groups = _groups(client, auth_headers, "massdns")
-    assert "massdns" not in {
+    assert "massdns" in {
         r["title"] for r in groups.get("page", {}).get("results", [])}
     db = SessionLocal()
     try:
@@ -444,7 +468,7 @@ def test_engine_off_hiding(client, auth_headers):
     groups = _groups(client, auth_headers, "massdns")
     assert "massdns" in {r["title"] for r in groups["page"]["results"]}
     groups = _groups(client, auth_headers, "prowler")
-    assert "Prowler" not in {
+    assert "Prowler" in {
         r["title"] for r in groups.get("page", {}).get("results", [])}
 
 
@@ -463,11 +487,13 @@ def _nav_items():
         if not m:
             continue
         perm = re.search(r"perm:\s*'([^']+)'", line)
-        hide = re.search(r"hideWhenOff:\s*'([^']+)'", line)
+        hide = re.search(r"disabledWhenOff:\s*'([^']+)'", line)
+        hide_setting = re.search(r"disabledWhenSettingOff:\s*'([^']+)'", line)
         entries.append({
             "to": m.group(1), "label": m.group(2),
             "perm": perm.group(1) if perm else None,
-            "hide_when_off": hide.group(1) if hide else None,
+            "disabled_when_off": hide.group(1) if hide else None,
+            "disabled_when_setting_off": hide_setting.group(1) if hide_setting else None,
             "admin_only": "adminOnly: true" in line})
     return entries
 
@@ -522,7 +548,13 @@ def _section_cards():
     1.17.13: the 12 engine sections are EngineRows, not SectionCards.
     The row carries the same id (via engineRowProps) and the bare
     engine name as its title, so the parity holds the same way —
-    the search registry titles were synced to the bare names too."""
+    the search registry titles were synced to the bare names too.
+    1.25.0: the TOTP card is a plain Card, not a SectionCard — the
+    merged card (policy half + own-setup half, brief D1) carries
+    id="section-totp" and its title in an <h2>. The Engines
+    container is a plain Card too, but it is NOT a section (no
+    SECTION_KEYS entry, no registry row), so only the totp Card
+    is captured here."""
     src = _read_frontend("pages/Settings.tsx")
     out = {m.group(2): m.group(1) for m in re.finditer(
         r"<SectionCard\s+title=\"([^\"]+)\"\s+\{\.\.\.sectionProps\('([^']+)'\)\}",
@@ -535,6 +567,10 @@ def _section_cards():
             r"<EngineRow \{\.\.\.engineRowProps\(\{ id: '([^']+)', name: '([^']+)'",
             src):
         out[m.group(1)] = m.group(2)
+    for m in re.finditer(
+            r"<Card id=\"section-totp\"[^>]*>[\s\S]{0,1500}?<h2[^>]*>([^<]+)</h2>",
+            src):
+        out["totp"] = m.group(1)
     return out
 
 
@@ -555,28 +591,29 @@ def test_parity_pages():
     registry = {e["to"]: e for e in PAGE_REGISTRY}
     group_paths = _nav_group_paths()
     # Every nav item is in the registry with the same label, perm,
-    # hideWhenOff and adminOnly flag.
+    # disabledWhenOff / disabledWhenSettingOff and adminOnly flag.
     for item in nav:
         assert item["to"] in registry, f"{item['to']} missing from PAGE_REGISTRY"
         reg = registry[item["to"]]
         assert reg["label"] == item["label"], item
         assert reg["perm"] == item["perm"], item
-        assert reg.get("hide_when_off") == item["hide_when_off"], item
+        assert reg.get("disabled_when_off") == item["disabled_when_off"], item
+        assert reg.get("disabled_when_setting_off") == item["disabled_when_setting_off"], item
         assert bool(reg.get("admin_only")) == item["admin_only"], item
         # The group subtitle comes from the nav group definition;
-        # '/' and '/my-settings' are top-level, not in any group.
+        # '/', '/my-settings' and '/help' are top-level, not in any group.
         if item["to"] in group_paths:
             assert reg["group"] == group_paths[item["to"]], item
         else:
-            assert item["to"] in ("/", "/my-settings"), item
+            assert item["to"] in ("/", "/my-settings", "/help"), item
     # No extra entries except /profile (not in NAV_ITEMS by design)
-    # and the 13 dashboard-tab routes (1.17.7, reached from the tab
-    # strip, not the nav). Each tab route's label, perm and
+    # and the 14 dashboard-tab routes (1.17.7 + 1.30.1 D2, reached from
+    # the tab strip, not the nav). Each tab route's label, perm and
     # hide_when_off must match the frontend's DASHBOARD_TABS, and the
     # backend TAB_ORDER must list the same slugs in the same order.
     from backend.app.services.dashboard_widgets import TAB_ORDER
     tabs = _dashboard_tabs()
-    assert len(tabs) == 13, tabs
+    assert len(tabs) == 14, tabs
     assert [t["slug"] for t in tabs] == TAB_ORDER, tabs
     tab_routes = {f"/dashboard/{t['slug']}" for t in tabs}
     extra = set(registry) - {i["to"] for i in nav}
@@ -607,8 +644,10 @@ def test_parity_settings():
         assert reg["title"] == cards[sid], sid
         assert reg["perm"] == "settings.view", sid
     # My Settings cards: registry ids, titles and anchors all match.
+    # 1.27.0 adds the Appearance card (theme + topology icon set) —
+    # the sixth card.
     my_cards = _my_settings_cards()
-    assert len(my_cards) == 5, my_cards
+    assert len(my_cards) == 6, my_cards
     my_registry = {e["id"]: e for e in SETTINGS_REGISTRY
                    if e["page"] == "/my-settings"}
     assert set(my_registry) == set(my_cards), (
@@ -643,17 +682,42 @@ def _nav_descs():
 def test_nav_engine_subgroups():
     """1.17.3: every subgrouped nav row has a short plain-language
     desc, and the subgroups are exactly the five in the brief — a
-    typo in a subgroup name would silently create a sixth heading."""
+    typo in a subgroup name would silently create a sixth heading.
+    1.27.0: Deep Discovery adds a sixth subgroup (its eight methods)
+    — the count moves 14 -> 22.
+    1.28.0: /ssh (SSH collector, Deep Discovery subgroup) and
+    /patches (Patch tracking, Discovery group, no subgroup — the same
+    carve-out as /syslog-ingest) bring the count 22 -> 24.
+    1.29.0: /config-drift (Config drift, Discovery group, no subgroup
+    — the /patches carve-out again) brings the count 24 -> 25.
+    1.30.5: /traffic (Traffic, Logs group, no subgroup — the
+    /syslog-ingest carve-out again) brings the count 25 -> 26."""
     descs = _nav_descs()
-    assert len(descs) == 13, descs
+    # 1.18.0: the Syslog ingest row (Logs group) is the 14th.
+    # 1.27.0: the eight Deep Discovery rows are the 15th-22nd.
+    # 1.28.0: /ssh is the 23rd, /patches the 24th.
+    # 1.29.0: /config-drift is the 25th.
+    # 1.30.5: /traffic is the 26th.
+    assert len(descs) == 26, descs
     assert set(descs) == {
         "/nmap", "/masscan", "/zmap", "/amass", "/subfinder", "/massdns",
         "/harvester", "/whatweb", "/nikto", "/gobuster", "/ffuf", "/snmp",
-        "/prowler"}
-    assert {s for _, s in descs.values()} == {
-        "Port scanning", "DNS & domains", "Web", "Network", "Cloud"}
+        "/prowler", "/syslog-ingest",
+        "/neighbours", "/wmi", "/sweep", "/zeroconf", "/banner", "/flow",
+        "/correlation", "/firewall", "/ssh", "/patches", "/config-drift",
+        "/traffic"}
+    # Rows without a subgroup are excluded: 1.18.0 /syslog-ingest is a
+    # top-level Logs page, not a subgrouped engine row.
+    assert {s for _, s in descs.values() if s is not None} == {
+        "Port scanning", "DNS & domains", "Web", "Network", "Cloud",
+        "Deep Discovery"}
     for route, (desc, sub) in descs.items():
         assert desc, route
         assert 0 < len(desc) <= 80, (route, desc)
         assert "'" not in desc, (route, desc)
-        assert sub, route
+        # /syslog-ingest, /patches, /config-drift and /traffic carry a
+        # desc but no subgroup: they are top-level/group pages, not
+        # subgrouped engine rows.
+        if route not in ("/syslog-ingest", "/patches", "/config-drift",
+                         "/traffic"):
+            assert sub, route

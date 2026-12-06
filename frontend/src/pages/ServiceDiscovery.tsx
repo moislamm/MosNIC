@@ -4,7 +4,9 @@ import { Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer, Tooltip, XAxis
 import { api, asArray, buildQuery, getErrorMessage, saveBlob } from '../api/client'
 import type { Device, PortRow, ServiceRow } from '../api/types'
 import { Badge, Button, Card, CardHeader, EmptyState, ErrorBox, Skeleton, Spinner, statusColor, useToast } from '../components/ui'
+import DateRangePicker from '../components/DateRangePicker'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
 
 const COLORS = ['#0d9488', '#0ea5e9', '#f59e0b', '#8b5cf6', '#ef4444', '#22c55e', '#ec4899', '#64748b']
 
@@ -28,6 +30,12 @@ export default function ServiceDiscovery() {
   // links such as /services?service=ssh land pre-filtered / drilled-in.
   const [search, setSearch] = useState(params.get('search') || '')
   const [sort, setSort] = useState<SortKey>('count-desc')
+  // 1.22.0: date filter on Port.first_seen. GET /services has no
+  // filterable timestamp, so the services list itself stays
+  // unfiltered; the date applies to the ports query (the hosts shown
+  // for a service are only those with ports first seen in range).
+  const [dateFrom, setDateFrom] = useState<string | undefined>(undefined)
+  const [dateTo, setDateTo] = useState<string | undefined>(undefined)
   // Service currently drilled into (via chart bar, card, or detail close).
   const [selected, setSelected] = useState<string | null>(params.get('service') || null)
   const [drill, setDrill] = useState<Record<string, ServiceHosts>>({})
@@ -98,7 +106,7 @@ export default function ServiceDiscovery() {
     (service: string) => {
       setDrill((prev) => ({ ...prev, [service]: { loading: true, error: '', hosts: prev[service]?.hosts ?? [] } }))
       api
-        .get(`/ports${buildQuery({ service, state: 'open', limit: 500 })}`)
+        .get(`/ports${buildQuery({ service, state: 'open', limit: 500, from: dateFrom || undefined, to: dateTo || undefined })}`)
         .then((d) => {
           // Backend `service=` is a substring match; keep only exact hits.
           const rows = asArray<PortRow>(d).filter(
@@ -120,7 +128,7 @@ export default function ServiceDiscovery() {
           setDrill((prev) => ({ ...prev, [service]: { loading: false, error: getErrorMessage(e), hosts: [] } })),
         )
     },
-    [deviceById],
+    [deviceById, dateFrom, dateTo],
   )
 
   function selectService(service: string) {
@@ -142,6 +150,16 @@ export default function ServiceDiscovery() {
       loadDrill(selected)
     }
   }, [selected, devices, drill, loadDrill])
+
+  // 1.22.0: a changed date range re-runs the drill-down for the
+  // selected service, so its hosts are the in-range ones.
+  useEffect(() => {
+    if (selected) {
+      drillLoadedWithDevices.current.delete(selected)
+      loadDrill(selected)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dateFrom, dateTo])
 
   const visibleServices = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -167,7 +185,9 @@ export default function ServiceDiscovery() {
   if (loading) {
     return (
       <div>
-        <PageHeader title="Service Discovery" sub="Services detected across the network" />
+        <PageHeader title="Service Discovery" sub="Services detected across the network"
+          actions={<HelpGuideLink guideId="service-discovery" />}
+        />
         <Skeleton className="h-80" />
       </div>
     )
@@ -181,12 +201,12 @@ export default function ServiceDiscovery() {
     <div>
       <PageHeader
         title="Service Discovery"
-        sub="Services detected by service probes, grouped with host counts — click a bar or a card to see its hosts"
-        actions={
+        sub="Services detected across the network"
+        actions={<><HelpGuideLink guideId="service-discovery" />{
           <Button variant="secondary" disabled={exportBusy} onClick={() => void exportCsv()}>
             {exportBusy ? 'Exporting…' : 'Export CSV'}
           </Button>
-        }
+        }</>}
       />
       <div className="mb-4 flex flex-wrap gap-2">
         <input
@@ -207,6 +227,15 @@ export default function ServiceDiscovery() {
           <option value="name-asc">Name A–Z</option>
           <option value="name-desc">Name Z–A</option>
         </select>
+        {/* 1.22.0: date filter — services with ports first seen in
+          * this range. The services list has no date of its own, so
+          * the range narrows the hosts shown for a service. */}
+        <DateRangePicker
+          label="Services with ports first seen in this range"
+          from={dateFrom ?? null}
+          to={dateTo ?? null}
+          onChange={({ from: f, to: t }) => { setDateFrom(f); setDateTo(t) }}
+        />
         {selected && (
           <Button variant="secondary" onClick={() => setSelected(null)}>
             Clear selection ({selected})

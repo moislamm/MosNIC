@@ -1,7 +1,19 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { Card } from './ui'
-import { DEFAULT_COLUMNS, ROW_SPAN_CLASS, clampedSpanClasses, sizeKey, sizeLabel, type DashboardColumns } from '../api/dashboard'
+import {
+  DEFAULT_COLUMNS,
+  ROW_SPAN_CLASS,
+  TEXT_SIZES,
+  TEXT_SIZE_SCALE,
+  clampedSpanClasses,
+  normaliseTextSize,
+  sizeKey,
+  sizeLabel,
+  type DashboardColumns,
+  type DisplayMode,
+  type TextSize,
+} from '../api/dashboard'
 
 /**
  * Widget card chrome (brief §2.5): visible label (wraps to two lines,
@@ -14,15 +26,81 @@ import { DEFAULT_COLUMNS, ROW_SPAN_CLASS, clampedSpanClasses, sizeKey, sizeLabel
  * positioning from the button's rect, so it escapes the card's
  * overflow-hidden (the card is ~200px wide, the menu 256px).
  *
- * Drag-and-drop (1.17.4, brief §3.2): a grip handle in the header
- * (visible on hover/focus, always on touch) arms the drag on hover —
- * the card is draggable only while the pointer is over the grip, so
- * text selection and buttons inside the card still work. (Arming on
- * mousedown does not work: Chrome picks the drag source when the
- * button goes down, before the state lands.) KPIs (brief §3.4) have
- * no size menu: a pencil button renames instead, and they are always
- * compact.
+ * Drag-and-drop (1.24.0, dashboard-ux-brief.md §2 D1): pointer-driven,
+ * not native HTML5 DnD. A grip handle in the header (visible on
+ * hover/focus, always on touch) starts the drag on pointer down —
+ * the card is draggable only from the grip, so text selection and
+ * buttons inside the card still work. The page owns the drag state
+ * machine (ghost, insertion line, drop target); this card only reports
+ * the grip pointer down and renders the dragging / drop-target states.
+ * KPIs (1.24.0, brief §4 D4) now join the size menu with Compact
+ * [1,1] and Wide [2,1]; a pencil button still renames them.
+ *
+ * Display mode + text size (1.24.0, §3/§4 D2/D3; 1.26.0 numeric):
+ *  when the widget offers more than one display mode, a segmented
+ *  control in the header offers Numbers / Picture / Both; the
+ *  text-size control is a select offering 10–20 px (six choices do
+ *  not fit a segmented row). Both are hidden when they cannot change
+ *  anything, and both are gated on canCustomise like the size menu.
+ *
+ * Freeform mouse resize (1.26.0): a corner handle in the card's
+ *  bottom-right corner, drag to size, pointer-driven like the 1.24.0
+ *  drag. The size snaps to the grid columns (nearest column, never
+ *  the exact pixel) and to the widget's allowed sizes — a widget's
+ *  smallest allowed size is its minimum, and the page's column count
+ *  is its maximum. The live preview is applied imperatively to the
+ *  card's grid spans (no re-render per pointermove, so the charts
+ *  never re-render mid-drag); the size is committed through
+ *  onSizeChange on pointer up, and Escape cancels. Zone rules are
+ *  unchanged: a resize never moves a widget between zones, and a
+ *  KPI only ever resizes between Compact and Wide (rows stay 1).
  */
+
+/** Display-mode labels: plain words for the user, not the internal
+ *  stats/graphical/both names. Shared with the My Settings Dashboard
+ *  card (1.25.0), which offers the same choice per widget. */
+export const DISPLAY_MODE_LABELS: Record<DisplayMode, string> = {
+  stats: 'Numbers',
+  graphical: 'Picture',
+  both: 'Both',
+}
+
+function Segmented<T extends string>({
+  options,
+  value,
+  onChange,
+  ariaLabel,
+}: {
+  options: { value: T; label: string; title: string }[]
+  value: T
+  onChange: (v: T) => void
+  ariaLabel: string
+}) {
+  return (
+    <div
+      className="flex items-center rounded-md border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-800"
+      role="group"
+      aria-label={ariaLabel}
+    >
+      {options.map((o) => (
+        <button
+          key={o.value}
+          type="button"
+          onClick={() => onChange(o.value)}
+          aria-pressed={value === o.value}
+          title={o.title}
+          className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${
+            value === o.value
+              ? 'bg-teal-600 text-white'
+              : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
+          }`}
+        >
+          {o.label}
+        </button>
+      ))}
+    </div>
+  )
+}
 
 export interface WidgetCardProps {
   label: string
@@ -34,22 +112,34 @@ export interface WidgetCardProps {
   size: [number, number]
   allowedSizes: [number, number][]
   canCustomise: boolean
-  /** True for the seven KPI widgets: no size menu, pencil rename
-   *  instead (1.17.4, brief §3.4). Defaults to the old detection
-   *  (exactly one allowed size, [1, 1]) when omitted. */
+  /** True for the seven KPI widgets: a pencil renames instead of a
+   *  size menu — unless the KPI offers more than one size (1.24.0:
+   *  Compact + Wide), when the size menu appears too. Defaults to
+   *  the old detection (exactly one allowed size, [1, 1]) when omitted. */
   isKpi?: boolean
   /** The user's column counts, for span clamping + size labels
    *  (1.17.4, brief §3.3). Defaults to 6/3/1. */
   columns?: DashboardColumns
-  /** Drag-and-drop reorder (1.17.4, brief §3.2). `draggable` arms
-   *  the grip; `dragging`/`dropTarget` are the visual states. */
+  /** Show the grip handle: the drag itself is pointer-driven
+   *  (1.24.0) and starts from onGripPointerDown. */
   draggable?: boolean
   dragging?: boolean
   dropTarget?: boolean
-  onDragStart?: () => void
-  onDragEnd?: () => void
-  onDragOver?: () => void
-  onDrop?: () => void
+  /** The drag state machine lives in the page: pointer down on the
+   *  grip starts it (the page records the pointer offset + key). */
+  onGripPointerDown?: (e: ReactPointerEvent) => void
+  /** Key + zone for the page's drop-target geometry
+   *  (data-widget-key / data-zone on the card root). */
+  dataKey?: string
+  dataZone?: 'kpi' | 'cards' | 'custom'
+  /** Text size (1.24.0): Small / Medium / Large, Medium = today's sizes. */
+  textSize?: TextSize
+  onTextSizeChange?: (size: TextSize) => void
+  /** Display mode (1.24.0): the offered modes and the current one.
+   *  The control renders only when more than one mode is offered. */
+  displayMode?: DisplayMode
+  displayModes?: DisplayMode[]
+  onDisplayModeChange?: (mode: DisplayMode) => void
   onSizeChange?: (size: [number, number]) => void
   onRename?: (label: string) => void
   /** Custom-widget controls (only rendered for custom widgets). */
@@ -71,10 +161,14 @@ export function WidgetCard({
   draggable,
   dragging,
   dropTarget,
-  onDragStart,
-  onDragEnd,
-  onDragOver,
-  onDrop,
+  onGripPointerDown,
+  dataKey,
+  dataZone,
+  textSize,
+  onTextSizeChange,
+  displayMode,
+  displayModes,
+  onDisplayModeChange,
   onSizeChange,
   onRename,
   onEdit,
@@ -84,7 +178,6 @@ export function WidgetCard({
   const [menuOpen, setMenuOpen] = useState(false)
   const [renaming, setRenaming] = useState(false)
   const [draft, setDraft] = useState(label)
-  const [gripArmed, setGripArmed] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
   const menuElRef = useRef<HTMLDivElement>(null)
@@ -151,50 +244,171 @@ export function WidgetCard({
     if (next !== label && onRename) onRename(next)
   }
 
+  // ---- Freeform mouse resize (1.26.0) ---------------------------------
+  // Pointer-driven, owned by the card: the page only learns the new
+  // size through onSizeChange on pointer up. The geometry comes from
+  // the live grid (getComputedStyle on the card's parent): the column
+  // count and width are read, never assumed, so the handle works on
+  // the card grid (6/4/8/12 columns) and the KPI strip (2/3/7 by
+  // breakpoint) alike, and at every viewport width. The preview is
+  // applied imperatively to the card's grid spans; React state only
+  // carries the size label chip, and only when the snapped size
+  // changes, so a pointermove never re-renders the charts.
+  const rootRef = useRef<HTMLDivElement>(null)
+  const resizeRef = useRef<{
+    cardLeft: number
+    cardTop: number
+    colWidth: number
+    gap: number
+    minCols: number
+    maxCols: number
+    maxRows: number
+    snapped: [number, number]
+    handle: HTMLElement
+  } | null>(null)
+  const [resizeLabel, setResizeLabel] = useState<string | null>(null)
+
+  /** The allowed size nearest the pointer's desired columns/rows:
+   *  Manhattan distance, ties broken by the closer column count,
+   *  then the smaller size — so a drag towards Wide never lands on
+   *  Tall. */
+  function snapSize(desiredCols: number, desiredRows: number): [number, number] {
+    let best: [number, number] = allowedSizes[0]
+    let bestScore = Infinity
+    for (const s of allowedSizes) {
+      const score = Math.abs(s[0] - desiredCols) * 2 + Math.abs(s[1] - desiredRows)
+      const bestColDiff = Math.abs(best[0] - desiredCols)
+      if (
+        score < bestScore ||
+        (score === bestScore && Math.abs(s[0] - desiredCols) < bestColDiff)
+      ) {
+        best = s
+        bestScore = score
+      }
+    }
+    return best
+  }
+
+  function clearResizePreview() {
+    const root = rootRef.current
+    if (root) {
+      root.style.gridColumn = ''
+      root.style.gridRow = ''
+    }
+    setResizeLabel(null)
+  }
+
+  function startResize(e: ReactPointerEvent) {
+    if (!canCustomise || !onSizeChange || renaming || allowedSizes.length <= 1) return
+    e.preventDefault()
+    const root = rootRef.current
+    const grid = root?.parentElement
+    if (!root || !grid) return
+    const computed = getComputedStyle(grid)
+    const tracks = computed.gridTemplateColumns.split(' ').filter(Boolean)
+    const colCount = tracks.length || (columns?.desktop ?? 6)
+    const colWidth = parseFloat(tracks[0]) || 0
+    const gap = parseFloat(computed.columnGap) || 16
+    if (colWidth <= 0) return
+    const rect = root.getBoundingClientRect()
+    const cols = allowedSizes.map((s) => s[0])
+    const rows = allowedSizes.map((s) => s[1])
+    const kpi = isKpi
+    resizeRef.current = {
+      cardLeft: rect.left,
+      cardTop: rect.top,
+      colWidth,
+      gap,
+      minCols: Math.min(...cols),
+      maxCols: Math.min(Math.max(...cols), colCount),
+      // KPIs never grow taller: Compact [1,1] ↔ Wide [2,1] only.
+      maxRows: kpi ? 1 : Math.max(...rows),
+      snapped: size,
+      handle: e.currentTarget as HTMLElement,
+    }
+    ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
+  }
+
+  function moveResize(e: ReactPointerEvent) {
+    const r = resizeRef.current
+    const root = rootRef.current
+    if (!r || !root) return
+    const pitch = r.colWidth + r.gap
+    const desiredCols = Math.min(
+      r.maxCols,
+      Math.max(r.minCols, Math.round((e.clientX - r.cardLeft + r.gap) / pitch)),
+    )
+    // Card grid rows are 140px + 16px gap; the KPI strip has no
+    // fixed rows, so KPIs never resize vertically (maxRows is 1).
+    const rowPitch = 140 + r.gap
+    const desiredRows = Math.min(
+      r.maxRows,
+      Math.max(1, Math.round((e.clientY - r.cardTop + r.gap) / rowPitch)),
+    )
+    const snapped = snapSize(desiredCols, desiredRows)
+    if (snapped[0] === r.snapped[0] && snapped[1] === r.snapped[1]) return
+    r.snapped = snapped
+    root.style.gridColumn = `span ${snapped[0]} / span ${snapped[0]}`
+    root.style.gridRow = `span ${snapped[1]} / span ${snapped[1]}`
+    setResizeLabel(`${snapped[0]} × ${snapped[1]}`)
+  }
+
+  function endResize(commit: boolean) {
+    const r = resizeRef.current
+    resizeRef.current = null
+    if (!r) return
+    const snapped = r.snapped
+    clearResizePreview()
+    if (commit && (snapped[0] !== size[0] || snapped[1] !== size[1])) {
+      onSizeChange?.(snapped)
+    }
+  }
+
+  // Escape cancels a resize in progress (no save); the key handler
+  // is attached while a resize is active.
+  useEffect(() => {
+    if (!resizeLabel) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') endResize(false)
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resizeLabel])
+
   const spanCls = `${clampedSpanClasses(size[0], columns ?? DEFAULT_COLUMNS)} ${ROW_SPAN_CLASS[size[1]] ?? 'row-span-1'}`.trim()
   const isKpi = isKpiProp ?? (allowedSizes.length === 1 && allowedSizes[0][0] === 1 && allowedSizes[0][1] === 1)
   const desktopColumns = columns?.desktop ?? 6
+  // A legacy S/M/L value from a pre-1.26.0 save maps to its number.
+  const effectiveTextSize = normaliseTextSize(textSize) ?? 14
+  const scale = TEXT_SIZE_SCALE[effectiveTextSize]
+  const showModeControl =
+    canCustomise && displayModes !== undefined && displayModes.length > 1 && displayMode !== undefined && onDisplayModeChange !== undefined
+  const showTextControl = canCustomise && onTextSizeChange !== undefined
+  // The size menu is offered on every widget (1.24.0): KPIs join it
+  // once they offer more than one size (Compact + Wide).
+  const showSizeMenu = canCustomise && (!isKpi || allowedSizes.length > 1)
+  // The resize handle needs somewhere to go: a widget with a single
+  // allowed size cannot change size by dragging.
+  const showResizeHandle = canCustomise && onSizeChange !== undefined && allowedSizes.length > 1
 
   return (
     <div
-      className={`group flex min-h-0 flex-col ${spanCls} ${dragging ? 'opacity-50' : ''} ${dropTarget ? 'rounded-lg outline outline-2 outline-teal-500' : ''}`}
-      draggable={!!draggable && gripArmed && !renaming}
-      onDragStart={(e) => {
-        if (!draggable) {
-          e.preventDefault()
-          return
-        }
-        setMenuOpen(false)
-        onDragStart?.()
-      }}
-      onDragEnd={() => {
-        setGripArmed(false)
-        onDragEnd?.()
-      }}
-      onDragOver={(e) => {
-        // Allow the drop (and the drop-target highlight).
-        e.preventDefault()
-        onDragOver?.()
-      }}
-      onDrop={(e) => {
-        e.preventDefault()
-        onDrop?.()
-      }}
+      ref={rootRef}
+      data-widget-key={dataKey}
+      data-zone={dataZone}
+      className={`group relative flex min-h-0 flex-col ${spanCls} ${dragging ? 'opacity-40' : ''} ${dropTarget ? 'rounded-lg outline outline-2 outline-teal-500' : ''}`}
     >
       <Card className="flex min-h-0 flex-1 flex-col overflow-hidden">
         <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
           {draggable && (
             <span
               className="mr-1 mt-0.5 shrink-0 cursor-grab touch-none select-none text-slate-400 opacity-0 transition-opacity hover:text-slate-600 group-hover:opacity-100 group-focus-within:opacity-100 active:cursor-grabbing [@media(hover:none)]:opacity-100"
-              // Arm on HOVER, not on mousedown: Chrome picks the drag
-              // source when the button goes down, so the card must
-              // already be draggable at mousedown time — arming in
-              // onMouseDown lands one render too late and no drag
-              // ever starts (found live 2026-12-01).
-              onMouseEnter={() => setGripArmed(true)}
-              onMouseLeave={() => setGripArmed(false)}
-              onMouseDown={() => setGripArmed(true)}
-              onMouseUp={() => setGripArmed(false)}
+              onPointerDown={(e) => {
+                if (renaming) return
+                setMenuOpen(false)
+                onGripPointerDown?.(e)
+              }}
               role="img"
               aria-label={`Drag to reorder ${label}`}
               title="Drag to reorder"
@@ -228,7 +442,7 @@ export function WidgetCard({
                 aria-label="Widget name"
               />
             ) : (
-              <h3 className="line-clamp-2 text-sm font-semibold" title={label}>
+              <h3 className={`line-clamp-2 ${scale.title} font-semibold`} title={label}>
                 {label}
               </h3>
             )}
@@ -248,7 +462,34 @@ export function WidgetCard({
               )}
             </div>
           </div>
-          <div className="ml-auto flex shrink-0 items-center gap-1">
+          <div className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-1">
+            {showModeControl && (
+              <Segmented<DisplayMode>
+                ariaLabel={`Display for ${label}`}
+                value={displayMode!}
+                onChange={(m) => onDisplayModeChange!(m)}
+                options={(displayModes as DisplayMode[]).map((m) => ({
+                  value: m,
+                  label: DISPLAY_MODE_LABELS[m],
+                  title: `Show ${DISPLAY_MODE_LABELS[m].toLowerCase()}${m === 'both' ? ' (numbers and picture)' : ''}`,
+                }))}
+              />
+            )}
+            {showTextControl && (
+              <select
+                className="rounded-md border border-slate-200 bg-slate-50 px-1 py-0.5 text-[11px] font-medium text-slate-500 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400 dark:hover:text-white"
+                value={effectiveTextSize}
+                aria-label={`Text size for ${label}`}
+                title="Text size"
+                onChange={(e) => onTextSizeChange!(Number(e.target.value) as TextSize)}
+              >
+                {TEXT_SIZES.map((s) => (
+                  <option key={s} value={s}>
+                    {s} px
+                  </option>
+                ))}
+              </select>
+            )}
             {onEdit && (
               <button
                 type="button"
@@ -275,8 +516,8 @@ export function WidgetCard({
                 </svg>
               </button>
             )}
-            {/* KPIs (1.17.4, brief §3.4): no size menu — a pencil
-                renames instead. KPIs are always compact. */}
+            {/* KPIs (1.17.4, brief §3.4): a pencil renames. They keep
+                it in 1.24.0 even though they also gain the size menu. */}
             {canCustomise && isKpi && onRename && (
               <button
                 type="button"
@@ -293,7 +534,7 @@ export function WidgetCard({
                 </svg>
               </button>
             )}
-            {canCustomise && !isKpi && (
+            {showSizeMenu && (
               <div ref={menuRef}>
                 <button
                   type="button"
@@ -362,8 +603,35 @@ export function WidgetCard({
             )}
           </div>
         </div>
-        <div className="min-h-0 flex-1 overflow-y-auto">{children}</div>
+        <div className={`min-h-0 flex-1 overflow-y-auto widget-text-${effectiveTextSize}`}>
+          {children}
+        </div>
       </Card>
+      {/* Freeform resize handle (1.26.0): bottom-right corner, drag
+          to size. Visible on hover/focus, always on touch — the same
+          pattern as the drag grip. The size menu stays the keyboard
+          route to the same sizes. */}
+      {showResizeHandle && (
+        <span
+          className="absolute bottom-0 right-0 z-10 cursor-nwse-resize touch-none select-none p-1.5 text-slate-400 opacity-0 transition-opacity hover:text-slate-600 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"
+          onPointerDown={startResize}
+          onPointerMove={moveResize}
+          onPointerUp={() => endResize(true)}
+          onPointerCancel={() => endResize(false)}
+          role="button"
+          aria-label={`Drag to resize ${label}`}
+          title="Drag to resize"
+        >
+          <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" aria-hidden="true">
+            <path d="M9 21h6M15 21v-6M21 15h-6M21 9V3h-6" />
+          </svg>
+        </span>
+      )}
+      {resizeLabel && (
+        <span className="pointer-events-none absolute bottom-2 right-8 z-20 rounded bg-slate-900 px-2 py-0.5 text-xs font-medium text-white">
+          {resizeLabel}
+        </span>
+      )}
     </div>
   )
 }

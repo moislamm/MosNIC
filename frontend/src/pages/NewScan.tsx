@@ -6,6 +6,7 @@ import { Button, Card, Field, inputCls, useToast } from '../components/ui'
 import { PermissionNote } from '../components/Access'
 import { usePermissions } from '../context/AuthContext'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
 import { TargetBuilder, scopeSummary, useTargetValidation, type ValidationState } from '../components/TargetScope'
 
 const SCAN_TYPES = [
@@ -348,7 +349,9 @@ export default function NewScan() {
 
   return (
     <div>
-      <PageHeader title="New Scan" sub="Configure and launch a network scan" />
+      <PageHeader title="New Scan" sub="Configure and launch a network scan"
+        actions={<HelpGuideLink guideId="new-scan" />}
+      />
       <div className="mb-6 flex flex-wrap gap-2" aria-label="Wizard steps">
         {steps.map((s, i) => (
           <span

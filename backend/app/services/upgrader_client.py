@@ -119,6 +119,16 @@ def start_msf_update(*, token: str, target_tag: str, operation_id: str) -> dict:
         "target_tag": target_tag, "operation_id": operation_id})
 
 
+def start_syslog_reload(*, token: str, operation_id: str) -> dict:
+    """POST /syslog/reload (1.18.0). Validates the generated receiver
+    config with ``rsyslogd -N1`` and restarts ONLY the mosnic-syslog
+    service; on validation failure the upgrader restores the previous
+    config and restarts again. Returns the upgrader's 202 body
+    {operation_id, state, status_url}."""
+    return _request("POST", "/syslog/reload", token, {
+        "operation_id": operation_id})
+
+
 def start_upgrade(*, token: str, bundle_path: str, target_version: str,
                   snapshot_id: str | None, operation_id: str) -> dict:
     """POST /upgrade. Returns the upgrader's 202 body

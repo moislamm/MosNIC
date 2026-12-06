@@ -325,16 +325,21 @@ def test_7_saved_views(client, auth_headers):
 # --- 8. RBAC -------------------------------------------------------------------
 
 def test_8_rbac(client, auth_headers):
-    # The catalogue grew by exactly one key: inventory.customise.
-    assert len(ALL_PERMISSIONS) == 128
+    # The catalogue grew by nine keys: the syslog ingest group
+    # (1.18.0) on top of inventory.customise (1.17.12) — and by 56
+    # more in 1.27.0 (Deep Discovery), and by 7 ssh keys + 1 patch.view
+    # in 1.28.0 (authenticated deep scan), and by 8 config
+    # drift keys in 1.29.0.
+    assert len(ALL_PERMISSIONS) == 212
     assert "inventory.customise" in ALL_PERMISSIONS
-    assert len(BASE_ROLES["junior"]["permissions"]) == 26
-    assert len(BASE_ROLES["senior"]["permissions"]) == 115
-    assert len(BASE_ROLES["manager"]["permissions"]) == 125
-    assert len(BASE_ROLES["superadmin"]["permissions"]) == 128
+    assert "syslog_ingest.view" in ALL_PERMISSIONS
+    assert len(BASE_ROLES["junior"]["permissions"]) == 39  # + traffic.view (1.30.5)
+    assert len(BASE_ROLES["senior"]["permissions"]) == 185  # + traffic.view (1.30.5)
+    assert len(BASE_ROLES["manager"]["permissions"]) == 198  # + traffic.view (1.30.5)
+    assert len(BASE_ROLES["superadmin"]["permissions"]) == 212
     r = client.get("/api/v1/roles/permissions", headers=auth_headers)
     assert r.status_code == 200, r.text
-    assert len(r.json()["all_permissions"]) == 128
+    assert len(r.json()["all_permissions"]) == 212
     # A role without inventory.customise cannot save columns — the
     # denial names the missing key — but can still view with the
     # default (GET /devices works, GET /my-settings returns default).

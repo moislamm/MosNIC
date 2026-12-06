@@ -33,7 +33,8 @@ from ...services.audit import write_audit
 from ...services.dashboard_widgets import (
     TAB_LABELS, TAB_ORDER, WIDGETS, default_layout, parse_custom_widgets,
     parse_dashboard_tabs, parse_layout, validate_custom_widget_instance,
-    widget_available, widget_permitted, widget_scope,
+    widget_available, widget_default_display, widget_modes,
+    widget_permitted, widget_scope,
 )
 from ...services.feed_fetch import FeedError, fetch_feed
 from ...services.user_settings import get_user_setting
@@ -119,6 +120,8 @@ def list_dashboard_widgets(tab: str | None = None,
             "default": widget["default"],
             "sizes": widget["sizes"],
             "default_size": widget["default_size"],
+            "modes": widget_modes(widget),
+            "default_display": widget_default_display(widget),
             "available": widget_available(widget),
             "feature": widget.get("feature"),
             "engine_permissions": widget.get("engine_permissions"),

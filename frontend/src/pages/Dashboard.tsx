@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
-import { api, asArray, getErrorMessage, reorderCustomWidgets } from '../api/client'
-import type { DashboardStats, Device, DeviceHistoryEvent, Finding, FindingsSummary, NetworkPosture, Scan, ServiceRow } from '../api/types'
+import { api, asArray, getErrorMessage, getPatchSummary, listConfigDriftDevices, reorderCustomWidgets } from '../api/client'
+import { listFlowRecords } from '../api/discovery'
+import { getTrafficOverview, type TrafficOverview } from '../api/traffic'
+import type { ConfigDriftDevice, DashboardStats, Device, DeviceHistoryEvent, Finding, FindingsSummary, NetworkPosture, PatchSummary, Scan, ServiceRow, SyslogIngestOverview, SyslogIngestStatus } from '../api/types'
+import { DRIFT_STATE_LABELS, PATCH_STATES, PATCH_STATE_LABELS } from '../api/types'
 import {
   DASHBOARD_TABS,
   DEFAULT_COLUMNS,
@@ -9,39 +12,54 @@ import {
   DEFAULT_RANGE,
   DEFAULT_TABS_STATE,
   TAB_SLUGS,
+  TEXT_SIZE_SCALE,
+  computeDropTarget,
+  displayModeFor,
   effectiveRange,
+  entryDefaultDisplay,
+  entryModes,
   formatRangeLocal,
   gridColsClasses,
   isoToLocalInput,
   localInputToIso,
   normaliseOrder,
+  normaliseTextSize,
   normaliseWidgetsResponse,
   parseColumns,
+  parseColumnsByTab,
   parseCustomWidgets,
   parseDashboardTabs,
   parseLayout,
   parseRange,
   rangePresetLabel,
   tabLabel,
+  textSizeFor,
   validateCustomRange,
   widgetPermitted,
   withForbiddenHidden,
+  COLUMN_OPTIONS,
+  columnsForTab,
+  DEFAULT_TEXT_SIZE,
   type CustomWidget,
   type DashboardColumns,
   type DashboardLayout,
   type DashboardRange,
   type DashboardTabBadge,
   type DashboardTabs,
+  type DisplayMode,
   type RangePreset,
+  type TextSize,
   type WidgetEntry,
 } from '../api/dashboard'
 import { Badge, Button, Card, EmptyState, ErrorBox, Skeleton, formatDateTime, statusColor } from '../components/ui'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
 import { usePermissions } from '../context/AuthContext'
-import { OutcomeChart, OsPieChart, SeverityDonut, TopPortsChart, TopServicesChart, TrendChart } from '../components/Charts'
+import { GenericBarChart, GenericLineChart, OutcomeChart, OsPieChart, SeverityDonut, TopPortsChart, TopServicesChart, TrendChart } from '../components/Charts'
 import { FindingsBySourceCards, FindingsSummaryCards, SEVERITY_HEX, SeverityBadge, sourceLabel, summaryBySource, worstSeverity } from '../components/Findings'
 import { PostureHistoryChart, SCORE_COLORS, SCORE_LABELS, ScoreExplainer } from '../components/Posture'
 import { WidgetCard } from '../components/WidgetCard'
+import { PatchStateBadge } from '../components/PatchStatus'
 import { EngineStatusWidget, MasterScanProgressWidget, NetBoxLookupWidget, UpcomingScansWidget } from '../components/dashboard/NewWidgets'
 import { AddWidgetModal, DeleteCustomWidgetDialog, LinksWidget, NoteWidget, RssWidget } from '../components/dashboard/CustomWidgets'
 import { TabStrip } from '../components/dashboard/TabStrip'
@@ -66,6 +84,17 @@ const ICON_PATHS: Record<string, string> = {
   scans: 'M21 21l-4.35-4.35M11 19a8 8 0 100-16 8 8 0 000 16z',
   shield: 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10zM12 8v4M12 15h.01',
   alert: 'M10.3 3.9L1.8 18a2 2 0 001.7 3h17a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0zM12 9v4M12 17h.01',
+}
+
+/** Human-readable byte count for the traffic widgets (1.30.5). */
+function fmtBytes(n?: number | null): string {
+  if (n === undefined || n === null) return '—'
+  if (n < 1024) return `${n} B`
+  const units = ['KiB', 'MiB', 'GiB', 'TiB']
+  let v = n
+  let u = -1
+  while (v >= 1024 && u < units.length - 1) { v /= 1024; u += 1 }
+  return `${v.toFixed(v >= 100 ? 0 : 1)} ${units[u]}`
 }
 
 function KpiIcon({ name, color }: { name: string; color: string }) {
@@ -142,6 +171,12 @@ export default function Dashboard() {
   const [layout, setLayout] = useState<DashboardLayout>(DEFAULT_LAYOUT)
   const [range, setRange] = useState<DashboardRange>(DEFAULT_RANGE)
   const [columns, setColumns] = useState<DashboardColumns>(DEFAULT_COLUMNS)
+  // Columns per dashboard page (1.26.0): {"global": 6, "nmap": 4, ...}
+  // — the desktop column count for one tab, chosen on the page
+  // itself. A tab with no entry falls back to columns.desktop.
+  const [columnsByTab, setColumnsByTab] = useState<Record<string, number>>({})
+  const columnsTimer = useRef<number | null>(null)
+  const effectiveColumns = columnsForTab(columns, columnsByTab, activeTab)
   const [registryError, setRegistryError] = useState('')
   const [loading, setLoading] = useState(true)
 
@@ -172,6 +207,22 @@ export default function Dashboard() {
   const [portsInRange, setPortsInRange] = useState<number | null>(null)
   const [historyFeed, setHistoryFeed] = useState<{ event: DeviceHistoryEvent; device: Device }[]>([])
   const [feedLoading, setFeedLoading] = useState(true)
+  // 1.28.0: patch summary for the Patch status widget (fetched only
+  // when the widget is visible and permitted, like every other
+  // widget's data below).
+  const [patchSummary, setPatchSummary] = useState<PatchSummary | null>(null)
+  // 1.30.0 audit G10: the three new summary widgets — open drift
+  // findings by severity, syslog sources/alerts, flow last-hour +
+  // top talkers. Each is null until its fetch lands (a failure
+  // leaves the widget empty, never invented).
+  const [driftSummary, setDriftSummary] = useState<{ counts: Record<string, number>; devices: number; total: number } | null>(null)
+  const [syslogStatus, setSyslogStatus] = useState<SyslogIngestStatus | null>(null)
+  const [syslogOverview, setSyslogOverview] = useState<SyslogIngestOverview | null>(null)
+  const [flowSummary, setFlowSummary] = useState<{ flowsLastHour: number | null; topTalkers: { ip: string; count: number }[] } | null>(null)
+  // 1.30.5 NetFlow: the four traffic widgets share one overview fetch
+  // (last 24h rollups) — null until it lands; a failure leaves the
+  // widgets empty, never invented.
+  const [trafficOverview, setTrafficOverview] = useState<TrafficOverview | null>(null)
   const [error, setError] = useState('')
 
   // ---- Custom-widget UI state ----
@@ -260,6 +311,7 @@ export default function Dashboard() {
         setLayout(savedLayout)
         setRange(savedRange)
         setColumns(parseColumns(settings?.dashboard_columns))
+        setColumnsByTab(parseColumnsByTab(settings?.dashboard_columns_by_tab))
         if (tabsRes) setTabBadges(tabsRes.tabs)
         if (widgetsRes) {
           const norm = normaliseWidgetsResponse(widgetsRes, savedLayout)
@@ -375,7 +427,14 @@ export default function Dashboard() {
   )
 
   function applyLayoutChange(mut: (next: DashboardLayout) => DashboardLayout) {
-    const next = mut({ hidden: [...layout.hidden], sizes: { ...layout.sizes }, labels: { ...layout.labels }, order: [...layout.order] })
+    const next = mut({
+      hidden: [...layout.hidden],
+      sizes: { ...layout.sizes },
+      labels: { ...layout.labels },
+      order: [...layout.order],
+      display: { ...layout.display },
+      text_size: { ...layout.text_size },
+    })
     // The backend gate (§7.1) rejects any save whose visible set
     // contains a widget the caller may not see, so the persisted layout
     // — and the local state derived from it — must carry the forbidden
@@ -421,78 +480,287 @@ export default function Dashboard() {
     })
   }
 
-  // ---- Drag-and-drop reorder (1.17.4, brief §3.2) ----
-  // Built-ins reorder inside their own zone only (a KPI cannot drop
-  // into the card grid or the other way round); the order saves on
-  // drop through the same debounced layout PUT. Custom widgets
-  // reorder among themselves through PUT /dashboard/custom-widgets/order.
+  /** Display mode (1.24.0, brief §3 D2): only non-default choices
+   *  are stored — picking a widget's default deletes the entry. */
+  function changeDisplayMode(key: string, mode: DisplayMode) {
+    applyLayoutChange((next) => {
+      const entry = widgets?.find((w) => w.key === key)
+      if (entry && mode === entryDefaultDisplay(entry)) delete next.display[key]
+      else next.display[key] = mode
+      return next
+    })
+  }
+
+  /** Text size (1.24.0, brief §4 D3; 1.26.0 numeric): only
+   *  non-default choices stored — 14 is the default. */
+  function changeTextSize(key: string, size: TextSize) {
+    applyLayoutChange((next) => {
+      if (size === DEFAULT_TEXT_SIZE) delete next.text_size[key]
+      else next.text_size[key] = size
+      return next
+    })
+  }
+
+  /** Columns for this page (1.26.0): the desktop column count for
+   *  the active tab, saved debounced through PUT /my-settings
+   *  {dashboard_columns_by_tab}. Widgets reflow at once (the grid
+   *  classes come from effectiveColumns); a resize after the change
+   *  snaps to the new count. Tablet/phone keep the global values. */
+  function changeColumnsForTab(count: number) {
+    const next = { ...columnsByTab, [activeTab]: count }
+    setColumnsByTab(next)
+    if (columnsTimer.current !== null) window.clearTimeout(columnsTimer.current)
+    columnsTimer.current = window.setTimeout(() => {
+      api.put('/my-settings', { dashboard_columns_by_tab: next }).catch(() => undefined)
+    }, 500)
+  }
+
+  // ---- Pointer-driven drag reorder (1.24.0, dashboard-ux-brief.md §2 D1) ----
+  // Native HTML5 DnD is gone: the drag starts on pointer down on the
+  // grip, a floating ghost clone follows the pointer, and an insertion
+  // line marks the gap the card would land in. The drop target comes
+  // from pointer position against live card rects (computeDropTarget),
+  // never from dragover events. Built-ins reorder inside their own
+  // zone only (a KPI cannot drop into the card grid or the other way
+  // round); custom widgets reorder among themselves; cross-zone /
+  // cross-kind drags show no line and drop nothing. The save path and
+  // 500 ms debounce are unchanged. The ghost and the insertion line
+  // are positioned imperatively (refs + direct DOM) so a pointermove
+  // never re-renders the charts; React state only tracks which card
+  // is dragging and which is the drop target (the teal outline).
+  type DragZone = 'kpi' | 'cards' | 'custom'
+  interface DragSession {
+    key: string
+    zone: DragZone
+    startX: number
+    startY: number
+    offsetX: number
+    offsetY: number
+    active: boolean
+    targetKey: string | null
+    before: boolean
+    invalid: boolean
+  }
+  const dragRef = useRef<DragSession | null>(null)
   const [dragKey, setDragKey] = useState<string | null>(null)
   const [dropKey, setDropKey] = useState<string | null>(null)
+  const ghostRef = useRef<HTMLDivElement | null>(null)
+  const kpiStripRef = useRef<HTMLDivElement | null>(null)
+  const cardsGridRef = useRef<HTMLDivElement | null>(null)
+  const kpiLineRef = useRef<HTMLDivElement | null>(null)
+  const cardsLineRef = useRef<HTMLDivElement | null>(null)
+  const layoutRef = useRef(layout)
+  layoutRef.current = layout
+  const widgetsRef = useRef(widgets)
+  widgetsRef.current = widgets
+  const tabCustomRef = useRef(tabCustomWidgets)
+  tabCustomRef.current = tabCustomWidgets
   const customTimer = useRef<number | null>(null)
 
   function widgetZone(key: string): 'kpi' | 'cards' {
     return KPI_KEYS.includes(key) ? 'kpi' : 'cards'
   }
 
-  function onWidgetDragStart(key: string) {
-    if (!canCustomise) return
-    setDragKey(key)
-    setDropKey(null)
+  function showGhost(session: DragSession, x: number, y: number) {
+    let ghost = ghostRef.current
+    if (!ghost) {
+      const src = document.querySelector(`[data-widget-key="${CSS.escape(session.key)}"]`) as HTMLElement | null
+      if (!src) return
+      const rect = src.getBoundingClientRect()
+      ghost = document.createElement('div')
+      ghost.setAttribute('data-drag-ghost', 'true')
+      ghost.style.cssText = `position: fixed; z-index: 200; pointer-events: none; opacity: 0.9; box-shadow: 0 10px 25px rgba(0,0,0,0.25); border-radius: 0.5rem; width: ${rect.width}px;`
+      const clone = src.cloneNode(true) as HTMLElement
+      clone.removeAttribute('data-widget-key')
+      clone.removeAttribute('data-zone')
+      clone.style.width = '100%'
+      ghost.appendChild(clone)
+      document.body.appendChild(ghost)
+      ghostRef.current = ghost
+    }
+    ghost.style.left = `${x - session.offsetX}px`
+    ghost.style.top = `${y - session.offsetY}px`
   }
 
-  function onWidgetDragEnd() {
+  function hideGhost() {
+    if (ghostRef.current) {
+      ghostRef.current.remove()
+      ghostRef.current = null
+    }
+  }
+
+  function showInsertionLine(zone: DragZone, targetKey: string, before: boolean) {
+    const line = zone === 'kpi' ? kpiLineRef.current : cardsLineRef.current
+    const container = zone === 'kpi' ? kpiStripRef.current : cardsGridRef.current
+    const target = document.querySelector(`[data-widget-key="${CSS.escape(targetKey)}"]`) as HTMLElement | null
+    if (!line || !container || !target) return
+    const cRect = container.getBoundingClientRect()
+    const tRect = target.getBoundingClientRect()
+    if (zone === 'kpi') {
+      // KPI strip is a horizontal row: a vertical bar at the target's
+      // left (before) or right (after) edge, spanning the strip height.
+      const x = before ? tRect.left - cRect.left : tRect.right - cRect.left
+      line.style.display = 'block'
+      line.style.left = `${x - 1.5}px`
+      line.style.top = '0px'
+      line.style.width = '3px'
+      line.style.height = `${cRect.height}px`
+    } else {
+      // Card grid: a horizontal bar spanning the grid width at the
+      // target's top (before) or bottom (after) edge.
+      const y = before ? tRect.top - cRect.top : tRect.bottom - cRect.top
+      line.style.display = 'block'
+      line.style.top = `${y - 1.5}px`
+      line.style.left = '0px'
+      line.style.height = '3px'
+      line.style.width = `${cRect.width}px`
+    }
+  }
+
+  function hideInsertionLine() {
+    if (kpiLineRef.current) kpiLineRef.current.style.display = 'none'
+    if (cardsLineRef.current) cardsLineRef.current.style.display = 'none'
+  }
+
+  function onDragMove(e: PointerEvent) {
+    const session = dragRef.current
+    if (!session) return
+    const dx = e.clientX - session.startX
+    const dy = e.clientY - session.startY
+    if (!session.active) {
+      if (Math.hypot(dx, dy) < 4) return
+      session.active = true
+      setDragKey(session.key)
+    }
+    // Zone check from the element under the pointer: a card in
+    // another zone (or a custom widget while dragging a built-in,
+    // or vice versa) is invalid; empty space inside the zone's own
+    // grid is a valid gap (the target is the nearest card).
+    const under = document.elementFromPoint(e.clientX, e.clientY)?.closest?.('[data-zone]') as HTMLElement | null
+    const underZone = under?.getAttribute('data-zone') as DragZone | null
+    const container = session.zone === 'kpi' ? kpiStripRef.current : cardsGridRef.current
+    const cRect = container?.getBoundingClientRect()
+    const inContainer =
+      !!cRect &&
+      e.clientX >= cRect.left &&
+      e.clientX <= cRect.right &&
+      e.clientY >= cRect.top &&
+      e.clientY <= cRect.bottom
+    let invalid = false
+    let target: { key: string; before: boolean } | null = null
+    if (underZone && underZone !== session.zone) {
+      invalid = true
+    } else if (!underZone && !inContainer) {
+      invalid = true
+    } else {
+      const els = Array.from(document.querySelectorAll<HTMLElement>(`[data-zone="${session.zone}"]`))
+      const rects = els
+        .map((el) => {
+          const r = el.getBoundingClientRect()
+          return { key: el.getAttribute('data-widget-key') || '', top: r.top, bottom: r.bottom, left: r.left, right: r.right }
+        })
+        .filter((r) => r.key)
+      target = computeDropTarget(e.clientX, e.clientY, rects, session.zone === 'kpi')
+    }
+    session.invalid = invalid
+    if (invalid || !target) {
+      session.targetKey = null
+      setDropKey(null)
+      hideInsertionLine()
+    } else {
+      if (session.targetKey !== target.key || session.before !== target.before) {
+        session.targetKey = target.key
+        session.before = target.before
+        setDropKey(target.key)
+      }
+      showInsertionLine(session.zone, target.key, target.before)
+    }
+    showGhost(session, e.clientX, e.clientY)
+    document.body.style.cursor = invalid ? 'not-allowed' : 'grabbing'
+  }
+
+  function endDrag(cancelled: boolean) {
+    const session = dragRef.current
+    dragRef.current = null
+    window.removeEventListener('pointermove', onDragMove)
+    window.removeEventListener('pointerup', onDragUp)
+    window.removeEventListener('pointercancel', onDragUp)
+    window.removeEventListener('keydown', onDragKey)
+    hideGhost()
+    hideInsertionLine()
+    document.body.style.cursor = ''
     setDragKey(null)
     setDropKey(null)
+    if (!session || !session.active || cancelled) return
+    if (!session.targetKey || session.invalid) return
+    if (session.zone === 'custom') {
+      reorderCustom(session.key.slice('custom-'.length), session.targetKey.slice('custom-'.length), session.before)
+    } else {
+      reorderBuiltIn(session.key, session.targetKey, session.before)
+    }
   }
 
-  function onWidgetDragOver(key: string) {
-    if (!dragKey || dragKey === key || dragKey.startsWith('custom-')) return
-    if (widgetZone(dragKey) !== widgetZone(key)) return
-    setDropKey(key)
+  function onDragUp() {
+    endDrag(false)
   }
 
-  function onWidgetDrop(key: string) {
-    if (!dragKey || dragKey === key || dragKey.startsWith('custom-')) return
-    if (widgetZone(dragKey) !== widgetZone(key)) return
-    const order = normaliseOrder(layout.order, widgets?.map((w) => w.key) ?? [])
-    const from = order.indexOf(dragKey)
-    const to = order.indexOf(key)
+  function onDragKey(e: KeyboardEvent) {
+    if (e.key === 'Escape') endDrag(true)
+  }
+
+  function startDrag(key: string, zone: DragZone, e: ReactPointerEvent) {
+    if (!canCustomise) return
+    e.preventDefault()
+    const src = (e.currentTarget as HTMLElement).closest('[data-widget-key]') as HTMLElement | null
+    const rect = src?.getBoundingClientRect()
+    dragRef.current = {
+      key,
+      zone,
+      startX: e.clientX,
+      startY: e.clientY,
+      offsetX: rect ? e.clientX - rect.left : 0,
+      offsetY: rect ? e.clientY - rect.top : 0,
+      active: false,
+      targetKey: null,
+      before: true,
+      invalid: false,
+    }
+    window.addEventListener('pointermove', onDragMove)
+    window.addEventListener('pointerup', onDragUp)
+    window.addEventListener('pointercancel', onDragUp)
+    window.addEventListener('keydown', onDragKey)
+  }
+
+  function reorderBuiltIn(draggedKey: string, targetKey: string, before: boolean) {
+    if (widgetZone(draggedKey) !== widgetZone(targetKey)) return
+    const order = normaliseOrder(layoutRef.current.order, widgetsRef.current?.map((w) => w.key) ?? [])
+    const from = order.indexOf(draggedKey)
+    let to = order.indexOf(targetKey)
     if (from < 0 || to < 0) return
     const next = [...order]
     next.splice(from, 1)
-    next.splice(to, 0, dragKey)
+    if (to > from) to -= 1
+    next.splice(before ? to : to + 1, 0, draggedKey)
+    if (next.join() === order.join()) return // no order change → no save (D8)
     applyLayoutChange((l) => {
       l.order = next
       return l
     })
-    setDragKey(null)
-    setDropKey(null)
   }
 
-  function onCustomDragStart(id: string) {
-    if (!canCustomise) return
-    setDragKey(`custom-${id}`)
-    setDropKey(null)
-  }
-
-  function onCustomDragOver(id: string) {
-    if (!dragKey?.startsWith('custom-') || dragKey === `custom-${id}`) return
-    setDropKey(`custom-${id}`)
-  }
-
-  function onCustomDrop(id: string) {
-    if (!dragKey?.startsWith('custom-') || dragKey === `custom-${id}`) return
-    const fromId = dragKey.slice('custom-'.length)
-    // Reorder within this tab's subsequence, then merge it back into
-    // the full list — the order endpoint needs the exact full set,
-    // and other tabs' widgets keep their places.
-    const tabIds = tabCustomWidgets.map((w) => w.id)
+  function reorderCustom(fromId: string, targetId: string, before: boolean) {
+    const tabIds = tabCustomRef.current.map((w) => w.id)
     const from = tabIds.indexOf(fromId)
-    const to = tabIds.indexOf(id)
+    let to = tabIds.indexOf(targetId)
     if (from < 0 || to < 0) return
     const nextTab = [...tabIds]
     nextTab.splice(from, 1)
-    nextTab.splice(to, 0, fromId)
+    if (to > from) to -= 1
+    nextTab.splice(before ? to : to + 1, 0, fromId)
+    if (nextTab.join() === tabIds.join()) return // no order change → no save (D8)
+    // Reorder within this tab's subsequence, then merge it back into
+    // the full list — the order endpoint needs the exact full set,
+    // and other tabs' widgets keep their places.
     let ti = 0
     const next = customWidgets.map((w) => ((w.tab ?? 'global') === activeTab ? nextTab[ti++] : w.id))
     setCustomWidgets(next.map((x) => customWidgets.find((w) => w.id === x)!))
@@ -500,8 +768,6 @@ export default function Dashboard() {
     customTimer.current = window.setTimeout(() => {
       reorderCustomWidgets(next).catch(() => undefined)
     }, 500)
-    setDragKey(null)
-    setDropKey(null)
   }
 
   function changePreset(preset: RangePreset) {
@@ -597,6 +863,106 @@ export default function Dashboard() {
           .catch(() => null)
           .then((p) => {
             if (!cancelled) setPosture(p)
+          }),
+      )
+    }
+    // 1.28.0: Patch status widget — counts by state from the patch
+    // summary endpoint. A failure (backend not landed, tracking off)
+    // leaves the widget empty, never invented.
+    if (isVisible('patch-status')) {
+      jobs.push(
+        getPatchSummary()
+          .catch(() => null)
+          .then((p) => {
+            if (!cancelled) setPatchSummary(p)
+          }),
+      )
+    }
+    // 1.30.0 audit G10: config-drift summary — open findings by
+    // severity, summed from GET /config-drift/devices (open_counts
+    // per device). A failure leaves the widget empty, never invented.
+    if (isVisible('config-drift-summary')) {
+      jobs.push(
+        listConfigDriftDevices({ limit: 1000 })
+          .catch(() => null)
+          .then((page) => {
+            if (!cancelled && page) {
+              const counts: Record<string, number> = {}
+              let devices = 0
+              for (const d of page.items as ConfigDriftDevice[]) {
+                const open = d.open_counts ?? {}
+                let any = false
+                for (const [sev, n] of Object.entries(open)) {
+                  if (n > 0) {
+                    counts[sev] = (counts[sev] ?? 0) + n
+                    any = true
+                  }
+                }
+                if (any) devices += 1
+              }
+              setDriftSummary({ counts, devices, total: page.items.length })
+            }
+          }),
+      )
+    }
+    // 1.30.0 audit G10: syslog-ingest widget — sources up/down from
+    // GET /syslog-ingest/status, alerts + reviews from the 24h
+    // overview. A failure leaves the widget empty, never invented.
+    if (isVisible('syslog-ingest')) {
+      jobs.push(
+        api
+          .getSyslogIngestStatus()
+          .catch(() => null)
+          .then((s) => {
+            if (!cancelled) setSyslogStatus(s)
+          }),
+        api
+          .getSyslogIngestOverview(24)
+          .catch(() => null)
+          .then((o) => {
+            if (!cancelled) setSyslogOverview(o)
+          }),
+      )
+    }
+    // 1.30.0 audit G10: flow widget — records in the last hour from
+    // GET /flow/status, top talkers grouped client-side from the
+    // newest 500 records. A failure leaves the widget empty, never
+    // invented.
+    if (isVisible('flow-summary')) {
+      jobs.push(
+        api
+          .get<{ flows_last_hour?: number | null }>('/flow/status')
+          .catch(() => null)
+          .then((st) => {
+            if (!cancelled) {
+              setFlowSummary((prev) => ({ flowsLastHour: st?.flows_last_hour ?? null, topTalkers: prev?.topTalkers ?? [] }))
+            }
+          }),
+        listFlowRecords({ limit: 500 })
+          .catch(() => [])
+          .then((recs) => {
+            if (!cancelled) {
+              const byIp = new Map<string, number>()
+              for (const r of recs) byIp.set(r.src_ip, (byIp.get(r.src_ip) ?? 0) + 1)
+              const topTalkers = [...byIp.entries()]
+                .sort((a, b) => b[1] - a[1])
+                .slice(0, 5)
+                .map(([ip, count]) => ({ ip, count }))
+              setFlowSummary((prev) => ({ flowsLastHour: prev?.flowsLastHour ?? null, topTalkers }))
+            }
+          }),
+      )
+    }
+    // 1.30.5 NetFlow: one overview fetch (last 24h rollups) feeds
+    // all four traffic widgets. A failure leaves them empty, never
+    // invented — same rule as the flow widget above.
+    if (isVisible('traffic-top-talkers') || isVisible('traffic-top-apps') ||
+        isVisible('traffic-over-time') || isVisible('traffic-top-domains')) {
+      jobs.push(
+        getTrafficOverview(24)
+          .catch(() => null)
+          .then((o) => {
+            if (!cancelled) setTrafficOverview(o)
           }),
       )
     }
@@ -773,57 +1139,139 @@ export default function Dashboard() {
       allowedSizes: w.sizes,
       canCustomise,
       isKpi: KPI_KEYS.includes(w.key),
-      columns,
+      columns: effectiveColumns,
       draggable: canCustomise,
       dragging: dragKey === w.key,
       dropTarget: dropKey === w.key,
-      onDragStart: () => onWidgetDragStart(w.key),
-      onDragEnd: onWidgetDragEnd,
-      onDragOver: () => onWidgetDragOver(w.key),
-      onDrop: () => onWidgetDrop(w.key),
+      onGripPointerDown: (e: ReactPointerEvent) => startDrag(w.key, zone, e),
+      dataKey: w.key,
+      dataZone: zone,
+      textSize: textSizeFor(layout, w.key),
+      onTextSizeChange: (s: TextSize) => changeTextSize(w.key, s),
+      displayMode: displayModeFor(layout, w),
+      displayModes: entryModes(w),
+      onDisplayModeChange: (m: DisplayMode) => changeDisplayMode(w.key, m),
       onSizeChange: (s: [number, number]) => changeSize(w.key, s),
       onRename: (label: string) => renameWidget(w.key, label),
     }
   }
 
+  /** The numbers behind a chart (1.24.0, brief §3 D2/D7): the same
+   *  aggregates the chart already receives, rendered as plain rows.
+   *  The empty state is the chart's own EmptyState, passed in. */
+  function StatsRows({ rows }: { rows: { label: string; value: string }[] }) {
+    return (
+      <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+        {rows.map((r) => (
+          <li key={r.label} className="flex items-center justify-between gap-3 px-5 py-2 text-sm">
+            <span className="min-w-0 truncate font-medium">{r.label}</span>
+            <span className="shrink-0 font-semibold tabular-nums">{r.value}</span>
+          </li>
+        ))}
+      </ul>
+    )
+  }
+
+  /** One chart widget's body for a display mode (1.24.0, brief §3):
+   *  graphical = the chart; stats = the numbers list; both = the
+   *  list above the chart. No data shows the chart's own empty
+   *  state in every mode. */
+  function chartBody(
+    mode: DisplayMode,
+    hasData: boolean,
+    chartEl: ReactNode,
+    rows: { label: string; value: string }[],
+    emptyEl: ReactNode,
+  ) {
+    if (!hasData) return <div className="p-4">{emptyEl}</div>
+    if (mode === 'stats') return <StatsRows rows={rows} />
+    if (mode === 'both')
+      return (
+        <>
+          <StatsRows rows={rows} />
+          <div className="p-4">{chartEl}</div>
+        </>
+      )
+    return <div className="p-4">{chartEl}</div>
+  }
+
   function renderZoneB(w: WidgetEntry) {
     const props = cardProps(w, 'cards')
+    const mode = displayModeFor(layout, w)
+    const tick = TEXT_SIZE_SCALE[textSizeFor(layout, w.key)].tick
     switch (w.key) {
-      case 'posture':
+      case 'posture': {
         if (!posture) return null
+        const scale = TEXT_SIZE_SCALE[textSizeFor(layout, w.key)]
+        const lastFive = [...posture.history]
+          .sort((a, b) => new Date(b.computed_at || 0).getTime() - new Date(a.computed_at || 0).getTime())
+          .slice(0, 5)
+        const scoreBlock = (
+          <div>
+            <p className="text-sm font-medium text-slate-500 dark:text-slate-400">Security posture — network score</p>
+            <p className="mt-1 flex items-baseline gap-2">
+              <span className={`${scale.postureScore} font-bold tabular-nums`} style={{ color: SCORE_COLORS[posture.band] }}>
+                {posture.score}
+              </span>
+              <span className={`${scale.postureBand} text-slate-500`}>/ 100 · {SCORE_LABELS[posture.band]}</span>
+            </p>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              Mean of {posture.device_count} device score{posture.device_count === 1 ? '' : 's'}
+              {posture.devices.length > 0 && posture.devices[0].score < 100
+                ? ` · lowest: ${posture.devices[0].ip} (${posture.devices[0].score})`
+                : ' · no issues found yet'}
+            </p>
+            <div className="mt-2">
+              <ScoreExplainer />
+            </div>
+          </div>
+        )
         return (
           <WidgetCard key={w.key} {...props} secondBadge={`In range: ${rangeLabel}`}>
-            <div className="p-5">
-              <div className="flex flex-wrap items-start justify-between gap-4">
-                <div>
-                  <p className="text-sm font-medium text-slate-500 dark:text-slate-400">Security posture — network score</p>
-                  <p className="mt-1 flex items-baseline gap-2">
-                    <span className="text-4xl font-bold tabular-nums" style={{ color: SCORE_COLORS[posture.band] }}>
-                      {posture.score}
-                    </span>
-                    <span className="text-lg text-slate-500">/ 100 · {SCORE_LABELS[posture.band]}</span>
-                  </p>
-                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                    Mean of {posture.device_count} device score{posture.device_count === 1 ? '' : 's'}
-                    {posture.devices.length > 0 && posture.devices[0].score < 100
-                      ? ` · lowest: ${posture.devices[0].ip} (${posture.devices[0].score})`
-                      : ' · no issues found yet'}
-                  </p>
-                  <div className="mt-2">
-                    <ScoreExplainer />
+            {mode === 'graphical' ? (
+              <div className="p-5">
+                <p className="mb-1 text-xs font-medium text-slate-500 dark:text-slate-400">Score history (recorded when scans complete)</p>
+                <PostureHistoryChart history={postureHistoryInRange} fontSize={tick} />
+                <Link to="/topology" className="mt-2 inline-block text-sm font-medium text-teal-600 hover:underline dark:text-teal-400">
+                  View topology map →
+                </Link>
+              </div>
+            ) : mode === 'stats' ? (
+              <div className="p-5">
+                {scoreBlock}
+                <div className="mt-3">
+                  {lastFive.length ? (
+                    <StatsRows
+                      rows={lastFive.map((h) => ({
+                        label: formatDateTime(h.computed_at || ''),
+                        value: String(h.score),
+                      }))}
+                    />
+                  ) : (
+                    <p className="text-sm text-slate-500 dark:text-slate-400">No score history yet — history is recorded whenever a scan completes.</p>
+                  )}
+                </div>
+                <Link to="/topology" className="mt-2 inline-block text-sm font-medium text-teal-600 hover:underline dark:text-teal-400">
+                  View topology map →
+                </Link>
+              </div>
+            ) : (
+              <div className="p-5">
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  {scoreBlock}
+                  <div className="w-full max-w-md">
+                    <p className="mb-1 text-xs font-medium text-slate-500 dark:text-slate-400">Score history (recorded when scans complete)</p>
+                    <PostureHistoryChart history={postureHistoryInRange} fontSize={tick} />
                   </div>
                 </div>
-                <div className="w-full max-w-md">
-                  <p className="mb-1 text-xs font-medium text-slate-500 dark:text-slate-400">Score history (recorded when scans complete)</p>
-                  <PostureHistoryChart history={postureHistoryInRange} />
-                </div>
+                <Link to="/topology" className="mt-2 inline-block text-sm font-medium text-teal-600 hover:underline dark:text-teal-400">
+                  View topology map →
+                </Link>
               </div>
-              <Link to="/topology" className="mt-2 inline-block text-sm font-medium text-teal-600 hover:underline dark:text-teal-400">
-                View topology map →
-              </Link>
-            </div>
+            )}
           </WidgetCard>
         )
+      }
       case 'vuln-summary':
         if (!findingsSummary) return null
         return (
@@ -850,78 +1298,90 @@ export default function Dashboard() {
       case 'chart-hosts-discovered':
         return (
           <WidgetCard key={w.key} {...props}>
-            <div className="p-4">
-              {hasTrendData ? (
-                <TrendChart data={trend} />
-              ) : (
-                <EmptyState title="No discovery data yet" sub="Run a scan to populate the trend." />
-              )}
-            </div>
+            {chartBody(
+              mode,
+              hasTrendData,
+              <TrendChart data={trend} fontSize={tick} />,
+              trend.map((p) => ({ label: p.date, value: `${p.count} host${p.count === 1 ? '' : 's'}` })),
+              <EmptyState title="No discovery data yet" sub="Run a scan to populate the trend." />,
+            )}
           </WidgetCard>
         )
       case 'chart-top-ports':
         return (
           <WidgetCard key={w.key} {...props}>
-            <div className="p-4">
-              {stats && stats.top_ports.length ? (
-                <TopPortsChart data={stats.top_ports.slice(0, 10)} onSelect={(port) => navigate(`/ports?port=${port}`)} />
-              ) : (
-                <EmptyState title="No open ports recorded" sub="Run a scan to discover open ports." />
-              )}
-            </div>
+            {chartBody(
+              mode,
+              !!(stats && stats.top_ports.length),
+              <TopPortsChart data={(stats?.top_ports ?? []).slice(0, 10)} fontSize={tick} onSelect={(port) => navigate(`/ports?port=${port}`)} />,
+              (stats?.top_ports ?? []).slice(0, 10).map((p) => ({ label: `Port ${p.port}`, value: `${p.count} host${p.count === 1 ? '' : 's'}` })),
+              <EmptyState title="No open ports yet" sub="Run a scan to discover open ports." />,
+            )}
           </WidgetCard>
         )
       case 'chart-os':
         return (
           <WidgetCard key={w.key} {...props}>
-            <div className="p-4">
-              {stats && stats.os_distribution.length ? (
-                <OsPieChart data={stats.os_distribution} onSelect={(os) => navigate(`/inventory?os=${encodeURIComponent(os)}`)} />
-              ) : (
-                <EmptyState title="No OS data yet" sub="Enable OS detection in a scan profile." />
-              )}
-            </div>
+            {chartBody(
+              mode,
+              !!(stats && stats.os_distribution.length),
+              <OsPieChart data={stats?.os_distribution ?? []} fontSize={tick} onSelect={(os) => navigate(`/inventory?os=${encodeURIComponent(os)}`)} />,
+              (stats?.os_distribution ?? []).map((o) => ({ label: o.os, value: String(o.count) })),
+              <EmptyState title="No OS data yet" sub="Enable OS detection in a scan profile." />,
+            )}
           </WidgetCard>
         )
       case 'chart-scan-outcomes':
         return (
           <WidgetCard key={w.key} {...props}>
-            <div className="p-4">
-              {stats && stats.completed_scans + stats.failed_scans + stats.running_scans > 0 ? (
-                <OutcomeChart completed={stats.completed_scans} failed={stats.failed_scans} running={stats.running_scans} />
-              ) : (
-                <EmptyState title="No scans yet" sub="Start your first scan to see outcomes here." />
-              )}
-            </div>
+            {chartBody(
+              mode,
+              !!(stats && stats.completed_scans + stats.failed_scans + stats.running_scans > 0),
+              <OutcomeChart completed={stats?.completed_scans ?? 0} failed={stats?.failed_scans ?? 0} running={stats?.running_scans ?? 0} fontSize={tick} />,
+              [
+                { label: 'Completed', value: String(stats?.completed_scans ?? 0) },
+                { label: 'Failed', value: String(stats?.failed_scans ?? 0) },
+                { label: 'Running', value: String(stats?.running_scans ?? 0) },
+              ],
+              <EmptyState title="No scans yet" sub="Start your first scan to see outcomes here." />,
+            )}
           </WidgetCard>
         )
       case 'chart-severity-donut':
         return (
           <WidgetCard key={w.key} {...props}>
-            <div className="p-4">
-              {findingsSummary && findingsSummary.total > 0 ? (
-                <SeverityDonut summary={findingsSummary} onSelect={(sev) => navigate(`/vulnerabilities?severity=${sev}`)} />
-              ) : (
-                <EmptyState
-                  title="No vulnerabilities found yet"
-                  sub="No findings have been recorded. Run a scan with “Include vulnerability scan (Nuclei)” enabled, or add the ZAP website check or Metasploit exploit checks."
-                  action={newScanAction}
-                />
-              )}
-            </div>
+            {chartBody(
+              mode,
+              !!(findingsSummary && findingsSummary.total > 0),
+              <SeverityDonut summary={findingsSummary!} fontSize={tick} onSelect={(sev) => navigate(`/vulnerabilities?severity=${sev}`)} />,
+              findingsSummary
+                ? [
+                    { label: 'Critical', value: String(findingsSummary.critical) },
+                    { label: 'High', value: String(findingsSummary.high) },
+                    { label: 'Medium', value: String(findingsSummary.medium) },
+                    { label: 'Low', value: String(findingsSummary.low) },
+                    { label: 'Info', value: String(findingsSummary.info ?? 0) },
+                  ]
+                : [],
+              <EmptyState
+                title="No vulnerabilities found yet"
+                sub="No findings have been recorded. Run a scan with “Include vulnerability scan (Nuclei)” enabled, or add the ZAP website check or Metasploit exploit checks."
+                action={newScanAction}
+              />,
+            )}
           </WidgetCard>
         )
       case 'chart-top-services': {
         const topServices = [...services].sort((a, b) => b.count - a.count).slice(0, 10)
         return (
           <WidgetCard key={w.key} {...props}>
-            <div className="p-4">
-              {topServices.length ? (
-                <TopServicesChart data={topServices} onSelect={(service) => navigate(`/services?service=${encodeURIComponent(service)}`)} />
-              ) : (
-                <EmptyState title="No services discovered yet" sub="Run a scan with service detection enabled." />
-              )}
-            </div>
+            {chartBody(
+              mode,
+              topServices.length > 0,
+              <TopServicesChart data={topServices} fontSize={tick} onSelect={(service) => navigate(`/services?service=${encodeURIComponent(service)}`)} />,
+              topServices.map((s) => ({ label: s.service, value: `${s.count} host${s.count === 1 ? '' : 's'}` })),
+              <EmptyState title="No services discovered yet" sub="Run a scan with service detection enabled." />,
+            )}
           </WidgetCard>
         )
       }
@@ -1014,6 +1474,193 @@ export default function Dashboard() {
             <MasterScanProgressWidget from={from} to={to} />
           </WidgetCard>
         )
+      case 'patch-status': {
+        if (!patchSummary) return null
+        const counts = patchSummary.counts ?? {}
+        return (
+          <WidgetCard key={w.key} {...props}>
+            <div className="space-y-3 p-5">
+              <StatsRows
+                rows={PATCH_STATES.map((st) => ({
+                  label: PATCH_STATE_LABELS[st],
+                  value: String(counts[st] ?? 0),
+                }))}
+              />
+              <div className="flex flex-wrap gap-1.5">
+                {PATCH_STATES.map((st) => (
+                  <Link key={st} to={`/patches?state=${st}`} title={`Show ${PATCH_STATE_LABELS[st].toLowerCase()} devices`}>
+                    <PatchStateBadge state={st} />
+                  </Link>
+                ))}
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {patchSummary.devices_with_signals != null && patchSummary.devices_total != null
+                  ? `${patchSummary.devices_with_signals} of ${patchSummary.devices_total} devices have version data`
+                  : 'No version data yet'}
+                {patchSummary.advisories_as_of ? ` · Advisories checked ${formatDateTime(patchSummary.advisories_as_of)}` : ''}
+              </p>
+              <Link to="/patches" className="inline-block text-sm font-medium text-teal-600 hover:underline">
+                View patch tracking →
+              </Link>
+            </div>
+          </WidgetCard>
+        )
+      }
+      case 'config-drift-summary': {
+        if (!driftSummary) return null
+        const counts = driftSummary.counts
+        return (
+          <WidgetCard key={w.key} {...props}>
+            <div className="space-y-3 p-5">
+              <StatsRows
+                rows={(['critical', 'high', 'medium', 'low', 'info'] as const).map((sev) => ({
+                  label: DRIFT_STATE_LABELS[sev],
+                  value: String(counts[sev] ?? 0),
+                }))}
+              />
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {driftSummary.devices} device{driftSummary.devices === 1 ? '' : 's'} with open drift findings
+                {driftSummary.total > 0 ? ` (of ${driftSummary.total} collected)` : ''}
+              </p>
+              <Link to="/config-drift" className="inline-block text-sm font-medium text-teal-600 hover:underline">
+                View config drift →
+              </Link>
+            </div>
+          </WidgetCard>
+        )
+      }
+      case 'syslog-ingest': {
+        if (!syslogStatus && !syslogOverview) return null
+        const sources = syslogStatus?.sources ?? []
+        const up = sources.filter((s) => s.enabled && s.status === 'ok').length
+        const down = sources.filter((s) => s.enabled && s.status !== 'ok').length
+        const disabled = sources.filter((s) => !s.enabled).length
+        return (
+          <WidgetCard key={w.key} {...props}>
+            <div className="space-y-3 p-5">
+              <StatsRows
+                rows={[
+                  { label: 'Sources up', value: String(up) },
+                  { label: 'Sources down', value: String(down) },
+                  { label: 'Active alerts (24h)', value: String(syslogOverview?.active_alerts ?? 0) },
+                  { label: 'Reviews pending', value: String(syslogOverview?.pending_reviews ?? 0) },
+                ]}
+              />
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {syslogStatus?.enabled ? 'Receiver enabled' : 'Receiver disabled'}
+                {disabled > 0 ? ` · ${disabled} source${disabled === 1 ? '' : 's'} disabled` : ''}
+                {syslogStatus?.receiver?.received != null ? ` · ${syslogStatus.receiver.received.toLocaleString('en-GB')} messages received` : ''}
+              </p>
+              <Link to="/syslog-ingest" className="inline-block text-sm font-medium text-teal-600 hover:underline">
+                View syslog ingest →
+              </Link>
+            </div>
+          </WidgetCard>
+        )
+      }
+      case 'flow-summary': {
+        if (!flowSummary) return null
+        return (
+          <WidgetCard key={w.key} {...props}>
+            <div className="space-y-3 p-5">
+              <StatsRows
+                rows={[
+                  { label: 'Flows in the last hour', value: String(flowSummary.flowsLastHour ?? 0) },
+                  ...flowSummary.topTalkers.map((t) => ({ label: t.ip, value: String(t.count) })),
+                ]}
+              />
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Top talkers are the busiest source IPs in the newest 500 records.
+              </p>
+              <Link to="/flow" className="inline-block text-sm font-medium text-teal-600 hover:underline">
+                View flow records →
+              </Link>
+            </div>
+          </WidgetCard>
+        )
+      }
+      // 1.30.5 NetFlow widgets (brief §5.3): four widgets ADDITIONAL
+      // to flow-summary, fed by one GET /traffic/overview (24h).
+      // Standard chart components (GenericBarChart / GenericLineChart)
+      // so the later chart-type picker build can adopt them; the
+      // display mode (stats / graphical / both) comes from the
+      // widget layout, via chartBody. Each links to /traffic.
+      case 'traffic-top-talkers': {
+        if (!trafficOverview) return null
+        const rows = trafficOverview.top_talkers.slice(0, 5).map((t) => ({
+          label: t.device_name || t.src_ip, value: fmtBytes(t.bytes),
+        }))
+        return (
+          <WidgetCard key={w.key} {...props}>
+            {chartBody(mode, rows.length > 0,
+              <GenericBarChart data={trafficOverview.top_talkers.slice(0, 8).map((t) => ({ label: t.device_name || t.src_ip, value: t.bytes }))} />,
+              rows,
+              <EmptyState title="No traffic in the last 24 hours" />)}
+            <div className="px-5 pb-4">
+              <Link to="/traffic" className="inline-block text-sm font-medium text-teal-600 hover:underline">
+                View traffic →
+              </Link>
+            </div>
+          </WidgetCard>
+        )
+      }
+      case 'traffic-top-apps': {
+        if (!trafficOverview) return null
+        const rows = trafficOverview.top_apps.slice(0, 5).map((a) => ({
+          label: a.app_label, value: fmtBytes(a.bytes),
+        }))
+        return (
+          <WidgetCard key={w.key} {...props}>
+            {chartBody(mode, rows.length > 0,
+              <GenericBarChart data={trafficOverview.top_apps.slice(0, 8).map((a) => ({ label: a.app_label, value: a.bytes }))} />,
+              rows,
+              <EmptyState title="No applications in the last 24 hours" />)}
+            <div className="px-5 pb-4">
+              <Link to="/traffic" className="inline-block text-sm font-medium text-teal-600 hover:underline">
+                View traffic →
+              </Link>
+            </div>
+          </WidgetCard>
+        )
+      }
+      case 'traffic-over-time': {
+        if (!trafficOverview) return null
+        const rows = trafficOverview.series.slice(-5).map((p) => ({
+          label: p.bucket, value: fmtBytes(p.bytes),
+        }))
+        return (
+          <WidgetCard key={w.key} {...props}>
+            {chartBody(mode, trafficOverview.series.length > 0,
+              <GenericLineChart data={trafficOverview.series.map((p) => ({ date: p.bucket, value: p.bytes }))} name="Bytes" />,
+              rows,
+              <EmptyState title="No traffic in the last 24 hours" />)}
+            <div className="px-5 pb-4">
+              <Link to="/traffic" className="inline-block text-sm font-medium text-teal-600 hover:underline">
+                View traffic →
+              </Link>
+            </div>
+          </WidgetCard>
+        )
+      }
+      case 'traffic-top-domains': {
+        if (!trafficOverview) return null
+        const rows = trafficOverview.top_domains.slice(0, 5).map((d) => ({
+          label: d.domain, value: fmtBytes(d.bytes),
+        }))
+        return (
+          <WidgetCard key={w.key} {...props}>
+            {chartBody(mode, rows.length > 0,
+              <GenericBarChart data={trafficOverview.top_domains.slice(0, 8).map((d) => ({ label: d.domain, value: d.bytes }))} />,
+              rows,
+              <EmptyState title="No domains matched in the last 24 hours" />)}
+            <div className="px-5 pb-4">
+              <Link to="/traffic" className="inline-block text-sm font-medium text-teal-600 hover:underline">
+                View traffic →
+              </Link>
+            </div>
+          </WidgetCard>
+        )
+      }
       case 'upcoming-scans':
         return (
           <WidgetCard key={w.key} {...props}>
@@ -1039,26 +1686,49 @@ export default function Dashboard() {
 
   function renderKpi(w: WidgetEntry) {
     const props = cardProps(w, 'kpi')
+    const scale = TEXT_SIZE_SCALE[textSizeFor(layout, w.key)]
     // Compact KPI card (1.17.4, brief §3.4): tighter padding, smaller
     // number, one truncated sub-line — the size menu is gone (the
     // WidgetCard renders a pencil rename instead for KPIs).
-    const body = (value: number | string, sub: string, icon: string, accent: string, to: string, delta?: { text: string; tone: 'good' | 'bad' | 'neutral' }) => (
-      <div className="flex h-full flex-col px-3 py-2">
-        <div className="flex items-start justify-between gap-2">
-          <p className="text-2xl font-bold tabular-nums">{value}</p>
-          <KpiIcon name={icon} color={accent} />
+    // Wide [2,1] (1.24.0, brief §4 D4): number + icon on the left,
+    // sub-line / delta / link stacked on the right.
+    const wide = w.size[0] >= 2
+    const body = (value: number | string, sub: string, icon: string, accent: string, to: string, delta?: { text: string; tone: 'good' | 'bad' | 'neutral' }) =>
+      wide ? (
+        <div className="flex h-full gap-3 px-3 py-2">
+          <div className="flex shrink-0 flex-col items-start gap-1">
+            <p className={`${scale.kpiValue} font-bold tabular-nums`}>{value}</p>
+            <KpiIcon name={icon} color={accent} />
+          </div>
+          <div className="flex min-w-0 flex-1 flex-col">
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400" title={sub}>{sub}</p>
+            {delta && (
+              <p className={`mt-0.5 text-xs font-medium tabular-nums ${delta.tone === 'good' ? 'text-emerald-600 dark:text-emerald-400' : delta.tone === 'bad' ? 'text-red-600 dark:text-red-400' : 'text-slate-500 dark:text-slate-400'}`}>
+                {delta.text}
+              </p>
+            )}
+            <Link to={to} className="mt-auto pt-1 text-xs font-medium text-teal-600 hover:underline dark:text-teal-400">
+              View →
+            </Link>
+          </div>
         </div>
-        <p className="mt-1 truncate text-xs text-slate-500 dark:text-slate-400" title={sub}>{sub}</p>
-        {delta && (
-          <p className={`mt-0.5 text-xs font-medium tabular-nums ${delta.tone === 'good' ? 'text-emerald-600 dark:text-emerald-400' : delta.tone === 'bad' ? 'text-red-600 dark:text-red-400' : 'text-slate-500 dark:text-slate-400'}`}>
-            {delta.text}
-          </p>
-        )}
-        <Link to={to} className="mt-auto pt-1 text-xs font-medium text-teal-600 hover:underline dark:text-teal-400">
-          View →
-        </Link>
-      </div>
-    )
+      ) : (
+        <div className="flex h-full flex-col px-3 py-2">
+          <div className="flex items-start justify-between gap-2">
+            <p className={`${scale.kpiValue} font-bold tabular-nums`}>{value}</p>
+            <KpiIcon name={icon} color={accent} />
+          </div>
+          <p className="mt-1 truncate text-xs text-slate-500 dark:text-slate-400" title={sub}>{sub}</p>
+          {delta && (
+            <p className={`mt-0.5 text-xs font-medium tabular-nums ${delta.tone === 'good' ? 'text-emerald-600 dark:text-emerald-400' : delta.tone === 'bad' ? 'text-red-600 dark:text-red-400' : 'text-slate-500 dark:text-slate-400'}`}>
+              {delta.text}
+            </p>
+          )}
+          <Link to={to} className="mt-auto pt-1 text-xs font-medium text-teal-600 hover:underline dark:text-teal-400">
+            View →
+          </Link>
+        </div>
+      )
     if (!stats && w.key !== 'kpi-vulnerabilities' && w.key !== 'kpi-unknown-devices') return null
     switch (w.key) {
       case 'kpi-total-devices':
@@ -1148,14 +1818,21 @@ export default function Dashboard() {
         size={w.size}
         allowedSizes={allowed}
         canCustomise={canCustomise}
-        columns={columns}
+        columns={effectiveColumns}
         draggable={canCustomise}
         dragging={dragKey === `custom-${w.id}`}
         dropTarget={dropKey === `custom-${w.id}`}
-        onDragStart={() => onCustomDragStart(w.id)}
-        onDragEnd={onWidgetDragEnd}
-        onDragOver={() => onCustomDragOver(w.id)}
-        onDrop={() => onCustomDrop(w.id)}
+        onGripPointerDown={(e: ReactPointerEvent) => startDrag(`custom-${w.id}`, 'custom', e)}
+        dataKey={`custom-${w.id}`}
+        dataZone="custom"
+        textSize={normaliseTextSize(w.text_size) ?? DEFAULT_TEXT_SIZE}
+        onTextSizeChange={(s) => {
+          api
+            .put<CustomWidget>(`/dashboard/custom-widgets/${w.id}`, { text_size: s })
+            .then((updated) => setCustomWidgets((prev) => prev.map((x) => (x.id === w.id ? updated : x))))
+            .catch(() => undefined)
+          setCustomWidgets((prev) => prev.map((x) => (x.id === w.id ? { ...x, text_size: s } : x)))
+        }}
         onSizeChange={(s) => {
           api
             .put<CustomWidget>(`/dashboard/custom-widgets/${w.id}`, { size: s })
@@ -1182,7 +1859,9 @@ export default function Dashboard() {
   if (loading) {
     return (
       <div>
-        <PageHeader title="Dashboard" sub="Network overview" />
+        <PageHeader title="Dashboard" sub="Network overview"
+          actions={<HelpGuideLink guideId="dashboard" />}
+        />
         {/* The KPI strip skeletons only on Global — an engine tab has no KPIs. */}
         {activeTab === 'global' && (
           <div className="grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-7">
@@ -1215,7 +1894,7 @@ export default function Dashboard() {
       <PageHeader
         title="Dashboard"
         sub={`Showing ${rangeLabel} · ${liveCount} widget${liveCount === 1 ? '' : 's'} show${liveCount === 1 ? 's' : ''} live data`}
-        actions={
+        actions={<><HelpGuideLink guideId="dashboard" />{
           <>
             {/* Range picker (brief §6.4) */}
             <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-white px-2 py-1.5 dark:border-slate-700 dark:bg-slate-900" role="group" aria-label="Date and time range">
@@ -1235,13 +1914,31 @@ export default function Dashboard() {
               </span>
             </div>
             {canCustomise && (
+              <label className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-medium text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+                Columns
+                <select
+                  className="rounded bg-transparent text-xs font-medium focus:outline-none"
+                  value={effectiveColumns.desktop}
+                  aria-label={`Columns on the ${tabLabel(activeTab)} dashboard`}
+                  title="How many columns this dashboard page uses — widgets reflow to fit"
+                  onChange={(e) => changeColumnsForTab(Number(e.target.value))}
+                >
+                  {COLUMN_OPTIONS.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            {canCustomise && (
               <Button variant="secondary" onClick={() => setAddOpen(true)}>
                 Add widget
               </Button>
             )}
             {newScanAction}
           </>
-        }
+        }</>}
       />
 
       {range.preset === 'custom' && (
@@ -1278,14 +1975,28 @@ export default function Dashboard() {
 
       {/* Zone A — KPI strip: Global only (1.17.7); an engine tab has no KPIs. */}
       {activeTab === 'global' && (
-        <div className="mt-4 grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-7">
+        <div ref={kpiStripRef} className="relative mt-4 grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-7">
+          <div
+            ref={kpiLineRef}
+            data-insertion-line="kpi"
+            className="pointer-events-none absolute z-50 hidden rounded bg-teal-500"
+            aria-hidden="true"
+          />
           {kpiWidgets.map((w) => renderKpi(w))}
         </div>
       )}
 
       {/* Zone B — card grid: columns per breakpoint from the user's
-          dashboard_columns (1.17.4, brief §3.3); 140px rows; dense flow (§2.5). */}
-      <div className={`mt-4 grid gap-4 ${gridColsClasses(columns)} [grid-auto-rows:140px] [grid-auto-flow:dense]`}>
+          dashboard_columns (1.17.4, brief §3.3), with the desktop
+          count replaced by this page's own choice (1.26.0);
+          140px rows; dense flow (§2.5). */}
+      <div ref={cardsGridRef} className={`relative mt-4 grid gap-4 ${gridColsClasses(effectiveColumns)} [grid-auto-rows:140px] [grid-auto-flow:dense]`}>
+        <div
+          ref={cardsLineRef}
+          data-insertion-line="cards"
+          className="pointer-events-none absolute z-50 hidden rounded bg-teal-500"
+          aria-hidden="true"
+        />
         {zoneBWidgets.map((w) => renderZoneB(w))}
         {tabCustomWidgets.map((w) => renderCustom(w))}
       </div>
@@ -1320,7 +2031,7 @@ export default function Dashboard() {
       <AddWidgetModal
         open={addOpen || editingCustom !== null}
         editing={editingCustom}
-        columns={columns.desktop}
+        columns={effectiveColumns.desktop}
         activeTab={activeTab}
         tabs={tabBadges}
         onClose={() => {

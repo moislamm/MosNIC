@@ -69,6 +69,28 @@ with open(sys.argv[1], "w") as f:
               f, indent=2)
 EOF
 
+# FRONTEND BUILD GATE (2026-12-02, 1.18.1 lesson): the 1.18.1 bundle
+# failed on the server because `npm run build` (tsc -b && vite build)
+# died with TS2367 in exportSyslogIngestRollups — a bug the backend
+# pytest suite never typechecks, and both 1.18.0 attempts died at the
+# syslog probe first, so the frontend failure was masked until the
+# probe was fixed. The bundle must never be built from a tree whose
+# frontend does not typecheck. When the local toolchain is present
+# (frontend/node_modules), run the build here and REFUSE to bundle
+# on failure. When it is absent (e.g. the upgrader sidecar on the
+# server, where node_modules is never deployed and the Docker image
+# build is the check), warn and continue.
+if [[ -x frontend/node_modules/.bin/tsc && -f frontend/package.json ]]; then
+    echo "Frontend gate: running npm run build (tsc + vite)..."
+    (cd frontend && npm run build) || {
+        echo "ERROR: frontend build failed — refusing to bundle (see above)" >&2
+        exit 1
+    }
+    echo "Frontend gate: build green."
+else
+    echo "Frontend gate: node_modules toolchain absent — SKIPPED (Docker image build is the check here)" >&2
+fi
+
 # Stage the tree (excluding secrets, state and build artifacts), then
 # archive it with VERSION + manifest.json at the top level.
 # The staged tree's own VERSION file is OVERWRITTEN with the target

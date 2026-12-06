@@ -4,6 +4,7 @@ import type { AppUser, Role } from '../api/types'
 import { displayRoleName } from '../api/permissions'
 import { Badge, Button, Card, ConfirmDialog, EmptyState, ErrorBox, Field, Modal, Skeleton, inputCls, useToast } from '../components/ui'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
 import { useAuth } from '../context/AuthContext'
 
 /** A user's role name, however the backend sent it: the role object,
@@ -128,7 +129,7 @@ export default function UserManagement() {
       <PageHeader
         title="User Management"
         sub="Accounts and roles"
-        actions={canManage ? <Button onClick={openNew}>New user</Button> : undefined}
+        actions={<><HelpGuideLink guideId="user-management" />{canManage ? <Button onClick={openNew}>New user</Button> : undefined}</>}
       />
       {!canManage && (
         <p className="mb-4 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
@@ -159,6 +160,7 @@ export default function UserManagement() {
                   <th className="px-4 py-3">Status</th>
                   <th className="px-4 py-3">2FA</th>
                   <th className="px-4 py-3">Created</th>
+                  <th className="px-4 py-3">Last login</th>
                   {canManage && <th className="px-4 py-3">Actions</th>}
                 </tr>
               </thead>
@@ -175,6 +177,7 @@ export default function UserManagement() {
                       <td className="px-4 py-3">{u.is_active === false ? <Badge color="slate">Inactive</Badge> : <Badge color="green">Active</Badge>}</td>
                       <td className="px-4 py-3">{u.totp_enabled ? <Badge color="green">On</Badge> : <Badge color="slate">Off</Badge>}</td>
                       <td className="px-4 py-3 text-xs text-slate-500">{u.created_at ? new Date(u.created_at).toLocaleDateString() : '—'}</td>
+                      <td className="px-4 py-3 text-xs text-slate-500">{u.last_login_at ? new Date(u.last_login_at).toLocaleDateString() : 'Never'}</td>
                       {canManage && (
                         <td className="px-4 py-3">
                           <div className="flex gap-1">

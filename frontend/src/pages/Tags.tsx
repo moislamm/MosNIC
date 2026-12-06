@@ -6,6 +6,7 @@ import { Badge, Button, Card, CardHeader, EmptyState, ErrorBox, Field, Skeleton,
 import { ConfirmDialog } from '../components/ConfirmDialog'
 import { PermissionNote } from '../components/Access'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
 import { usePermissions } from '../context/AuthContext'
 
 /** A10: tag + asset-class manager.
@@ -144,7 +145,9 @@ export default function Tags() {
   if (loading) {
     return (
       <div>
-        <PageHeader title="Tags & classes" sub="Asset classification and tagging" />
+        <PageHeader title="Tags & classes" sub="Asset classification and tagging"
+          actions={<HelpGuideLink guideId="tags" />}
+        />
         <Skeleton className="h-64" />
       </div>
     )
@@ -154,7 +157,8 @@ export default function Tags() {
     <div>
       <PageHeader
         title="Tags & classes"
-        sub="Free-form tags and the asset classes devices are classified into — used by the Inventory filters, the topology, reports and scan-by-tag / scan-by-class"
+        sub="Asset classification and tagging"
+        actions={<HelpGuideLink guideId="tags" />}
       />
       {!canEdit && <PermissionNote permission="inventory.edit" action="managing tags" />}
       {!isSuperadmin && <PermissionNote permission="inventory.edit" action="managing asset classes (superadmin only)" />}

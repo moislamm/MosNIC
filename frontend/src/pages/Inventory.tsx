@@ -1,18 +1,21 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
-import { api, asArray, buildQuery, deleteInventoryView, getDeviceAggregates, getDeviceGroups, getErrorMessage, getInventoryColumns, listInventoryViews, saveBlob, saveInventoryView } from '../api/client'
-import { BULK_MAX, bulkDeleteByIds, skippedCount } from '../api/bulk'
-import type { AssetClass, ColumnDefinition, Device, DeviceAggregate, DeviceGroup, DeviceHistoryEvent, DevicePort, FindingsSummary, InventoryColumnKey, InventoryGroupBy, InventoryView, NetworkPosture, SuggestionReview, TagInfo } from '../api/types'
-import { DEVICE_TYPES } from '../api/types'
+import { api, asArray, buildQuery, deleteInventoryView, getDeviceAggregates, getDeviceGroups, getErrorMessage, getInventoryColumns, listConfigDriftDevices, listInventoryViews, saveBlob, saveInventoryView } from '../api/client'
+import { BULK_MAX, bulkDeleteByIds, fetchAllMatching, skippedCount } from '../api/bulk'
+import type { AssetClass, ColumnDefinition, Device, DeviceAggregate, DeviceGroup, DeviceHistoryEvent, DevicePort, Finding, FindingsSummary, InventoryColumnKey, InventoryGroupBy, InventoryView, NetworkPosture, SuggestionReview, TagInfo } from '../api/types'
+import { DEVICE_TYPES, DRIFT_STATES, DRIFT_STATE_LABELS, PATCH_STATES, PATCH_STATE_LABELS } from '../api/types'
 import { Badge, Button, Card, EmptyState, ErrorBox, Field, Modal, Pagination, Skeleton, Spinner, formatDateTime, inputCls, statusColor, useToast } from '../components/ui'
 import { ConfirmDialog } from '../components/ConfirmDialog'
+import DateRangePicker from '../components/DateRangePicker'
 import { LifecycleBar } from '../components/LifecycleBar'
 import { FindingsSummaryCards, SeverityBadge, worstSeverity } from '../components/Findings'
 import { PermissionNote } from '../components/Access'
 import { ScoreBadge } from '../components/Posture'
+import { PatchStateBadge } from '../components/PatchStatus'
 import { IntelButton } from '../components/IntelLookup'
 import { usePermissions } from '../context/AuthContext'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
 
 const PAGE_SIZES = [10, 25, 50, 100]
 /** Real backend sort keys (GET /devices `sort`): last_seen, first_seen, ip, hostname, os_name, status, mac_vendor. */
@@ -99,6 +102,14 @@ const GROUP_BY_OPTIONS: { value: '' | InventoryGroupBy; label: string }[] = [
   { value: 'os', label: 'Group by OS' },
   { value: 'status', label: 'Group by status' },
   { value: 'trusted', label: 'Group by trust (trusted / unknown)' },
+  // 1.28.0: group by patch state — the vulnerable set at a glance.
+  // 1.30.0: the backend owns the group membership here too
+  // (GET /devices/groups group_by=patch is server-side, like drift).
+  // The client-side groupKeyOf below only books group-checkbox state.
+  { value: 'patch', label: 'Group by patch status' },
+  // 1.29.0: group by drift status — same shape as patch (GET
+  // /devices/groups group_by=drift is server-side).
+  { value: 'drift', label: 'Group by drift status' },
 ]
 /** Second-level grouping options: any key except the primary one. */
 const SUBGROUP_OPTIONS: { value: '' | InventoryGroupBy; label: string }[] = [
@@ -111,6 +122,8 @@ const SUBGROUP_OPTIONS: { value: '' | InventoryGroupBy; label: string }[] = [
   { value: 'os', label: 'then by OS' },
   { value: 'status', label: 'then by status' },
   { value: 'trusted', label: 'then by trust' },
+  { value: 'patch', label: 'then by patch status' },
+  { value: 'drift', label: 'then by drift status' },
 ]
 
 /** Client-side mirror of backend/app/services/inventory_grouping.py
@@ -120,7 +133,7 @@ function subnetOf(ip: string): string {
   const parts = ip.split('.')
   return parts.length === 4 && parts.every((p) => /^\d+$/.test(p)) ? `${parts.slice(0, 3).join('.')}.0/24` : 'Unknown'
 }
-function groupKeyOf(d: Device, groupBy: InventoryGroupBy): string {
+function groupKeyOf(d: Device, groupBy: InventoryGroupBy, patchOf?: (d: Device) => string | null, driftOf?: (d: Device) => string | null): string {
   if (groupBy === 'subnet') return subnetOf(d.ip)
   if (groupBy === 'type') return d.device_type || 'Unclassified'
   if (groupBy === 'class') return d.asset_class || 'Unclassified'
@@ -131,6 +144,21 @@ function groupKeyOf(d: Device, groupBy: InventoryGroupBy): string {
   if (groupBy === 'trusted') return d.trusted ? 'Trusted' : 'Unknown device'
   if (groupBy === 'vendor') return d.mac_vendor || 'Unknown'
   if (groupBy === 'os') return d.os_name || 'Unknown'
+  // 1.28.0 patch grouping: the device's worst patch state, read off
+  // the row itself (GET /devices carries patch_state for patch.view
+  // holders since 1.30.0) — "Unknown" when the row carries none
+  // (no version data yet is the "unknown" state server-side too).
+  if (groupBy === 'patch') {
+    const st = patchOf?.(d) ?? d.patch_state ?? null
+    return st ? (PATCH_STATE_LABELS as Record<string, string>)[st] ?? st : 'Unknown'
+  }
+  // 1.29.0 drift grouping: the device's worst open drift severity,
+  // or "No drift" when it has no open drift finding (the map is
+  // built from GET /config-drift/devices).
+  if (groupBy === 'drift') {
+    const st = driftOf?.(d) ?? null
+    return st ? (DRIFT_STATE_LABELS as Record<string, string>)[st] ?? st : 'No drift'
+  }
   return d.status || 'unknown'
 }
 
@@ -164,6 +192,15 @@ export default function Inventory() {
   // tag: exact tag name, case-insensitive server-side).
   const [assetClass, setAssetClass] = useState(params.get('asset_class') || '')
   const [tagFilter, setTagFilter] = useState(params.get('tag') || '')
+  // 1.28.0: patch-status filter — server-side param `patch_state`
+  // on GET /devices (1.30.0: the backend finally honours it — before
+  // that it was silently ignored), from the URL so
+  // /inventory?patch_state=vulnerable lands pre-filtered.
+  const [patchState, setPatchState] = useState(params.get('patch_state') || '')
+  // 1.29.0: drift-status filter — server-side param `drift_state`
+  // on GET /devices. From the URL so
+  // /inventory?drift_state=critical lands pre-filtered.
+  const [driftState, setDriftState] = useState(params.get('drift_state') || '')
   // A10: option lists for the filters / edit modal / bulk classify.
   const [assetClasses, setAssetClasses] = useState<AssetClass[]>([])
   const [allTags, setAllTags] = useState<TagInfo[]>([])
@@ -177,6 +214,10 @@ export default function Inventory() {
   // pre-filtered.
   const [unknownOnly, setUnknownOnly] = useState(params.get('trusted') === 'false')
   const [sort, setSort] = useState('last_seen')
+  // 1.22.0: date filter on first_seen ("First seen") — page state,
+  // not URL, like every other filter here.
+  const [dateFrom, setDateFrom] = useState<string | undefined>(undefined)
+  const [dateTo, setDateTo] = useState<string | undefined>(undefined)
   const [page, setPage] = useState(1)
   // A6 display preferences: page size (server-side, 10/25/50/100),
   // density and visible columns (persisted locally; a saved view
@@ -203,6 +244,12 @@ export default function Inventory() {
   // WS-B posture scores, keyed by device id (one GET /posture call;
   // a failure here leaves the column showing "—", never blocks the list).
   const [scores, setScores] = useState<Record<string, { score: number; band: 'good' | 'fair' | 'poor' | 'critical' }>>({})
+  // 1.23.0: devices with a known-bad-address finding (source
+  // misp-ioc), keyed by device id and by host IP — a finding whose
+  // device link is missing still matches on the host IP. One call,
+  // independent of the list, so a failure never blocks inventory;
+  // known-bad matches are rare, so the full list fits in one fetch.
+  const [iocDevices, setIocDevices] = useState<{ ids: Set<string>; hosts: Set<string> }>({ ids: new Set(), hosts: new Set() })
   const [editing, setEditing] = useState<Device | null>(null)
   const [notes, setNotes] = useState('')
   const [tags, setTags] = useState('')
@@ -242,6 +289,45 @@ export default function Inventory() {
   const canArchive = hasPermission('inventory.archive')
   const canDelete = hasPermission('inventory.delete')
   const canPurge = hasPermission('purge.run')
+  // 1.28.0: the row's own patch state — GET /devices carries
+  // patch_state on every row for patch.view holders (1.30.0), so
+  // there is no client-side join any more. The old patchMap
+  // (GET /patch/devices, capped at 1000 rows) is retired: beyond
+  // 1000 devices it mis-grouped and mis-chipped. A row without a
+  // state (no patch.view) shows no chip, never a wrong one.
+  const canSeePatch = hasPermission('patch.view')
+  function patchStateOf(d: Device): string | null {
+    return canSeePatch ? (d.patch_state ?? null) : null
+  }
+  // 1.29.0: device_id → worst open drift severity, joined from
+  // GET /config-drift/devices. Only fetched for config_drift.view
+  // holders; a failure leaves the map empty (no chips, never wrong
+  // chips). A device with no open drift finding maps to 'none'; a
+  // device absent from the map (over the 1000-row fetch) maps to
+  // null ("No drift" is only shown for devices the map actually
+  // covers — see driftStateOf).
+  const canSeeDrift = hasPermission('config_drift.view')
+  const [driftMap, setDriftMap] = useState<Record<string, string>>({})
+  function driftStateOf(d: Device): string | null {
+    return driftMap[String(d.id)] ?? null
+  }
+  useEffect(() => {
+    if (!canSeeDrift) return
+    let alive = true
+    listConfigDriftDevices({ limit: 1000 })
+      .then(({ items }) => {
+        if (!alive) return
+        const m: Record<string, string> = {}
+        const rank = ['critical', 'high', 'medium', 'low', 'info']
+        for (const p of items) {
+          const counts = p.open_counts || {}
+          m[String(p.device_id)] = rank.find((s) => (counts[s] ?? 0) > 0) ?? 'none'
+        }
+        setDriftMap(m)
+      })
+      .catch(() => { if (alive) setDriftMap({}) })
+    return () => { alive = false }
+  }, [canSeeDrift])
   // Bulk delete is superadmin-only (Round 2, workstream A1) — a manager
   // holds inventory.delete for per-row deletes but may not bulk-delete.
   const isSuperadmin = roleName === 'superadmin'
@@ -302,8 +388,15 @@ export default function Inventory() {
       device_type: deviceType || undefined,
       asset_class: assetClass || undefined,
       tag: tagFilter || undefined,
+      // 1.28.0: patch-status filter (server-side `patch_state`).
+      patch_state: patchState || undefined,
+      // 1.29.0: drift-status filter (server-side `drift_state`).
+      drift_state: driftState || undefined,
       // Rogue alerts: trusted=false lists unknown devices only.
       trusted: unknownOnly ? false : undefined,
+      // 1.22.0: first seen in this range.
+      from: dateFrom || undefined,
+      to: dateTo || undefined,
       sort,
       archived: tab === 'archived' ? true : undefined,
       // Server-side group filter: when a group is open, the list
@@ -314,7 +407,7 @@ export default function Inventory() {
       subgroup_by: selectedSubgroup && subgroupBy ? subgroupBy : undefined,
       subgroup: selectedSubgroup && subgroupBy ? selectedSubgroup : undefined,
     }),
-    [search, status, osName, vendor, subnet, deviceType, assetClass, tagFilter, unknownOnly, sort, tab, groupBy, selectedGroup, subgroupBy, selectedSubgroup],
+    [search, status, osName, vendor, subnet, deviceType, assetClass, tagFilter, patchState, driftState, unknownOnly, sort, tab, groupBy, selectedGroup, subgroupBy, selectedSubgroup, dateFrom, dateTo],
   )
 
   const [exportBusy, setExportBusy] = useState(false)
@@ -383,6 +476,8 @@ export default function Inventory() {
         device_type: deviceType || undefined,
         asset_class: assetClass || undefined,
         tag: tagFilter || undefined,
+        patch_state: patchState || undefined,
+        drift_state: driftState || undefined,
         trusted: unknownOnly ? false : undefined,
         archived: tab === 'archived' ? true : undefined,
         subgroup_by: subgroupBy || undefined,
@@ -402,7 +497,7 @@ export default function Inventory() {
       setGroupsTotal(0)
       setGroupsError('')
     }
-  }, [filterParams, search, status, osName, vendor, subnet, deviceType, assetClass, tagFilter, page, pageSize, sort, tab, unknownOnly, groupBy, subgroupBy, selectedGroup, selectedSubgroup])
+  }, [filterParams, search, status, osName, vendor, subnet, deviceType, assetClass, tagFilter, patchState, driftState, page, pageSize, sort, tab, unknownOnly, groupBy, subgroupBy, selectedGroup, selectedSubgroup])
 
   // A10: asset classes + tags for the filters / edit modal / bulk
   // classify (one call each; a failure leaves the selects empty,
@@ -525,6 +620,30 @@ export default function Inventory() {
       .catch(() => undefined)
   }, [])
 
+  // 1.23.0: which devices have a known-bad-address finding (one
+  // fetch of every misp-ioc finding; a failure leaves every row
+  // unmarked rather than blocking the list).
+  useEffect(() => {
+    let cancelled = false
+    fetchAllMatching<Finding>('/findings', { source: 'misp-ioc' })
+      .then(({ items }) => {
+        if (cancelled) return
+        const ids = new Set<string>()
+        const hosts = new Set<string>()
+        for (const f of items) {
+          if (f.device_id !== undefined && f.device_id !== null) ids.add(String(f.device_id))
+          if (f.host) hosts.add(f.host)
+        }
+        setIocDevices({ ids, hosts })
+      })
+      .catch(() => {
+        if (!cancelled) setIocDevices({ ids: new Set(), hosts: new Set() })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
   // Keep the URL in step with the filters (shareable / refreshable
   // filtered view), mirroring Vulnerabilities. Group-by is session
   // state only (not in the URL) — the group counts are re-fetched on
@@ -539,10 +658,12 @@ export default function Inventory() {
     if (deviceType) next.set('device_type', deviceType)
     if (assetClass) next.set('asset_class', assetClass)
     if (tagFilter) next.set('tag', tagFilter)
+    if (patchState) next.set('patch_state', patchState)
+    if (driftState) next.set('drift_state', driftState)
     if (unknownOnly) next.set('trusted', 'false')
     if (next.toString() !== params.toString()) setParams(next, { replace: true })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [search, status, osName, vendor, subnet, deviceType, assetClass, tagFilter, unknownOnly])
+  }, [search, status, osName, vendor, subnet, deviceType, assetClass, tagFilter, patchState, driftState, unknownOnly])
 
   // A new filter / group / tab invalidates the selection (the rows it
   // referred to may no longer match). Page changes do NOT clear it —
@@ -553,7 +674,7 @@ export default function Inventory() {
     setFullySelectedGroups(new Set())
     setAllMatchingSelected(false)
     setExpandedId(null)
-  }, [search, status, osName, vendor, subnet, deviceType, assetClass, tagFilter, sort, tab, unknownOnly, groupBy, subgroupBy, selectedGroup, selectedSubgroup])
+  }, [search, status, osName, vendor, subnet, deviceType, assetClass, tagFilter, patchState, driftState, sort, tab, unknownOnly, groupBy, subgroupBy, selectedGroup, selectedSubgroup])
 
   function openEdit(d: Device) {
     setEditing(d)
@@ -809,7 +930,7 @@ export default function Inventory() {
     })
     // Unchecking a row un-marks its group as fully selected.
     if (groupBy && device) {
-      const key = groupKeyOf(device, groupBy)
+      const key = groupKeyOf(device, groupBy, patchStateOf, driftStateOf)
       setFullySelectedGroups((prev) => {
         const next = new Set(prev)
         next.delete(key)
@@ -1079,8 +1200,11 @@ export default function Inventory() {
     setDeviceType('')
     setAssetClass('')
     setTagFilter('')
+    setPatchState('')
     setUnknownOnly(false)
     setSort('last_seen')
+    setDateFrom(undefined)
+    setDateTo(undefined)
     setPage(1)
     setSelectedGroup(null)
     setSelectedSubgroup(null)
@@ -1099,7 +1223,11 @@ export default function Inventory() {
     if (deviceType) f.device_type = deviceType
     if (assetClass) f.asset_class = assetClass
     if (tagFilter) f.tag = tagFilter
+    if (patchState) f.patch_state = patchState
+    if (driftState) f.drift_state = driftState
     if (unknownOnly) f.trusted = false
+    if (dateFrom) f.from = dateFrom
+    if (dateTo) f.to = dateTo
     if (sort !== 'last_seen') f.sort = sort
     if (tab === 'archived') f.archived = true
     if (groupBy) {
@@ -1182,7 +1310,11 @@ export default function Inventory() {
     setDeviceType(typeof f.device_type === 'string' ? f.device_type : '')
     setAssetClass(typeof f.asset_class === 'string' ? f.asset_class : '')
     setTagFilter(typeof f.tag === 'string' ? f.tag : '')
+    setPatchState(typeof f.patch_state === 'string' ? f.patch_state : '')
+    setDriftState(typeof f.drift_state === 'string' ? f.drift_state : '')
     setUnknownOnly(f.trusted === false)
+    setDateFrom(typeof f.from === 'string' ? f.from : undefined)
+    setDateTo(typeof f.to === 'string' ? f.to : undefined)
     setSort(typeof f.sort === 'string' ? f.sort : 'last_seen')
     setTab(f.archived === true ? 'archived' : 'active')
     setGroupBy(typeof f.group_by === 'string' ? (f.group_by as '' | InventoryGroupBy) : '')
@@ -1273,7 +1405,7 @@ export default function Inventory() {
     }
   }
 
-  const filtersActive = search !== '' || status !== '' || osName !== '' || vendor !== '' || subnet !== '' || deviceType !== '' || assetClass !== '' || tagFilter !== '' || unknownOnly || sort !== 'last_seen' || selectedGroup !== null || selectedSubgroup !== null || subgroupBy !== ''
+  const filtersActive = search !== '' || status !== '' || osName !== '' || vendor !== '' || subnet !== '' || deviceType !== '' || assetClass !== '' || tagFilter !== '' || patchState !== '' || unknownOnly || sort !== 'last_seen' || selectedGroup !== null || selectedSubgroup !== null || subgroupBy !== '' || dateFrom !== undefined || dateTo !== undefined
   const pageIds = devices.map((d) => String(d.id))
   const allPageSelected = pageIds.length > 0 && pageIds.every((id) => selectedIds.has(id))
   const groupByLabel = GROUP_BY_OPTIONS.find((o) => o.value === groupBy)?.label.replace('Group by ', '') || ''
@@ -1347,6 +1479,18 @@ export default function Inventory() {
               <span className="inline-flex items-center gap-1.5">
                 <Link to={`/devices/${d.id}`} className="font-medium hover:text-teal-600" onClick={(e) => e.stopPropagation()}>{agg.findings_total}</Link>
                 {agg.findings_worst && <SeverityBadge severity={agg.findings_worst} />}
+                {/* 1.23.0: a device with a known-bad-address finding
+                    gets a marker here — it links to that device's
+                    known-bad findings, not to a new column. */}
+                {(iocDevices.ids.has(id) || (d.ip && iocDevices.hosts.has(d.ip))) && (
+                  <Link
+                    to={`/vulnerabilities?source=misp-ioc&device_id=${d.id}`}
+                    onClick={(e) => e.stopPropagation()}
+                    title="This device has a known-bad-address finding — an address in its data appears on a threat feed. Click to see it."
+                  >
+                    <Badge color="red">Known bad</Badge>
+                  </Link>
+                )}
               </span>
             )}
           </td>
@@ -1366,6 +1510,13 @@ export default function Inventory() {
           <td key={key} className={cellPad}>
             <Badge color={statusColor(d.status)}>{d.status}</Badge>
             {d.trusted === false && <span className="ml-1"><Badge color="amber">Unknown device</Badge></span>}
+            {/* 1.28.0: patch-status chip when a patch state is known
+                for this device — never shown as "up to date". */}
+            {patchStateOf(d) ? (
+              <span className="ml-1" title="Patch status — see Patch tracking for the CVE behind it">
+                <PatchStateBadge state={patchStateOf(d)!} />
+              </span>
+            ) : null}
           </td>
         )
       case 'trusted':
@@ -1410,11 +1561,11 @@ export default function Inventory() {
       <PageHeader
         title="Inventory"
         sub="Discovered hosts and devices — click a row to open its host detail"
-        actions={
+        actions={<><HelpGuideLink guideId="inventory" />{
           <Button variant="secondary" disabled={exportBusy} onClick={() => void exportCsv()}>
             {exportBusy ? 'Exporting…' : 'Export CSV'}
           </Button>
-        }
+        }</>}
       />
       {(!canEdit || !canRescan || !canArchive || !canDelete || !canPurge || !canCustomise) && (
         <div className="mb-4 space-y-1">
@@ -1450,6 +1601,28 @@ export default function Inventory() {
           <option value="active">Active</option>
           <option value="inactive">Inactive</option>
         </select>
+        {/* 1.28.0: patch-status filter — same pattern as the OS
+            filter above. Only for patch.view holders; everyone else
+            never sees it. */}
+        {canSeePatch && (
+          <select aria-label="Filter by patch status" className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-600 dark:bg-slate-800" value={patchState} onChange={(e) => { setPatchState(e.target.value); setPage(1) }}>
+            <option value="">All patch states</option>
+            {PATCH_STATES.map((st) => (
+              <option key={st} value={st}>{PATCH_STATE_LABELS[st]}</option>
+            ))}
+          </select>
+        )}
+        {/* 1.29.0: drift-status filter — same pattern as the patch
+            filter above (GET /devices ?drift_state=). Only for
+            config_drift.view holders. */}
+        {canSeeDrift && (
+          <select aria-label="Filter by drift status" className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-600 dark:bg-slate-800" value={driftState} onChange={(e) => { setDriftState(e.target.value); setPage(1) }}>
+            <option value="">All drift states</option>
+            {DRIFT_STATES.map((st) => (
+              <option key={st} value={st}>{DRIFT_STATE_LABELS[st]}</option>
+            ))}
+          </select>
+        )}
         <input aria-label="Filter by OS" className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-600 dark:bg-slate-800" placeholder="Filter by OS…" value={osName} onChange={(e) => { setOsName(e.target.value); setPage(1) }} />
         <input aria-label="Filter by vendor" className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-600 dark:bg-slate-800" placeholder="Filter by vendor…" value={vendor} onChange={(e) => { setVendor(e.target.value); setPage(1) }} />
         <input aria-label="Filter by subnet" className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-600 dark:bg-slate-800" placeholder="Subnet, e.g. 192.168.1.0/24" value={subnet} onChange={(e) => { setSubnet(e.target.value); setPage(1) }} />
@@ -1577,6 +1750,13 @@ export default function Inventory() {
             </div>
           )}
         </div>
+        {/* 1.22.0: date filter on first_seen ("First seen"). */}
+        <DateRangePicker
+          label="First seen"
+          from={dateFrom ?? null}
+          to={dateTo ?? null}
+          onChange={({ from: f, to: t }) => { setDateFrom(f); setDateTo(t); setPage(1) }}
+        />
         {filtersActive && (
           <Button variant="secondary" onClick={clearFilters}>Clear filters</Button>
         )}

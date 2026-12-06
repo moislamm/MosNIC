@@ -2,8 +2,24 @@
 @tailwind components;
 @tailwind utilities;
 
-:root { color-scheme: light; --mosnic-tooltip-bg: #ffffff; --mosnic-tooltip-border: #cbd5e1; --mosnic-tooltip-text: #0f172a; }
+:root { color-scheme: light; --mosnic-tooltip-bg: #ffffff; --mosnic-tooltip-border: #cbd5e1; --mosnic-tooltip-text: #0f172a; --mosnic-bg: #f1f5f9; --mosnic-surface: #ffffff; --mosnic-surface-muted: #f8fafc; --mosnic-text: #0f172a; --mosnic-muted: #64748b; --mosnic-border: #e2e8f0; --mosnic-accent: #0d9488; --mosnic-on-accent: #ffffff; --mosnic-focus: #0d9488; --mosnic-shadow: rgba(15, 23, 42, 0.08); }
 .dark { color-scheme: dark; --mosnic-tooltip-bg: #1e293b; --mosnic-tooltip-border: #475569; --mosnic-tooltip-text: #f1f5f9; }
+
+/* Deep Discovery themes (1.27.0, brief §1.4): one token set per
+ * theme, in one place. The tokens above are the mosnic-current
+ * defaults; a named theme overrides them on <html data-theme>.
+ * Switching changes these variables only — no page is restyled
+ * per-theme. Dark themes also carry the `dark` class, so the
+ * existing Tailwind dark: variants follow them. */
+html[data-theme="midnight-teal"] { --mosnic-bg: #0f172a; --mosnic-surface: #1e293b; --mosnic-surface-muted: #16233a; --mosnic-text: #f1f5f9; --mosnic-muted: #94a3b8; --mosnic-border: #334155; --mosnic-accent: #14b8a6; --mosnic-on-accent: #042f2e; --mosnic-focus: #14b8a6; --mosnic-shadow: rgba(0, 0, 0, 0.4); --mosnic-tooltip-bg: #1e293b; --mosnic-tooltip-border: #475569; --mosnic-tooltip-text: #f1f5f9; }
+html[data-theme="daylight"] { --mosnic-bg: #ffffff; --mosnic-surface: #f8fafc; --mosnic-surface-muted: #f1f5f9; --mosnic-text: #0f172a; --mosnic-muted: #475569; --mosnic-border: #e2e8f0; --mosnic-accent: #0d9488; --mosnic-on-accent: #ffffff; --mosnic-focus: #0d9488; --mosnic-shadow: rgba(15, 23, 42, 0.08); }
+html[data-theme="graphite-violet"] { --mosnic-bg: #111827; --mosnic-surface: #1f2937; --mosnic-surface-muted: #182234; --mosnic-text: #f9fafb; --mosnic-muted: #9ca3af; --mosnic-border: #374151; --mosnic-accent: #8b5cf6; --mosnic-on-accent: #ffffff; --mosnic-focus: #8b5cf6; --mosnic-shadow: rgba(0, 0, 0, 0.45); --mosnic-tooltip-bg: #1f2937; --mosnic-tooltip-border: #4b5563; --mosnic-tooltip-text: #f9fafb; }
+/* Named (non-default) themes paint the app chrome from the tokens,
+ * so the whole app — not just one page — follows the picker. The
+ * default theme keeps exactly today's colours (no overrides). */
+html[data-theme="midnight-teal"] body, html[data-theme="graphite-violet"] body, html[data-theme="daylight"] body { background-color: var(--mosnic-bg); color: var(--mosnic-text); }
+html[data-theme="midnight-teal"] .bg-white, html[data-theme="graphite-violet"] .bg-white { background-color: var(--mosnic-surface); }
+html[data-theme="daylight"] .bg-white { background-color: var(--mosnic-surface); }
 
 body { @apply bg-slate-100 text-slate-900 dark:bg-slate-950 dark:text-slate-100 antialiased; }
 
@@ -12,3 +28,40 @@ body { @apply bg-slate-100 text-slate-900 dark:bg-slate-950 dark:text-slate-100 
 ::-webkit-scrollbar-track { background: transparent; }
 
 .terminal-scroll::-webkit-scrollbar-thumb { @apply bg-slate-600; }
+
+/* Dashboard text-size scale (1.24.0, dashboard-ux-brief.md §4 D3;
+ * 1.26.0 numeric): the card body wrapper carries .widget-text-N
+ *  for the widget's px size (10/12/14/16/18/20). 14 IS today's
+ *  sizes (text-sm 14px, text-xs 12px), so .widget-text-14 matches
+ *  the unclassed defaults exactly. The wrapper's own font-size
+ *  covers unclassed text; the descendant rules step the explicit
+ *  text-sm / text-xs classes inside the body with it — .text-sm
+ *  becomes the size itself, .text-xs two px smaller (never below
+ *  10px) — so the size visibly changes body text without a
+ *  per-element edit in every widget. The card title, KPI number,
+ *  posture score and chart ticks use the TEXT_SIZE_SCALE classes /
+ *  props directly, not these rules. */
+.widget-text-10 { font-size: 0.625rem; }
+.widget-text-10 .text-sm, .widget-text-10 .text-xs { font-size: 0.625rem; line-height: 0.875rem; }
+.widget-text-12 { font-size: 0.75rem; }
+.widget-text-12 .text-sm { font-size: 0.75rem; line-height: 1rem; }
+.widget-text-12 .text-xs { font-size: 0.625rem; line-height: 0.875rem; }
+.widget-text-14 { font-size: 0.875rem; }
+.widget-text-14 .text-sm { font-size: 0.875rem; line-height: 1.25rem; }
+.widget-text-14 .text-xs { font-size: 0.75rem; line-height: 1rem; }
+.widget-text-16 { font-size: 1rem; }
+.widget-text-16 .text-sm { font-size: 1rem; line-height: 1.5rem; }
+.widget-text-16 .text-xs { font-size: 0.875rem; line-height: 1.25rem; }
+.widget-text-18 { font-size: 1.125rem; }
+.widget-text-18 .text-sm { font-size: 1.125rem; line-height: 1.75rem; }
+.widget-text-18 .text-xs { font-size: 1rem; line-height: 1.5rem; }
+.widget-text-20 { font-size: 1.25rem; }
+.widget-text-20 .text-sm { font-size: 1.25rem; line-height: 1.75rem; }
+.widget-text-20 .text-xs { font-size: 1.125rem; line-height: 1.75rem; }
+
+/* Help guide drawer (1.30.4): slide in from the right. */
+@keyframes help-guide-slide-in {
+  from { transform: translateX(100%); }
+  to { transform: translateX(0); }
+}
+.help-guide-drawer { animation: help-guide-slide-in 180ms ease-out; }

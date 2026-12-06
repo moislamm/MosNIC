@@ -3,7 +3,7 @@
 # Prowler, massdns, subfinder).
 # CAP_NET_RAW is granted ONLY in docker-compose.yml (cap_add), never here.
 #
-# Base image (1.10.0 decision): python:3.14-slim-bookworm
+# Base image (1.10.0 decision, see the project notes): python:3.14-slim-bookworm
 # — the BOOKWORM variant is pinned deliberately, not the plain
 # python:3.14-slim (trixie): the Debian package names below
 # (libpcap0.8, zmap 2.1.1, onesixtyone, snmp 5.9.3) are the bookworm
@@ -15,7 +15,7 @@
 FROM python:3.14-slim-bookworm
 WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
-# Nuclei binary, pinned. Choice recorded 2026-11-28:
+# Nuclei binary, pinned. Choice recorded 2026-11-28 (see the project notes):
 # installing the binary into this image (~136 MB installed, ~35 MB zip)
 # instead of a 9th compose service running projectdiscovery/nuclei
 # (~268 MB compressed image, v2.9.9 measured) — the server has 4.7 GB
@@ -39,7 +39,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends nmap curl unzip
 # Measured 2026-11-28: zip 46,148,343 bytes (~44 MB), binary
 # 143,294,626 bytes (~137 MB).
 # ---------------------------------------------------------------------
-# 1.10.0 engines. Pins (per-engine rationale in the comments below):
+# 1.10.0 engines. Pins (see the project notes for the per-engine rationale):
 #   theHarvester 5.0.0 (git commit pin — there is NO 5.0.0 tag/branch:
 #     5.0.0 is unreleased on main; the probe installed main at commit
 #     dcd906d (2026-11-21, __version__ = '5.0.0'). The first 1.10.0
@@ -136,7 +136,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # `snmpwalk -V` runs WITHOUT a pipe on purpose — `| head -1`
 # would mask a missing binary the same way.
 # ---------------------------------------------------------------------
-# 1.14.0 engine pack. Pins (per-engine rationale in the comments below):
+# 1.14.0 engine pack. Pins (see the project notes for the per-engine rationale):
 #   Prowler 5.53.0 (pip, in a Python 3.11 venv — see below).
 #     REQUIRES-PYTHON: Prowler 5.53.0 declares requires-python
 #     <3.14,>=3.10 (verified on PyPI 2026-11-30; still the latest
@@ -223,6 +223,17 @@ COPY backend/requirements.txt ./requirements.txt
 # stays non-fatal — it only reports conflicts as a warning.
 RUN pip install --no-cache-dir -r requirements.txt \
     && (pip check || echo "WARNING: pip check found dependency conflicts after the 3.14 bump — record them in the project notes and verify the scanner still imports (see deploy checklist); a conflict here must NOT silently ship.")
+# Deep Discovery 1.27.0 pins (scanner/requirements.txt): pywinrm,
+# dnspython, scapy (+ pysnmp, same pin as backend/requirements.txt).
+# Installed as a separate step — the backend requirements above do NOT
+# include them, and the final deps check below imports them. (1.27.0
+# attempt 1 shipped without this step: the check failed, the upgrade
+# failed, and the rollback's rebuild failed the same way —
+# failed-rollback with the app down. The pin file must not use a
+# relative `-r` include: it breaks once copied into the image.)
+COPY scanner/requirements.txt ./scanner-requirements.txt
+RUN pip install --no-cache-dir -r scanner-requirements.txt \
+    && (pip check || echo "WARNING: pip check found dependency conflicts after the Deep Discovery pins — record them in the project notes.")
 COPY backend ./backend
 COPY scanner ./scanner
 COPY worker ./worker
@@ -256,7 +267,17 @@ RUN chmod +x /app/scanner/entrypoint.sh
 # Fail the build loudly if ANY engine binary (or celery) is missing
 # — belt and braces on top of the version probes above, after the
 # first 1.10.0 build proved a masked probe can ship a broken image.
-RUN for b in theHarvester masscan amass whatweb nikto gobuster ffuf snmpwalk onesixtyone zmap nuclei nmap celery prowler massdns subfinder; do command -v "$b" >/dev/null || { echo "MISSING BINARY: $b"; exit 1; }; done
+# (1.27.0 Deep Discovery: the Python deps get the same treatment —
+# a missing pysnmp/winrm/scapy fails the build here, not the first
+# run at 03:00. NOTE: the PyPI package is `pywinrm` but the module is
+# `winrm` — the check must import `winrm`, not `pywinrm`. The first
+# two deploy attempts used `pywinrm` and failed the build with
+# "No module named 'pywinrm'" even though pip had installed it.)
+# (1.28.0 SSH collector: paramiko gets the same treatment — the
+# 1.17.15 Nikto SSL lesson. A scanner image without paramiko must
+# fail the build, not the first SSH run.)
+RUN for b in theHarvester masscan amass whatweb nikto gobuster ffuf snmpwalk onesixtyone zmap nuclei nmap celery prowler massdns subfinder; do command -v "$b" >/dev/null || { echo "MISSING BINARY: $b"; exit 1; }; done \
+    && python3 -c "import pysnmp, winrm, scapy, dns, paramiko; print('deep-discovery deps ok: pysnmp', pysnmp.__version__, 'paramiko', paramiko.__version__)"
 ENTRYPOINT ["/app/scanner/entrypoint.sh"]
 # Runs the Celery scan worker (queue 'scans'); same code as worker image.
 CMD ["celery", "-A", "worker.celery_app", "worker", "-Q", "scans", "--loglevel=info"]

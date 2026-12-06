@@ -38,6 +38,44 @@ async def lifespan(app: FastAPI):
         n_classes = seed_asset_classes(db)
         if n_classes:
             logger.info("Seeded %d default asset classes", n_classes)
+        # Syslog ingest (1.18.0): if the receiver's config volume is
+        # mounted and empty (fresh install, or a volume recreated
+        # without the backend ever generating a config), write the
+        # safe default now so the receiver never starts with no
+        # config at all. Only when rsyslog.conf is missing —
+        # generate_syslog_config always bumps config_version, and a
+        # restart must not do that when nothing changed.
+        try:
+            import os
+            from .services.syslog_ingest import (
+                SYSLOG_CONFIG_DIR, generate_syslog_config)
+            if not os.path.exists(os.path.join(
+                    SYSLOG_CONFIG_DIR, "rsyslog.conf")):
+                generate_syslog_config(db)
+        except Exception:
+            logger.exception("syslog ingest config generation at startup failed")
+        # 1.30.1 D4: migrate the legacy credential settings into
+        # the vault (one global snmp_v1v2c row for the stored
+        # community, one global wmi row when a login is stored).
+        # Idempotent, never touches an existing vault row, and
+        # never raises — the resolvers fall back to the legacy
+        # settings when the backfill has not run.
+        # 1.30.1 post-deploy fix (2026-12-05): these MUST be
+        # relative imports. The absolute `from app.services...`
+        # form fails live — the container runs
+        # `uvicorn backend.app.main:app` (WORKDIR /app), so the
+        # top-level package is `backend`, not `app`, and both
+        # lifespan imports died with ModuleNotFoundError at every
+        # startup (the syslog one since 1.18.0, silently, because
+        # it only matters on a fresh install; the D4 backfill the
+        # same way, which is why the 1.30.1 deploy's §7d found 0
+        # snmp_v1v2c rows). Tests never caught it: conftest puts
+        # backend/ on sys.path, so `app` resolves there.
+        try:
+            from .services.credentials import backfill_legacy_credentials
+            backfill_legacy_credentials(db)
+        except Exception:
+            logger.exception("legacy credential backfill at startup failed")
     finally:
         db.close()
     yield
@@ -81,10 +119,11 @@ async def _rate_limit_handler(request: Request, exc: RateLimitExceeded):
 
 
 from .api.v1 import (  # noqa: E402
-    amass, api_keys, arp_sources, auth, branding, classification, dashboard, dashboard_widgets, devices, engine_credentials, engines, exposure, ffuf, findings, gobuster, harvester, health, intel, inventory_columns, inventory_views, logs, masscan, massdns, my_settings, netbox, nikto, notifications, ports, posture,
-    profile, profiles, prowler, reports, roles, scheduled_reports, schedules, scans, search, seed_discovery, settings as settings_router, setup, snmp, subfinder, syslog, system,
-    target_presets, timeline, topology, upgrades, users, vuln_updates, watchlist, webhooks, whatweb, zmap,
+    amass, api_keys, arp_sources, auth, banner, branding, classification, config_drift, dashboard, dashboard_widgets, devices, engine_credentials, engines, exposure, ffuf, findings, firewall, firewall_detail, flow, gobuster, harvester, health, intel, inventory_columns, inventory_views, ioc, logs, masscan, massdns, my_settings, neighbours, neighbour_capture, netbox, nikto, notifications, patch, ports, posture,
+    profile, profiles, prowler, reports, roles, scheduled_reports, schedules, scans, search, seed_discovery, settings as settings_router, setup, snmp, ssh, subfinder, sweep, syslog, syslog_ingest, system,
+    target_presets, timeline, topology, traffic, upgrades, users, vuln_updates, watchlist, webhooks, whatweb, wmi, zeroconf, zmap,
 )
+from .api.v1 import correlation as correlation_router  # noqa: E402
 from .websocket import router as ws_router  # noqa: E402
 
 app.include_router(health.router, prefix="/api/v1", tags=["health"])
@@ -114,6 +153,7 @@ app.include_router(scheduled_reports.router, prefix="/api/v1", tags=["scheduled_
 app.include_router(api_keys.router, prefix="/api/v1", tags=["api_keys"])
 app.include_router(webhooks.router, prefix="/api/v1", tags=["webhooks"])
 app.include_router(syslog.router, prefix="/api/v1", tags=["syslog"])
+app.include_router(syslog_ingest.router, prefix="/api/v1", tags=["syslog-ingest"])
 app.include_router(users.router, prefix="/api/v1", tags=["users"])
 app.include_router(roles.router, prefix="/api/v1", tags=["roles"])
 app.include_router(logs.router, prefix="/api/v1", tags=["logs"])
@@ -121,6 +161,7 @@ app.include_router(settings_router.router, prefix="/api/v1", tags=["settings"])
 app.include_router(system.router, prefix="/api/v1", tags=["system"])
 app.include_router(upgrades.router, prefix="/api/v1", tags=["upgrades"])
 app.include_router(vuln_updates.router, prefix="/api/v1", tags=["vuln_updates"])
+app.include_router(patch.router, prefix="/api/v1", tags=["patch"])
 app.include_router(notifications.router, prefix="/api/v1", tags=["notifications"])
 app.include_router(netbox.router, prefix="/api/v1", tags=["netbox"])
 app.include_router(my_settings.router, prefix="/api/v1", tags=["my_settings"])
@@ -140,14 +181,32 @@ app.include_router(snmp.router, prefix="/api/v1", tags=["snmp"])
 app.include_router(prowler.router, prefix="/api/v1", tags=["prowler"])
 app.include_router(massdns.router, prefix="/api/v1", tags=["massdns"])
 app.include_router(subfinder.router, prefix="/api/v1", tags=["subfinder"])
+# 1.27.0 Deep Discovery: six new table engines + the flow listener.
+app.include_router(neighbours.router, prefix="/api/v1", tags=["neighbours"])
+app.include_router(wmi.router, prefix="/api/v1", tags=["wmi"])
+# 1.28.0 authenticated deep scan: the SSH collector (generic factory).
+app.include_router(ssh.router, prefix="/api/v1", tags=["ssh"])
+app.include_router(sweep.router, prefix="/api/v1", tags=["sweep"])
+app.include_router(zeroconf.router, prefix="/api/v1", tags=["zeroconf"])
+app.include_router(banner.router, prefix="/api/v1", tags=["banner"])
+app.include_router(firewall.router, prefix="/api/v1", tags=["firewall"])
+app.include_router(firewall_detail.router, prefix="/api/v1", tags=["firewall"])
+app.include_router(flow.router, prefix="/api/v1", tags=["flow"])
+# 1.30.5 NetFlow traffic analysis (rollups over flow_records).
+app.include_router(traffic.router, prefix="/api/v1", tags=["traffic"])
+app.include_router(correlation_router.router, prefix="/api/v1", tags=["correlation"])
+app.include_router(neighbour_capture.router, prefix="/api/v1", tags=["neighbours"])
 app.include_router(masscan.router, prefix="/api/v1", tags=["masscan"])
 app.include_router(zmap.router, prefix="/api/v1", tags=["zmap"])
 # 1.10.7 ARP sync.
 app.include_router(arp_sources.router, prefix="/api/v1", tags=["arp-sources"])
+# 1.29.0 Config drift.
+app.include_router(config_drift.router, prefix="/api/v1", tags=["config-drift"])
 # 1.17.0 global search.
 app.include_router(search.router, prefix="/api/v1", tags=["search"])
 # 1.17.9 WHOIS + DNS info.
 app.include_router(intel.router, prefix="/api/v1", tags=["intel"])
+app.include_router(ioc.router, prefix="/api/v1", tags=["ioc"])
 app.include_router(ws_router, tags=["websocket"])
 
 

@@ -67,6 +67,16 @@ def _require_arp_report_access(db: Session, user: User) -> None:
                             detail="Requires permission 'arpsync.view'")
 
 
+def _require_syslog_report_access(db: Session, user: User) -> None:
+    """Dual gate (1.18.3 — the ARP pattern): scheduling a syslog
+    report needs reports.schedule AND syslog_ingest.view — the same
+    rule as on-demand generation, applied here so a schedule cannot
+    be created for syslog data its owner may not see."""
+    if "syslog_ingest.view" not in refresh_role_permissions(db, user):
+        raise HTTPException(status_code=403,
+                            detail="Requires permission 'syslog_ingest.view'")
+
+
 def _get_owned(sched_id: uuid.UUID, db: Session, user: User) -> ScheduledReport:
     """A scheduled report, only when it belongs to `user` — anyone
     else (including a superadmin) gets a 404, never a hint it exists.
@@ -101,6 +111,14 @@ def create_scheduled_report(payload: ScheduledReportIn, request: Request,
             raise HTTPException(
                 status_code=400,
                 detail="ARP reports do not take an engine scope")
+    # Syslog reports (1.18.3): dual gate, and no engine scope —
+    # same as on-demand generation (reports.py).
+    if payload.report_type == "syslog":
+        _require_syslog_report_access(db, user)
+        if payload.engine:
+            raise HTTPException(
+                status_code=400,
+                detail="Syslog reports do not take an engine scope")
     # Engine scope (1.10.1): the run must exist and belong to that
     # engine — a 404 here, at creation time, not a silently broken
     # schedule that fails on every run.
@@ -164,6 +182,10 @@ def update_scheduled_report(sched_id: uuid.UUID, payload: ScheduledReportUpdate,
     merged_type = changes.get("report_type", row.report_type)
     if _is_arp_type(merged_type):
         _require_arp_report_access(db, user)
+    # Syslog reports (1.18.3): the merged type decides the gate —
+    # same as the ARP block above.
+    if merged_type == "syslog":
+        _require_syslog_report_access(db, user)
     if "tier" in changes and changes["tier"] not in ("executive", "senior", "junior"):
         raise HTTPException(status_code=400, detail="tier must be executive, senior or junior")
     if "format" in changes and str(changes["format"]).lower() not in ("pdf", "csv"):

@@ -106,15 +106,47 @@ def test_widgets_registry_21_and_defaults(client, auth_headers):
     r = client.get("/api/v1/dashboard/widgets", headers=auth_headers)
     assert r.status_code == 200, r.text
     body = r.json()
-    # 34 since 1.17.7 (21 built-ins + 13 engine-summary widgets).
-    assert len(body["widgets"]) == 34
+    # 38 since 1.30.0 (25 built-ins + 13 engine-summary widgets).
+    assert len(body["widgets"]) == 42  # + 4 traffic widgets (1.30.5)
     keys = [w["key"] for w in body["widgets"]]
     assert "kpi-total-devices" in keys and "engine-status" in keys
     assert "master-scan-progress" in keys and "upcoming-scans" in keys
     assert "chart-severity-donut" in keys and "netbox-lookup" in keys
     assert "engine-masscan-summary" in keys and "engine-nmap-summary" in keys
+    # 1.28.0 patch tracking: the patch-status widget, gated by
+    # patch.view, default off.
+    assert "patch-status" in keys
+    patch = [w for w in body["widgets"] if w["key"] == "patch-status"][0]
+    assert patch["permission"] == "patch.view"
+    assert patch["default"] == "off"
+    # 1.30.0 audit G10 (widgets only — NO tab changes): the three
+    # engines the audit found with no dashboard presence, each
+    # gated by its engine's .view permission, default off, and
+    # current-state (not range-aware).
+    for key, perm in (("config-drift-summary", "config_drift.view"),
+                      ("syslog-ingest", "syslog_ingest.view"),
+                      ("flow-summary", "flow.view")):
+        assert key in keys, key
+        entry = [w for w in body["widgets"] if w["key"] == key][0]
+        assert entry["permission"] == perm, entry
+        assert entry["default"] == "off", entry
+        assert entry["kind"] == "current-state", entry
+        assert entry["available"] is not False, entry
+    # The frontend fallback registry (dashboard.ts, used when the
+    # endpoint is unreachable) carries the same three widgets with
+    # the same permissions — otherwise the dashboard would offer a
+    # widget the backend never listed.
+    from pathlib import Path
+    import re
+    fallback = (Path(__file__).resolve().parents[1]
+                / "frontend" / "src" / "api" / "dashboard.ts").read_text()
+    for key, perm in (("config-drift-summary", "config_drift.view"),
+                      ("syslog-ingest", "syslog_ingest.view"),
+                      ("flow-summary", "flow.view")):
+        assert re.search(rf"key: '{key}', title: '[^']+', permission: '{perm}'",
+                         fallback), key
     # Fresh user (§2.6, 1.15.0): the dashboard starts EMPTY — every
-    # widget hidden, default "off" for all 34; default sizes, registry
+    # widget hidden, default "off" for all 38; default sizes, registry
     # titles.
     assert all(not w["visible"] for w in body["widgets"])
     assert all(w["default"] == "off" for w in body["widgets"])
@@ -131,9 +163,9 @@ def test_features_master_scan_false_netbox_true(client, auth_headers):
     assert r.json()["netbox_lookup"] is True
 
 
-def test_rbac_catalogue_128_and_new_keys_everywhere():
+def test_rbac_catalogue_210_and_new_keys_everywhere():
     from backend.app.permissions import ALL_PERMISSIONS, BASE_ROLES
-    assert len(ALL_PERMISSIONS) == 128
+    assert len(ALL_PERMISSIONS) == 212
     assert "dashboard.customise" in ALL_PERMISSIONS
     assert "profile.edit" in ALL_PERMISSIONS
     assert "inventory.customise" in ALL_PERMISSIONS
@@ -144,10 +176,31 @@ def test_rbac_catalogue_128_and_new_keys_everywhere():
     # 1.17.12 adds inventory.customise to every role (127 -> 128):
     # junior 25 -> 26, senior 114 -> 115, manager 124 -> 125,
     # superadmin 127 -> 128.
-    assert len(BASE_ROLES["junior"]["permissions"]) == 26
-    assert len(BASE_ROLES["senior"]["permissions"]) == 115
-    assert len(BASE_ROLES["manager"]["permissions"]) == 125
-    assert len(BASE_ROLES["superadmin"]["permissions"]) == 128
+    # 1.18.0 adds 9 syslog ingest keys (128 -> 137): junior gains
+    # only .view (26 -> 27); senior/manager/superadmin gain all 9
+    # (115 -> 124, 125 -> 134, 128 -> 137).
+    # 1.27.0 adds 56 Deep Discovery keys (137 -> 193): junior gains
+    # the 8 .view keys (27 -> 35); senior gains 47 (124 -> 171);
+    # manager gains 49 (134 -> 183); superadmin gains all 56
+    # (137 -> 193). Delete stays superadmin-only.
+    # 1.28.0 adds 7 ssh keys + 1 patch.view (193 -> 201): junior
+    # gains ssh.view + patch.view (35 -> 37); senior gains those
+    # plus the 5 ssh run-tier keys (171 -> 178); manager likewise
+    # (183 -> 190); superadmin gains all 8 (193 -> 201).
+    # ssh.delete stays superadmin-only.
+    # 1.29.0 adds 8 config drift keys (201 -> 209): junior gains
+    # config_drift.view (37 -> 38); senior gains those plus the 5 run-tier
+    # keys (178 -> 184); manager gains those plus config.approve
+    # (190 -> 197); superadmin gains all 8 (201 -> 209).
+    # config_drift.delete stays superadmin-only.
+    # 1.30.0 adds updates.manage (209 -> 210, superadmin-only) and
+    # catalogues masterscan.view as UNGRANTED (not in ALL_PERMISSIONS
+    # and in no BASE_ROLES set — Master Scan has not landed).
+    # junior/senior/manager unchanged (38/184/197); superadmin 209 -> 210.
+    assert len(BASE_ROLES["junior"]["permissions"]) == 39  # + traffic.view (1.30.5)
+    assert len(BASE_ROLES["senior"]["permissions"]) == 185  # + traffic.view (1.30.5)
+    assert len(BASE_ROLES["manager"]["permissions"]) == 198  # + traffic.view (1.30.5)
+    assert len(BASE_ROLES["superadmin"]["permissions"]) == 212
 
 
 # --- Layout validation (§2.1/§7.1) ------------------------------------------
@@ -278,7 +331,8 @@ def test_reset_returns_to_empty_and_keeps_custom_widgets(client, auth_headers):
     expected_hidden = sorted(w["key"] for w in WIDGETS)
     assert r.json()["dashboard_layout"] == {"hidden": expected_hidden,
                                             "sizes": {}, "labels": {},
-                                            "order": []}
+                                            "order": [], "display": {},
+                                            "text_size": {}}
     assert r.json()["dashboard_range"]["preset"] == "24h"
     r = client.get("/api/v1/dashboard/widgets", headers=auth_headers)
     assert len(r.json()["custom_widgets"]) == 1

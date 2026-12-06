@@ -52,4 +52,4 @@ def search_global(request: Request, q: str | None = Query(None),
         role = db.query(Role).filter(Role.id == user.role_id).first()
         is_superadmin = (canonical_role_name(role.name if role else None)
                          == "superadmin")
-    return run_search(db, perms, is_superadmin, query)
+    return run_search(db, perms, is_superadmin, query, user=user)

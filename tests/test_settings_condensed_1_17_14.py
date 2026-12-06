@@ -91,9 +91,17 @@ def test_engine_rows_keep_deep_link_anchors():
 def test_engine_rows_default_collapsed():
     """Brief §11: a user who keeps all engines expanded today sees
     12 collapsed rows instead — a row is collapsed unless the stored
-    state explicitly says false."""
+    state explicitly says false.
+    1.25.0: the default lives in the shared useCollapseAll hook
+    (defaultCollapsed for engine-* ids) and isEngineCollapsed
+    delegates to the hook's effective state — the old
+    `collapsedSections[id] !== false` expression is gone, and with
+    it the first-click no-op (toggling a never-touched row stored
+    `true` and the row stayed shut)."""
     src = SETTINGS_TSX.read_text(encoding="utf-8")
-    assert "collapsedSections[id] !== false" in src
+    assert "defaultCollapsed: (id) => id.startsWith('engine-')" in src
+    assert "return isCollapsed(id)" in src
+    assert "collapsedSections[id] !== false" not in src
 
 
 def test_engine_filter_never_changes_collapse_state():
@@ -139,26 +147,52 @@ def test_notification_rules_are_a_table():
     assert 'scope="col"' in src
 
 
-def test_no_new_rbac_keys_and_no_migration():
-    """Frontend-only: the RBAC catalogue stays at 128 keys and
-    Alembic stays at 0035 (the 1.17.12 count). The version pin tracks
-    the CURRENT version (1.17.17 now) — the file name keeps the build
-    that introduced the feature."""
+def test_rbac_catalogue_210_after_config_drift():
+    """1.18.0 adds migration 0036 + 9 syslog ingest keys (128 ->
+    137); 1.27.0 adds migration 0038 + 56 Deep Discovery keys
+    (137 -> 193); 1.28.0 adds migration 0039 + 7 ssh keys
+    (193 -> 200) and the parallel matching-engine build adds
+    patch.view (200 -> 201). 1.29.0 adds migration 0041 + 8 config
+    drift keys (201 -> 209). 1.30.0 adds migration 0042 + the
+    updates.manage key (209 -> 210) and catalogues masterscan.view
+    as UNGRANTED (not in ALL_PERMISSIONS — see permissions.py,
+    1.30.0 audit G11). 1.30.1 adds migrations 0043 (D3+D5) + 0044
+    (D4) with RBAC unchanged at 210. 1.30.2 adds no migration and
+    no RBAC change (deploy fixes only). 1.30.3 adds migration 0045
+    (Default executive backfill) with RBAC unchanged at 210. 1.30.4
+    adds the help-guides feature with RBAC unchanged at 210.
+    1.30.5 is the /help 390px overflow fix, no migration and no
+    RBAC change. 1.30.6 adds migration 0047 (traffic RBAC backfill
+    for the 1.30.5 defect — the keys were already catalogued, so
+    RBAC is unchanged at 212 grantable). 1.30.7 adds no migration
+    and no RBAC change (Celery routing fix only: the traffic
+    aggregator + discovery poller routed to `notifications`). 1.30.8
+    adds no migration and no RBAC change (Applications/Domains tab
+    crash fix + aggregator time-limit tuning). 1.30.9 adds no
+    migration and no RBAC change (backend memory fix: compact IOC
+    cache, chunked aggregators, Celery-dispatched manual
+    aggregates, streaming import, superadmin diagnostics endpoint;
+    RBAC stays at 212 grantable). The
+    version pin tracks
+    the CURRENT version (1.30.9 now) — the file name keeps the
+    build that introduced the feature."""
     from backend.app.permissions import ALL_PERMISSIONS
     from backend.app.version import get_app_version
 
-    assert get_app_version() == "1.17.17"
-    assert len(ALL_PERMISSIONS) == 128
+    assert get_app_version() == "1.30.9"
+    assert len(ALL_PERMISSIONS) == 212
     assert "inventory.customise" in ALL_PERMISSIONS
-    assert "patch.view" not in ALL_PERMISSIONS
+    assert "patch.view" in ALL_PERMISSIONS
+    assert "config_drift.view" in ALL_PERMISSIONS
+    assert "config.approve" in ALL_PERMISSIONS
 
 
 def test_version_is_current():
     from backend.app.version import get_app_version
 
-    assert get_app_version() == "1.17.17"
+    assert get_app_version() == "1.30.9"
     version_file = ROOT / "VERSION"
-    assert version_file.read_text(encoding="utf-8").strip() == "1.17.17"
+    assert version_file.read_text(encoding="utf-8").strip() == "1.30.9"
 
 
 # ----------------------------------------------------------------------
@@ -220,10 +254,26 @@ def test_mobile_overflow_min_widths():
     assert "grid gap-4 sm:grid-cols-2 [&>*]:min-w-0" in settings
 
 
-def test_totp_packs_beside_syslog():
-    """TOTP sits directly after Syslog in the JSX so the two-column
-    grid pairs them (one half-empty row saved, ~336px). It was
-    after ARP sources."""
+def test_totp_merged_card_below_grid():
+    """1.25.0 (settings-ux-brief.md D1): TOTP is ONE card with two
+    labelled halves — the roles policy ("Who has to use it", saved
+    via saveSection('totp')) and the signed-in user's own setup
+    (TotpSection bare). It sits outside the form (half of it is
+    per-user, not a system setting) and below the grid, full width;
+    the old roles-only card that packed beside Syslog is gone, and
+    the card reuses collapse id 'totp' so a stored preference for
+    the old card carries over."""
     settings = (ROOT / "frontend/src/pages/Settings.tsx").read_text(encoding="utf-8")
-    assert settings.index("Two-factor authentication (roles)") < settings.index('title="ARP sources"')
-    assert "1.17.14: TOTP sits here" in settings
+    assert 'id="section-totp"' in settings
+    assert "<h2 className=\"text-base font-semibold\">Two-factor authentication</h2>" in settings
+    assert "<TotpSection bare />" in settings
+    assert "Who has to use it" in settings
+    assert "Your own setup" in settings
+    assert "1.25.0 (D1)" in settings
+    # Outside the form: the form closes before the card opens.
+    assert settings.index("</form>") < settings.index('id="section-totp"')
+    # The old roles-only card title is gone.
+    assert "Two-factor authentication (roles)" not in settings
+    # Collapse id 'totp' reused, in the collapse-all lists.
+    assert "toggleSection('totp')" in settings
+    assert "matchesSection('totp')" in settings

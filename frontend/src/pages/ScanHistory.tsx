@@ -2,13 +2,15 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { api, asArray, buildQuery, getErrorMessage } from '../api/client'
 import { BULK_MAX, bulkDeleteByIds, fetchAllMatching, skippedCount } from '../api/bulk'
-import type { AssetClass, Scan, TagInfo } from '../api/types'
+import type { AppUser, AssetClass, Scan, TagInfo } from '../api/types'
 import { Badge, Button, Card, EmptyState, ErrorBox, Skeleton, formatDateTime, formatDuration, statusColor, useToast } from '../components/ui'
 import { ConfirmDialog } from '../components/ConfirmDialog'
+import DateRangePicker from '../components/DateRangePicker'
 import { LifecycleBar } from '../components/LifecycleBar'
 import { PermissionNote } from '../components/Access'
 import { usePermissions } from '../context/AuthContext'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
 
 const PAGE_SIZE = 25
 /** Server-side search + pagination: GET /scans?search=&status=&skip=&limit=.
@@ -32,6 +34,14 @@ export default function ScanHistory() {
   const [tagFilter, setTagFilter] = useState('')
   const [assetClasses, setAssetClasses] = useState<AssetClass[]>([])
   const [allTags, setAllTags] = useState<TagInfo[]>([])
+  // 1.21.0 per-user visibility: superadmins can narrow the list to
+  // one owner's scans ('' = all owners, 'mine' = my own scans).
+  const [ownerFilter, setOwnerFilter] = useState('')
+  // 1.22.0: date filter on Scan.created_at ("Scans started in this
+  // range") — page state, not URL.
+  const [dateFrom, setDateFrom] = useState<string | undefined>(undefined)
+  const [dateTo, setDateTo] = useState<string | undefined>(undefined)
+  const [ownerUsers, setOwnerUsers] = useState<AppUser[]>([])
   const [page, setPage] = useState(1)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
@@ -79,7 +89,7 @@ export default function ScanHistory() {
     setLoading(true)
     setError('')
     api
-      .get(`/scans${buildQuery({ search: search.trim() || undefined, status: status || undefined, asset_class: assetClass || undefined, tag: tagFilter || undefined, archived: tab === 'archived' ? true : undefined, skip: (page - 1) * PAGE_SIZE, limit: FETCH_LIMIT })}`)
+      .get(`/scans${buildQuery({ search: search.trim() || undefined, status: status || undefined, asset_class: assetClass || undefined, tag: tagFilter || undefined, owner: ownerFilter || undefined, archived: tab === 'archived' ? true : undefined, from: dateFrom || undefined, to: dateTo || undefined, skip: (page - 1) * PAGE_SIZE, limit: FETCH_LIMIT })}`)
       .then((d) => {
         const rows = asArray<Scan>(d)
         setHasNext(rows.length > PAGE_SIZE)
@@ -91,11 +101,11 @@ export default function ScanHistory() {
     // does not send the header — the tabs then show without counts).
     for (const archived of [false, true]) {
       api
-        .getPage<Scan>(`/scans${buildQuery({ search: search.trim() || undefined, status: status || undefined, asset_class: assetClass || undefined, tag: tagFilter || undefined, archived: archived ? true : undefined, limit: 1 })}`)
+        .getPage<Scan>(`/scans${buildQuery({ search: search.trim() || undefined, status: status || undefined, asset_class: assetClass || undefined, tag: tagFilter || undefined, owner: ownerFilter || undefined, archived: archived ? true : undefined, from: dateFrom || undefined, to: dateTo || undefined, limit: 1 })}`)
         .then(({ total }) => setCounts((prev) => ({ ...prev, [archived ? 'archived' : 'active']: total })))
         .catch(() => undefined)
     }
-  }, [status, search, page, tab, assetClass, tagFilter])
+  }, [status, search, page, tab, assetClass, tagFilter, ownerFilter, dateFrom, dateTo])
 
   useEffect(() => {
     load()
@@ -107,10 +117,18 @@ export default function ScanHistory() {
     api.getTags().then(setAllTags).catch(() => undefined)
   }, [])
 
+  // 1.21.0: the owner filter's user list (superadmins only — the
+  // backend only honours `owner` for superadmins).
+  useEffect(() => {
+    if (roleName === 'superadmin') {
+      api.get('/users?limit=500').then((d) => setOwnerUsers(asArray<AppUser>(d))).catch(() => undefined)
+    }
+  }, [roleName])
+
   // Reset to page 1 whenever the filter changes.
   useEffect(() => {
     setPage(1)
-  }, [status, search, assetClass, tagFilter])
+  }, [status, search, assetClass, tagFilter, ownerFilter, dateFrom, dateTo])
 
   // A new filter/tab invalidates the selection (the rows it referred
   // to may no longer match). A page change clears a page-scoped
@@ -118,7 +136,7 @@ export default function ScanHistory() {
   useEffect(() => {
     setSelectedIds(new Set())
     setAllMatchingSelected(false)
-  }, [status, search, tab, assetClass, tagFilter])
+  }, [status, search, tab, assetClass, tagFilter, ownerFilter, dateFrom, dateTo])
 
   useEffect(() => {
     if (!allMatchingRef.current) setSelectedIds(new Set())
@@ -318,13 +336,13 @@ export default function ScanHistory() {
       <PageHeader
         title="Scan History"
         sub="All scans, past and present"
-        actions={
+        actions={<><HelpGuideLink guideId="scan-history" />{
           canCreateScan ? (
             <Link to="/scans/new">
               <Button>New Scan</Button>
             </Link>
           ) : undefined
-        }
+        }</>}
       />
       {(!canRestart || !canArchive || !canDelete || !canPurge) && (
         <div className="mb-4 space-y-1">
@@ -379,6 +397,23 @@ export default function ScanHistory() {
             <option key={t.id} value={t.name}>{t.name} ({t.device_count})</option>
           ))}
         </select>
+        {/* 1.21.0: superadmins can narrow to one owner's scans. */}
+        {isSuperadmin && (
+          <select aria-label="Filter by owner" className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-600 dark:bg-slate-800" value={ownerFilter} onChange={(e) => setOwnerFilter(e.target.value)}>
+            <option value="">All owners</option>
+            <option value="mine">Mine</option>
+            {ownerUsers.map((u) => (
+              <option key={String(u.id)} value={String(u.id)}>{u.username}</option>
+            ))}
+          </select>
+        )}
+        {/* 1.22.0: date filter — scans started in this range. */}
+        <DateRangePicker
+          label="Scans started in this range"
+          from={dateFrom ?? null}
+          to={dateTo ?? null}
+          onChange={({ from: f, to: t }) => { setDateFrom(f); setDateTo(t) }}
+        />
         <Button variant="secondary" onClick={load}>Refresh</Button>
       </div>
       {canPurge && (
@@ -464,6 +499,7 @@ export default function ScanHistory() {
                   <th className="px-4 py-3">Ports</th>
                   <th className="px-4 py-3">Elapsed</th>
                   <th className="px-4 py-3">Started</th>
+                  <th className="px-4 py-3">Owner</th>
                   <th className="px-4 py-3">Actions</th>
                 </tr>
               </thead>
@@ -484,6 +520,7 @@ export default function ScanHistory() {
                     <td className="px-4 py-3 tabular-nums">{s.ports_found ?? '—'}</td>
                     <td className="px-4 py-3">{formatDuration(s.elapsed_seconds)}</td>
                     <td className="px-4 py-3 text-xs text-slate-500">{formatDateTime(s.started_at || s.created_at)}</td>
+                    <td className="px-4 py-3 text-xs">{s.owner_username ?? '—'}</td>
                     <td className="px-4 py-3">
                       <div className="flex flex-wrap gap-1">
                         {canRestart && (

@@ -89,7 +89,91 @@ ENGINE_SPECS: dict[str, dict] = {
         "binary": "snmpwalk",
         "run_table": "snmp_runs", "result_table": "snmp_results",
         "group": "SNMP",
-        "note": "Reads device details with SNMP. Community strings are never stored in plain text and never logged.",
+        "note": "Reads device details with SNMP. Community strings are never stored in plain text and never logged. 1.27.0 Deep Discovery extends this engine in place with full MIB-group walks (interfaces, routes, ARP, bridge/FDB, VLANs, STP, LACP, PoE, ENTITY, HOST-RESOURCES, OSPF/BGP, LLDP/CDP MIBs), SNMPv3 USM and a trap listener — same engine, same tables, same nav.",
+    },
+    # 1.27.0 Deep Discovery (brief Rev. 4): six new table engines, one
+    # listener, one service. All under the "Discovery" nav group.
+    "neighbours": {
+        "label": "CDP / LLDP neighbours", "version": "1.27.0",
+        "kind": "table", "target_kind": "targets",
+        "target_label": "Seed IPs / ranges / CIDR",
+        "binary": "pysnmp",
+        "run_table": "neighbour_runs", "result_table": "neighbour_results",
+        "group": "Discovery — Neighbours",
+        "note": "Neighbour advertisements via SNMP MIBs (primary) and raw frame capture (needs the host capture helper — without it, neighbours come from SNMP only). A CDP/LLDP advertisement is a CONFIRMED link in topology.",
+    },
+    "wmi": {
+        "label": "Windows inventory (WMI)", "version": "1.27.0",
+        "kind": "table", "target_kind": "host",
+        "target_label": "Target host (IP or hostname)",
+        "binary": "pywinrm / impacket",
+        "run_table": "wmi_runs", "result_table": "wmi_results",
+        "group": "Discovery — WMI",
+        "note": "Windows inventory over WinRM/CIM first, WMI/DCOM fallback, PowerShell remoting last resort. Read-only. Needs a Windows account from the vault — a host that answers no transport says so plainly.",
+    },
+    # 1.28.0 authenticated deep scan (brief §3.1): the Linux
+    # equivalent of WMI — packages, services, SSH server config and
+    # listening services over paramiko, password auth only.
+    "ssh": {
+        "label": "Linux inventory (SSH)", "version": "1.28.0",
+        "kind": "table", "target_kind": "host",
+        "target_label": "Target host (IP or hostname)",
+        "binary": "paramiko",
+        "run_table": "ssh_runs", "result_table": "ssh_results",
+        "group": "Discovery — SSH",
+        "note": "Linux inventory over SSH. Read-only. Needs an SSH credential from the vault — password only in v1 (Q5). A host that answers no SSH says so plainly; an unknown host key is recorded and the host refused until the key is accepted once.",
+    },
+    "sweep": {
+        "label": "LAN sweep", "version": "1.27.0",
+        "kind": "table", "target_kind": "targets",
+        "target_label": "IPs / ranges / CIDR",
+        "binary": "icmp / snmp",
+        "run_table": "sweep_runs", "result_table": "sweep_results",
+        "group": "Discovery — Sweep",
+        "note": "Fast census: who is alive, what answers, what names resolve, which DHCP leases exist. ARP data comes from SNMP table polling (a direct ARP sweep is not visible from this container) — every ARP row is labelled with its source.",
+    },
+    "zeroconf": {
+        "label": "mDNS / Bonjour + SSDP", "version": "1.27.0",
+        "kind": "table", "target_kind": "targets",
+        "target_label": "Listen segment (CIDR)",
+        "binary": "scapy (host helper)",
+        "run_table": "zeroconf_runs", "result_table": "zeroconf_results",
+        "group": "Discovery — mDNS / SSDP",
+        "note": "Advertised services and devices that never answer a scan. Multicast does not reach this container — without the host capture helper this reports 'not visible from this container' and offers no results, never an empty network.",
+    },
+    "banner": {
+        "label": "SSH / HTTP banner", "version": "1.27.0",
+        "kind": "table", "target_kind": "host",
+        "target_label": "Target host (IP or hostname)",
+        "binary": "paramiko",
+        "run_table": "banner_runs", "result_table": "banner_results",
+        "group": "Discovery — Banner",
+        "note": "Fingerprinting without logging in: SSH banner + host-key fingerprint, HTTP title/server/favicon hash. No login is ever attempted here.",
+    },
+    "flow": {
+        "label": "NetFlow / sFlow / IPFIX listener", "version": "1.27.0",
+        "kind": "listener", "target_kind": "none",
+        "target_label": "Listener — exporters point at MosNIC",
+        "binary": "udp-listener",
+        "group": "Discovery — Flow",
+        "note": "Flow records enrich topology as OBSERVED traffic — they never replace SNMP/CDP/LLDP truth and never create a device. Point exporters at this host (NetFlow 2055, sFlow 6343, IPFIX 4739). Bounded ring: oldest records drop first.",
+    },
+    "firewall": {
+        "label": "Firewall Discovery (OPNsense)", "version": "1.27.0",
+        "kind": "table", "target_kind": "host",
+        "target_label": "Target host (IP or hostname)",
+        "binary": "opnsense-api",
+        "run_table": "firewall_runs", "result_table": "firewall_results",
+        "group": "Discovery — Firewall",
+        "note": "Fingerprints OPNsense firewalls and pulls rules/NAT/objects/VPN read-only via API, then SNMP, then SSH. Read-only in v1 — MosNIC never pushes, edits, deletes or reorders a rule. Rule/NAT/VPN detail is senior/manager/superadmin only.",
+    },
+    "correlation": {
+        "label": "Correlation Engine", "version": "1.27.0",
+        "kind": "service", "target_kind": "none",
+        "target_label": "No target — runs on every ingest + on demand",
+        "binary": "correlation",
+        "group": "Discovery — Correlation",
+        "note": "Merges every engine's evidence into one device record, cross-checks IP/MAC/hostname/neighbour, and opens conflicts for review. Also runs standalone like Netdisco. Auto-resolve is OFF in v1 — every conflict waits for a human.",
     },
     "masscan": {
         "label": "Masscan", "version": "1.3.2",
@@ -134,6 +218,42 @@ ENGINE_SPECS: dict[str, dict] = {
         "group": "OSINT — subfinder",
         "note": "Passive subdomain discovery from 40+ public sources — it never sends a packet to the target domain itself. Keyless sources work out of the box; keyed sources need keys in the credentials section first.",
     },
+    # 1.18.0: syslog ingest — the INBOUND log collector (devices send
+    # logs TO MosNIC). kind "ingest" is deliberately neither "scan"
+    # nor "table": it has no runs/results tables, so _running_count
+    # and TABLE_ENGINES skip it, while GET /engines still lists it
+    # (the nav's disabledWhenOff: 'syslog_ingest' reads that endpoint)
+    # and its nine RBAC keys already match the engine pattern
+    # (view/run/cancel/import/export/archive/delete + manage/review).
+    # Its settings live in settings.DEFAULT_SETTINGS, not
+    # ENGINE_SETTINGS — the per-source thresholds and owned networks
+    # are not engine defaults.
+    "syslog_ingest": {
+        "label": "Syslog ingest", "version": "1.18.0",
+        "kind": "ingest", "target_kind": "none",
+        "target_label": "Log sources (your own devices)",
+        "binary": "rsyslog",
+        "group": "Logs — Syslog ingest",
+        "note": "Collects syslog from your own devices (OPNsense, Suricata, Unbound, AegisFW or anything that speaks syslog) into per-minute rollups — raw lines are never kept past 24 hours. Owned networks decide what counts as yours.",
+    },
+    # 1.29.0: config drift — the nightly config-collection service.
+    # kind "ingest" is deliberately neither "scan" nor "table": it
+    # has no runs/results tables in ENGINE_SPECS, so _running_count
+    # and TABLE_ENGINES skip it, while GET /engines still lists it
+    # (the nav's disabledWhenOff: 'config_drift' reads that endpoint)
+    # — the syslog_ingest precedent (1.18.0). The drift run is
+    # nightly + per-device, not a target-scoped scan, so the factory's
+    # target_kind model does not fit; drift has its own router
+    # (api/v1/config_drift.py) with an engine-shaped UI. The user
+    # must not be able to tell the difference (brief Rev. 2 point 6).
+    "config_drift": {
+        "label": "Config drift", "version": "1.29.1",
+        "kind": "ingest", "target_kind": "none",
+        "target_label": "Devices (your own network gear)",
+        "binary": "netmiko / httpx (phase 2 collectors)",
+        "group": "Discovery — Config drift",
+        "note": "Nightly config collection from network gear (switches, firewalls, routers, wireless controllers, cloud network config) — compares each device's config with its approved baseline and opens a drift finding when it changed. Read-only only (Mo's Q15 answer, 2026-12-04): no restore in v1 — download a stored copy and push it by hand if ever needed.",
+    },
 }
 
 TABLE_ENGINES = [s for s, spec in ENGINE_SPECS.items() if spec["kind"] == "table"]
@@ -160,6 +280,27 @@ def all_engine_keys() -> list[str]:
 
 # Settings keys per engine (defaults live in settings.DEFAULT_SETTINGS).
 # `*_enabled` defaults OFF for every engine.
+ENGINE_ENABLED_KEY: dict[str, str] = {
+    # 1.30.5 NetFlow (netflow-brief.md §6.2, Rev. 2): ONE toggle owns
+    # both the listener and the aggregation, and it is
+    # traffic_enabled — NOT flow_enabled. Every live reader of an
+    # engine's enabled state must go through engine_enabled_key()
+    # below, so the flow engine can never be read from the dormant
+    # flow_enabled row (migration 0046 keeps that row only as
+    # history). Without this, GET /engines and the Deep Discovery
+    # dashboard-tab row would grey the flow engine out (or in) on a
+    # value nothing else honours.
+    "flow": "traffic_enabled",
+}
+
+
+def engine_enabled_key(slug: str) -> str:
+    """The settings key that says whether engine `slug` is on.
+    Normally `<slug>_enabled`; see ENGINE_ENABLED_KEY for the
+    exceptions (currently only "flow" -> "traffic_enabled")."""
+    return ENGINE_ENABLED_KEY.get(slug, f"{slug}_enabled")
+
+
 ENGINE_SETTINGS: dict[str, dict[str, str]] = {
     "harvester": {
         "harvester_enabled": "false",
@@ -209,6 +350,105 @@ ENGINE_SETTINGS: dict[str, dict[str, str]] = {
         "snmp_timeout_seconds": "5",
         "snmp_retries": "1",
         "snmp_communities": "",
+        # 1.27.0 Deep Discovery: MIB groups (all on), v3 default user
+        # (vault ref), trap listener, poll interval.
+        "snmp_mib_groups": "system,interfaces,ip,arp,bridge,vlan,stp,lacp,poe,lldp-cdp,ospf-bgp,host-resources,wireless",
+        "snmp_v3_default_user": "",
+        "snmp_trap_listener": "false",
+        "snmp_trap_port": "162",
+        "snmp_poll_minutes": "5",
+    },
+    # 1.27.0 Deep Discovery settings (code default false for every
+    # *_enabled — toggles are switched ON live at deploy verification,
+    # the 1.10.0 pattern).
+    "neighbours": {
+        "neighbours_enabled": "false",
+        "neighbours_cdp": "true",
+        "neighbours_lldp": "true",
+        "neighbours_capture_helper": "false",
+        "neighbours_max_hops": "3",
+        "neighbours_max_hosts": "256",
+    },
+    "wmi": {
+        "wmi_enabled": "false",
+        "wmi_domain": "",
+        "wmi_username": "",
+        "wmi_transport_preference": "winrm,dcim,psremoting",
+        "wmi_timeout_seconds": "20",
+    },
+    # 1.28.0 SSH collector (brief §3.1/§3.6): connect 10 s,
+    # per-command 30 s. No password lives in settings — the SSH
+    # credential is a vault row (kind ssh_password). 1.30.1 D3: the
+    # ssh_accepted_host_keys store was deleted (Mo 2026-12-05) — the
+    # collector ignores host checks per the §0.5 override and never
+    # read it; each run records the presented fingerprint instead.
+    "ssh": {
+        "ssh_enabled": "false",
+        "ssh_connect_timeout_seconds": "10",
+        "ssh_command_timeout_seconds": "30",
+    },
+    "sweep": {
+        "sweep_enabled": "false",
+        "sweep_arp": "true",
+        "sweep_icmp": "true",
+        "sweep_dns": "true",
+        "sweep_netbios": "true",
+        "sweep_dhcp": "true",
+        "sweep_seeds": "",
+        "sweep_exclusions": "",
+        "sweep_max_hosts": "1024",
+    },
+    "zeroconf": {
+        "zeroconf_enabled": "false",
+        "zeroconf_listen_seconds": "30",
+    },
+    "banner": {
+        "banner_enabled": "false",
+        "banner_ssh_ports": "22",
+        "banner_http_ports": "80,443,8080,8443",
+    },
+    # 1.30.5 NetFlow traffic analysis (netflow-brief.md §6.2, Rev. 2):
+    # ONE toggle owns both the listener and the aggregation.
+    # traffic_enabled is it; flow_enabled / flow_retention_days /
+    # flow_max_rows are dormant history after migration 0046 (which
+    # copies their live values onto traffic_enabled /
+    # traffic_raw_retention_hours / traffic_raw_cap_rows). The Flow
+    # section keeps only the listener ports. traffic_collector_port
+    # is deliberately NOT a setting — flow_ports already owns the
+    # ports (2055/6343/4739); a second port setting would be the
+    # same silent-duplicate trap as the second toggle.
+    # traffic_raw_* defaults map onto the live ring exactly (7 days
+    # / 1,000,000 rows), they do not replace it — brief §3.3.
+    "flow": {
+        "flow_ports": "2055,6343,4739",
+    },
+    "traffic": {
+        "traffic_enabled": "false",
+        "traffic_5m_retention_days": "90",
+        "traffic_hourly_retention_days": "365",
+        "traffic_raw_retention_hours": "168",
+        "traffic_raw_cap_rows": "1000000",
+        "traffic_ioc_matching": "true",
+    },
+    "correlation": {
+        "correlation_enabled": "false",
+        # Rev. 3: auto-resolve is OFF entirely in v1 — keep the
+        # per-type flag defaulting OFF, do not delete the mechanism.
+        "correlation_auto_resolve_dhcp_churn": "false",
+        "correlation_disappeared_polls": "3",
+        "correlation_run_on_ingest": "true",
+    },
+    "firewall": {
+        "firewall_enabled": "false",
+        "firewall_vendor": "opnsense",
+        "firewall_collection": "api,snmp,ssh",
+        "firewall_unused_days": "30",
+        "firewall_poll_minutes": "60",
+    },
+    "discovery_poll": {
+        "discovery_poll_enabled": "false",
+        "discovery_poll_interval_minutes": "5",
+        "discovery_poll_targets": "",
     },
     "zmap": {
         "zmap_enabled": "false",
@@ -245,6 +485,21 @@ ENGINE_SETTINGS: dict[str, dict[str, str]] = {
         "subfinder_sources": "",
         # 0 = no timeout (the 1.10.1 rule).
         "subfinder_timeout_seconds": "0",
+    },
+    # 1.29.0 Config drift (brief §8.3, Rev. 4 point 4): the kill-switch
+    # defaults ON (unlike every other engine — the brief decides it),
+    # nightly at 03:30, retention 90 days flat (Mo's Q7 answer).
+    # Changing the hour/minute needs a scheduler restart (the
+    # VULN_UPDATE_HOUR precedent); the Settings page says so. These
+    # keys flow into settings.DEFAULT_SETTINGS via the merge in
+    # settings.py (line ~388) AND are listed there literally too, so
+    # a future merge change can never 400 a drift save (the 1.28.0
+    # Bug 2 lesson, now a hard rule).
+    "config_drift": {
+        "config_drift_enabled": "true",
+        "config_drift_hour": "3",
+        "config_drift_minute": "30",
+        "config_drift_retention_days": "90",
     },
 }
 

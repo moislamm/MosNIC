@@ -283,3 +283,65 @@ def add_engine_hosts_to_inventory(db: Session, pairs: list[tuple[str, str | None
             count += 1
     db.commit()
     return count
+
+
+# 1.18.0 syslog ingest: source IP -> dst port/action flow graph.
+KIND_COLORS["syslog_source"] = "#7c3aed"
+KIND_RADIUS["syslog_source"] = 18
+
+
+def build_syslog_graph(db: Session, *, hours: int = 24) -> dict:
+    """Flow graph from minute rollups (§11): source IP -> dst port /
+    dst IP nodes, honest edges only (a rollup row is an edge). The
+    200-node render cap applies — the backend returns total_nodes /
+    total_edges and truncated so the UI banner is driven by the API,
+    not guessed."""
+    from datetime import datetime, timedelta
+
+    from sqlalchemy import func
+
+    from backend.app.models import SyslogMinuteRollup
+
+    now = datetime.utcnow()
+    since = now - timedelta(hours=hours)
+    rows = db.query(
+        SyslogMinuteRollup.src_ip, SyslogMinuteRollup.dst_ip,
+        SyslogMinuteRollup.dst_port, SyslogMinuteRollup.action,
+        SyslogMinuteRollup.protocol, SyslogMinuteRollup.ownership,
+        func.sum(SyslogMinuteRollup.count).label("total"),
+    ).filter(SyslogMinuteRollup.minute >= since).group_by(
+        SyslogMinuteRollup.src_ip, SyslogMinuteRollup.dst_ip,
+        SyslogMinuteRollup.dst_port, SyslogMinuteRollup.action,
+        SyslogMinuteRollup.protocol,
+        SyslogMinuteRollup.ownership).order_by(
+        func.sum(SyslogMinuteRollup.count).desc()).limit(500).all()
+    nodes: list[dict] = []
+    edges: list[dict] = []
+    seen: set[str] = set()
+
+    def add(node: dict) -> None:
+        if node["id"] not in seen:
+            seen.add(node["id"])
+            nodes.append(node)
+
+    for src_ip, dst_ip, dst_port, action, protocol, ownership, total in rows:
+        add(_node("ip", src_ip, sublabel=ownership))
+        if dst_port is not None:
+            port_id = f"port:{dst_port}"
+            add(_node("port", str(dst_port),
+                      sublabel=f"{protocol or ''} {action or ''}".strip()))
+            edges.append(_edge(f"ip:{src_ip}", port_id, "talks_to",
+                               f"{int(total or 0)} msgs"
+                               + (f" ({action})" if action else "")))
+        if dst_ip:
+            add(_node("ip", dst_ip))
+            edges.append(_edge(f"ip:{src_ip}", f"ip:{dst_ip}", "talks_to",
+                               f"{int(total or 0)} msgs"))
+    total_nodes = len(nodes)
+    total_edges = len(edges)
+    truncated = total_nodes > GRAPH_LIMIT
+    if truncated:
+        nodes = nodes[:GRAPH_LIMIT]
+    return {"nodes": nodes, "edges": edges, "total_nodes": total_nodes,
+            "total_edges": total_edges, "truncated": truncated,
+            "hours": hours}

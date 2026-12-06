@@ -41,7 +41,11 @@ from ...services.bulk import (
     BULK_MAX, describe_filter, describe_ids,
     require_superadmin, resolve_bulk_action,
 )
+from ...services.dashboard_widgets import parse_range_params
 from ...services.engine_graph import create_nmap_scan_for_ips
+from ...services.owner_scope import (apply_owner_param, apply_owner_scope,
+                                     owner_display, owner_usernames,
+                                     require_visible)
 from ...services.scope import (
     TargetValidationError, enforce, expand_targets, validate_preview,
 )
@@ -56,7 +60,7 @@ from ._engine_factory import (
 MAX_IMPORT_BYTES = 10 * 1024 * 1024
 
 
-def _scan_out(scan: Scan) -> dict:
+def _scan_out(scan: Scan, owner_username: str | None = None) -> dict:
     return {
         "id": str(scan.id), "scan_type": scan.scan_type,
         "targets": scan.targets or [], "ports": scan.ports,
@@ -72,12 +76,21 @@ def _scan_out(scan: Scan) -> dict:
         "error": scan.error, "raw_output_path": scan.raw_output_path,
         "masscan_rate": scan.masscan_rate, "masscan_banners": scan.masscan_banners,
         "created_by": str(scan.created_by) if scan.created_by else None,
+        # Per-user visibility (1.21.0): the owner's display name
+        # ("—" for NULL, "deleted user" where the id no longer resolves).
+        "owner_username": owner_username,
         "started_at": scan.start_time.isoformat() if scan.start_time else None,
         "ended_at": scan.end_time.isoformat() if scan.end_time else None,
         "elapsed_seconds": scan.elapsed_seconds,
         "created_at": scan.created_at.isoformat() if scan.created_at else None,
         "archived": scan.archived,
     }
+
+
+def _scan_out_for(db: Session, scan: Scan) -> dict:
+    """_scan_out with the owner name resolved (one lookup)."""
+    names = owner_usernames(db, [scan.created_by])
+    return _scan_out(scan, owner_display(names, scan.created_by))
 
 
 def _enqueue_scan_engine(slug: str, scan_id: uuid.UUID, db: Session) -> str | None:
@@ -119,17 +132,32 @@ def _unlink_scan_engine_rows(db: Session, scan_id: uuid.UUID) -> None:
 
 # Bulk delete by filter (1.10.1, same A1 pattern as scans): the
 # filter keys are the list endpoint's params (minus skip/limit).
-_SCAN_ENGINE_FILTER_KEYS = {"status", "search", "archived"}
+# 1.22.0: from/to narrow the bulk set to runs started in range.
+_SCAN_ENGINE_FILTER_KEYS = {"status", "search", "archived", "from", "to"}
 
 
-def _filter_scan_runs_query(db: Session, slug: str, filt: dict):
+def _filter_scan_runs_query(db: Session, slug: str, filt: dict, user=None):
     """Apply a bulk filter dict to a scan-engine runs query, scoped
-    to this engine's scan_type. Archived defaults to False."""
+    to this engine's scan_type. Archived defaults to False.
+    Owner-scoped (1.21.0) — a no-op for the superadmin-only bulk
+    delete today, but the scope is applied here so the rule holds
+    if the gate ever changes. Date-scoped (1.22.0): from/to filter
+    Scan.created_at, exactly as the list endpoint does."""
     from sqlalchemy import String, cast, or_
     archived = filt.get("archived", False)
     if not isinstance(archived, bool):
         raise HTTPException(status_code=400, detail="filter.archived must be true or false")
+    try:
+        range_from, range_to = parse_range_params(filt.get("from"), filt.get("to"))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     q = db.query(Scan).filter(Scan.scan_type == slug, Scan.archived == archived)
+    if user is not None:
+        q = apply_owner_scope(q, Scan, db, user)
+    if range_from is not None:
+        q = q.filter(Scan.created_at >= range_from)
+    if range_to is not None:
+        q = q.filter(Scan.created_at < range_to)
     if filt.get("status"):
         try:
             st = ScanStatus(filt["status"])
@@ -154,11 +182,12 @@ def make_scan_engine_router(slug: str) -> APIRouter:
     base = f"/{slug}-runs"
     task_name = "run_masscan" if slug == "masscan" else "run_zmap"
 
-    def _get(scan_id: uuid.UUID, db: Session) -> Scan:
+    def _get(scan_id: uuid.UUID, db: Session, user) -> Scan:
         scan = db.query(Scan).filter(Scan.id == scan_id,
                                       Scan.scan_type == slug).first()
-        if not scan:
-            raise HTTPException(status_code=404, detail=f"{label} run not found")
+        # 1.21.0: a run the user cannot see 404s with the same
+        # wording as a missing run — it does not confirm the run exists.
+        require_visible(db, scan, user, detail=f"{label} run not found")
         return scan
 
     @router.post(base, status_code=201)
@@ -231,7 +260,7 @@ def make_scan_engine_router(slug: str) -> APIRouter:
                               user=user,
                               ip_address=request.client.host if request.client else None)
         _enqueue_scan_engine(slug, scan.id, db)
-        return _scan_out(scan)
+        return _scan_out(scan, user.username)
 
     @router.post(f"{base}/validate", response_model=ScanValidateOut)
     def validate_run_targets(payload: ScanValidateIn,
@@ -287,15 +316,30 @@ def make_scan_engine_router(slug: str) -> APIRouter:
     @router.get(base)
     def list_runs(response: Response,
                   archived: bool = Query(False),
+                  owner: str | None = Query(None, description="Superadmin only: a user id, or 'mine' for the caller's own runs. Ignored for anyone else"),
+                  from_: str | None = Query(None, alias="from", description="Only runs started at or after this ISO 8601 UTC time"),
+                  to: str | None = Query(None, description="Only runs started before this ISO 8601 UTC time"),
                   skip: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=500),
                   db: Session = Depends(get_db),
                   user=Depends(require_permission(f"{slug}.view"))):
         _require_enabled(db, slug)
-        q = db.query(Scan).filter(Scan.scan_type == slug, Scan.archived == archived)
+        try:
+            range_from, range_to = parse_range_params(from_, to)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        q = apply_owner_scope(
+            db.query(Scan).filter(Scan.scan_type == slug, Scan.archived == archived),
+            Scan, db, user)
+        q = apply_owner_param(q, Scan, db, user, owner)
+        if range_from is not None:
+            q = q.filter(Scan.created_at >= range_from)
+        if range_to is not None:
+            q = q.filter(Scan.created_at < range_to)
         total = q.count()
         rows = q.order_by(Scan.created_at.desc()).offset(skip).limit(limit).all()
         response.headers["X-Total-Count"] = str(total)
-        return [_scan_out(r) for r in rows]
+        names = owner_usernames(db, [r.created_by for r in rows])
+        return [_scan_out(r, owner_display(names, r.created_by)) for r in rows]
 
     @router.post(f"{base}/bulk-delete")
     def bulk_delete_runs(payload: BulkActionIn, request: Request,
@@ -316,7 +360,7 @@ def make_scan_engine_router(slug: str) -> APIRouter:
         if mode == "noop":
             return {"deleted": 0, "ids": [], "skipped": []}
         if mode == "filter":
-            q = _filter_scan_runs_query(db, slug, filt)
+            q = _filter_scan_runs_query(db, slug, filt, user)
             total = q.count()
             if total > BULK_MAX:
                 raise HTTPException(
@@ -368,14 +412,14 @@ def make_scan_engine_router(slug: str) -> APIRouter:
     def get_run(scan_id: uuid.UUID, db: Session = Depends(get_db),
                 user=Depends(require_permission(f"{slug}.view"))):
         _require_enabled(db, slug)
-        return _scan_out(_get(scan_id, db))
+        return _scan_out_for(db, _get(scan_id, db, user))
 
     @router.post(f"{base}/{{scan_id}}/cancel")
     def cancel_run(scan_id: uuid.UUID, request: Request,
                    db: Session = Depends(get_db),
                    user=Depends(require_permission(f"{slug}.cancel"))):
         _require_enabled(db, slug)
-        scan = _get(scan_id, db)
+        scan = _get(scan_id, db, user)
         if scan.status in (ScanStatus.COMPLETED, ScanStatus.FAILED, ScanStatus.CANCELLED):
             raise HTTPException(status_code=400, detail=f"Scan already {scan.status.value}")
         if scan.celery_task_id:
@@ -397,7 +441,7 @@ def make_scan_engine_router(slug: str) -> APIRouter:
                     db: Session = Depends(get_db),
                     user=Depends(require_permission(f"{slug}.run"))):
         _require_enabled(db, slug)
-        scan = _get(scan_id, db)
+        scan = _get(scan_id, db, user)
         if scan.status == ScanStatus.RUNNING:
             raise HTTPException(status_code=400, detail="Scan is running")
         scan.status = ScanStatus.PENDING
@@ -409,33 +453,33 @@ def make_scan_engine_router(slug: str) -> APIRouter:
         scan.elapsed_seconds = None
         db.commit()
         _enqueue_scan_engine(slug, scan.id, db)
-        return _scan_out(scan)
+        return _scan_out_for(db, scan)
 
     @router.post(f"{base}/{{scan_id}}/archive")
     def archive_run(scan_id: uuid.UUID, request: Request,
                     db: Session = Depends(get_db),
                     user=Depends(require_permission(f"{slug}.archive"))):
-        scan = _get(scan_id, db)
+        scan = _get(scan_id, db, user)
         scan.archived = True
         scan.archived_at = datetime.utcnow()
         db.commit()
-        return _scan_out(scan)
+        return _scan_out_for(db, scan)
 
     @router.post(f"{base}/{{scan_id}}/restore")
     def restore_run(scan_id: uuid.UUID, request: Request,
                     db: Session = Depends(get_db),
                     user=Depends(require_permission(f"{slug}.archive"))):
-        scan = _get(scan_id, db)
+        scan = _get(scan_id, db, user)
         scan.archived = False
         scan.archived_at = None
         db.commit()
-        return _scan_out(scan)
+        return _scan_out_for(db, scan)
 
     @router.delete(f"{base}/{{scan_id}}")
     def delete_run(scan_id: uuid.UUID, request: Request,
                    db: Session = Depends(get_db),
                    user=Depends(require_permission(f"{slug}.delete"))):
-        scan = _get(scan_id, db)
+        scan = _get(scan_id, db, user)
         if scan.status in (ScanStatus.PENDING, ScanStatus.RUNNING):
             raise HTTPException(status_code=400,
                                 detail="Cancel the run first — running/pending runs cannot be deleted")
@@ -459,7 +503,7 @@ def make_scan_engine_router(slug: str) -> APIRouter:
                    db: Session = Depends(get_db),
                    user=Depends(require_permission(f"{slug}.export"))):
         _require_enabled(db, slug)
-        scan = _get(scan_id, db)
+        scan = _get(scan_id, db, user)
         if format == "json":
             if scan.masscan_output:
                 return Response(content=scan.masscan_output,
@@ -539,7 +583,7 @@ def make_scan_engine_router(slug: str) -> APIRouter:
         _upsert_results(db, scan, {"hosts": [{"ip": ip, "ports": ps} for ip, ps in hosts.items()]},
                         probed_ports=set(), close_ports=False, host_lost=False)
         db.commit()
-        return _scan_out(scan)
+        return _scan_out(scan, user.username)
 
     @router.get(f"{base}/{{scan_id}}/topology")
     def run_topology(scan_id: uuid.UUID,
@@ -549,7 +593,7 @@ def make_scan_engine_router(slug: str) -> APIRouter:
         ports THIS run found open. Same shape as GET /topology so
         ForceGraph is reused as-is."""
         _require_enabled(db, slug)
-        scan = _get(scan_id, db)
+        scan = _get(scan_id, db, user)
         from backend.app.models import Device, Port
         ports = _open_ports(db, scan)
         nodes: list[dict] = []
@@ -590,7 +634,7 @@ def make_scan_engine_router(slug: str) -> APIRouter:
         open ports; omitted scans the whole run (union of ports, with
         the honest note that it probes every host on the union)."""
         _require_enabled(db, slug)
-        scan = _get(scan_id, db)
+        scan = _get(scan_id, db, user)
         if not has_permission(user, "scans.create"):
             raise HTTPException(status_code=403, detail="Requires permission 'scans.create'")
         host = (payload or {}).get("host")

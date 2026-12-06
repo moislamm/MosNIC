@@ -1,77 +1,27 @@
 # MosNIC — .gitignore
-# Never commit secrets, real scan data, or personal information.
-
-# --- Secrets & local config (NEVER commit) -------------------------------
 .env
-.env.local
-.env.*.local
-!.env.example
-# Private audit file (staging copy only — must never be committed).
-AUDIT-PRIVATE.md
-
-# --- TLS certificates ----------------------------------------------------
-nginx/certs/
-
-# --- Backups, snapshots & release bundles --------------------------------
 backups/
-snapshots/
-releases/
-*.tar.gz
-*.sql.gz
-*.sql
-*.sqlite3
-*.db
-
-# --- Logs -----------------------------------------------------------------
 *.log
-logs/
-
-# --- Python ---------------------------------------------------------------
 __pycache__/
 *.py[cod]
-*$py.class
+.pytest_cache/
+node_modules/
+dist/
 .venv/
 venv/
-env/
-.pytest_cache/
-.coverage
-htmlcov/
-*.egg-info/
-dist/
-build/
-*.whl
-
-# --- Node / frontend ------------------------------------------------------
-node_modules/
-frontend/node_modules/
-frontend/dist/
-frontend/tsconfig.tsbuildinfo
-dist/
-build/
-.next/
-.nuxt/
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-package-lock.json
-!frontend/package-lock.json
-
-# --- Build artefacts ------------------------------------------------------
-*.o
-*.so
-*.out
-*.tmp
-*.bak
-*.swp
-*~
-
-# --- OS / editor ----------------------------------------------------------
+*.sqlite3
+*.db
 .DS_Store
-Thumbs.db
-.idea/
-.vscode/
-*.code-workspace
-.cache/
+nginx/certs/
 
-# --- Docker ---------------------------------------------------------------
-.docker/
+# Internal project/publish records (never public)
+STATE.md
+WORKSTREAMS.md
+ROUND2_RESULTS.md
+DASHBOARD_REDESIGN_PENDING.md
+MSF_UPDATE_NOTES.md
+NAME_TARGETS_NOTES.md
+RESUME_MARKERS/
+manifest.json
+zap-logs-*.txt
+AUDIT-PRIVATE.md

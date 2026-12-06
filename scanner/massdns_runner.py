@@ -5,7 +5,7 @@ verified in scanner/Dockerfile — Debian bookworm ships no massdns
 package). Binary is ~1 MB.
 
 CLI (verified against the real 1.1.0 binary's -h in the probe,
-~/workspace/engine-briefs/ — re-verify if the pin changes):
+the design notes/engine-briefs/ — re-verify if the pin changes):
 ``massdns -r <resolvers-file> -t <type> -o Je -w <out.ndjson>
 <input-names-file>``
 -o J is NDJSON (one JSON object per response packet); `e` also

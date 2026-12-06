@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import (
-    Boolean, Column, DateTime, Enum, Float, ForeignKey, Integer, JSON, String, Text,
+    BigInteger, Boolean, Column, DateTime, Enum, Float, ForeignKey, Integer, JSON, String, Text,
     UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import UUID
@@ -265,6 +265,19 @@ class Device(Base):
     snmp_sysobjectid = Column(String(255), nullable=True)
     wmi_os_name = Column(String(255), nullable=True)
     wmi_hostname = Column(String(255), nullable=True)
+    # 1.28.0 authenticated deep scan (Q3=yes): the Windows build
+    # number the WMI runner already collected, promoted to a column
+    # so the matching engine can judge Windows patch state.
+    wmi_os_build = Column(String(255), nullable=True)
+    # Deep Discovery (Alembic 0038): per-field source attribution
+    # summary cache — {field: [methods]}. The authoritative record is
+    # device_field_provenance; this is the list-view cache. NULL/empty
+    # = pre-Deep-Discovery row.
+    device_sources = Column(JSON, nullable=True, default=dict)
+    last_discovery_at = Column(DateTime, nullable=True)
+    # Summary flag derived from correlation_conflicts: clean |
+    # conflict | unverified (default unverified).
+    correlation_status = Column(String(20), nullable=True)
     # Lifecycle (Alembic 0005) — see Scan.
     archived = Column(Boolean, default=False, nullable=False)
     archived_at = Column(DateTime, nullable=True)
@@ -412,6 +425,12 @@ class DeviceNeighbour(Base):
     protocol = Column(String(10), nullable=False)  # 'cdp' | 'lldp'
     scan_id = Column(UUID(as_uuid=True), ForeignKey("scans.id"), nullable=True)
     discovered_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    # Deep Discovery (Alembic 0038): link confidence + source. CDP/LLDP
+    # rows are advertisements, so link_type defaults 'confirmed'.
+    # Backfill: existing rows get confirmed/snmp.
+    link_type = Column(String(20), default="confirmed", nullable=False)
+    source = Column(String(20), default="snmp", nullable=False)
+    run_id = Column(UUID(as_uuid=True), nullable=True)
 
 
 class ScanProfile(Base):
@@ -510,6 +529,43 @@ class Report(Base):
     # Lifecycle (Alembic 0005) — see Scan.
     archived = Column(Boolean, default=False, nullable=False)
     archived_at = Column(DateTime, nullable=True)
+    # Branding template (1.26.0, Alembic 0037): which template this
+    # report was generated with. NULL on legacy rows is backfilled to
+    # the Default by the migration; a report keeps its template even
+    # when the template is later edited (the PDF on disk never
+    # changes), and a template with reports cannot be deleted.
+    template_id = Column(UUID(as_uuid=True),
+                         ForeignKey("report_branding_templates.id"),
+                         nullable=True)
+
+
+class ReportBrandingTemplate(Base):
+    """One report look (1.26.0, report-branding-templates-brief.md):
+    the six branding fields that exist today (org name, header text,
+    footer text, accent colour, per-type sections, logo) as a record
+    instead of six global settings keys. Exactly one row has
+    is_default=True — the Default, seeded by migration 0037 from the
+    branding_* settings keys, and the source of truth for them (the
+    keys are mirrored from it, one-way). Logos live per-template on
+    the reports volume at branding/templates/<id>/logo.<ext>.
+    MAX_TEMPLATES (services/branding.py) caps the table at 3 rows in
+    v1: Default + two user-created."""
+    __tablename__ = "report_branding_templates"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    name = Column(String(100), nullable=False, unique=True)
+    org_name = Column(String(100), nullable=False, default="MosNIC")
+    header_text = Column(String(500), nullable=False, default="")
+    footer_text = Column(String(500), nullable=False,
+                         default="MosNIC network report")
+    accent_color = Column(String(7), nullable=False, default="#1f2937")
+    sections = Column(Text, nullable=False, default="{}")
+    logo_path = Column(String(500), nullable=True)
+    is_default = Column(Boolean, default=False, nullable=False)
+    created_by = Column(UUID(as_uuid=True), ForeignKey("users.id"),
+                        nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, nullable=False,
+                        onupdate=datetime.utcnow)
 
 
 class AuditLog(Base):
@@ -587,7 +643,12 @@ SEVERITIES = ("critical", "high", "medium", "low", "info")
 # are written by the Nmap stage itself (scanner/nmap_runner.py parses
 # --script vuln <script> output into findings — added 2026-11-28).
 FINDING_SOURCES = ("nuclei", "zap", "metasploit", "nse", "default-creds",
-                   "whatweb", "nikto", "gobuster", "ffuf", "snmp")
+                   "whatweb", "nikto", "gobuster", "ffuf", "snmp",
+                   "misp-ioc",
+                   # 1.27.0 Deep Discovery (Alembic 0038).
+                   "snmp-deep", "neighbours", "wmi", "sweep", "zeroconf",
+                   "banner", "flow", "firewall-rules", "firewall-nat",
+                   "firewall-vpn", "correlation")
 
 
 class VulnerabilityFinding(Base):
@@ -860,6 +921,191 @@ class SyslogDelivery(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
 
+# --- 1.18.0 syslog ingest (Alembic 0036): inbound log collection.
+# Eight tables (brief §9.1). Plain VARCHAR/JSON/Boolean/DateTime/UUID
+# only — NEVER a Postgres ENUM. source_id/device_id have NO FK (the
+# 0028 pattern) — deleting a source never cascades in the DB; the API
+# deletes a source's rollups explicitly and says so in the UI.
+SYSLOG_INGEST_SOURCE_KINDS = (
+    "opnsense", "generic", "pfsense", "suricata", "aegis", "unbound",
+    "cisco-ios", "cisco-nxos", "cisco-asa", "paloalto", "fortigate",
+    "juniper", "checkpoint", "sophos", "meraki", "aruba", "vmware",
+    "windows", "linux")
+SYSLOG_INGEST_PROTOCOLS = ("udp", "tcp", "tls")
+SYSLOG_INGEST_FORMATS = ("auto", "rfc3164", "rfc5424", "cef", "json")
+SYSLOG_INGEST_OWNERSHIPS = ("owned", "external", "unknown", "blocked")
+
+
+class SyslogIngestSource(Base):
+    """One log source: a device/appliance that sends syslogs TO MosNIC
+    (Alembic 0036). `host` is the source's address for display;
+    `allowed_sender` is the IP or CIDR the receiver actually trusts
+    (the sender gate — §8.2). `owned_networks` is JSON, null = inherit
+    the global `syslog_ingest_owned_networks` setting (§5.2). No secret
+    lives on this row (§8.2) — the only secret material is the
+    receiver's TLS private key on the named volume."""
+    __tablename__ = "syslog_sources"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    name = Column(String(255), unique=True, nullable=False, index=True)
+    kind = Column(String(50), nullable=False, default="generic")
+    host = Column(String(255), nullable=False)
+    allowed_sender = Column(String(255), nullable=False)
+    protocol = Column(String(20), nullable=False, default="udp")
+    format = Column(String(20), nullable=False, default="auto")
+    owned_networks = Column(JSON, nullable=True)
+    tls_client_fingerprint = Column(String(255), nullable=True)
+    # 1.30.1 D5: rate_cap_override was deleted (Mo 2026-12-05) —
+    # the per-source cap was never enforced (rsyslog 8.2302.0 has
+    # no per-action rate limiting); only the global cap applies.
+    # Migration 0043 drops the column.
+    enabled = Column(Boolean, default=True, nullable=False)
+    status = Column(String(20), default="never", nullable=False)  # ok | silent | throttled | quarantined | never
+    last_seen_at = Column(DateTime, nullable=True)
+    messages_received = Column(Integer, default=0, nullable=False)
+    last_error = Column(Text, nullable=True)  # plain language, never a secret
+    created_by = Column(String(100), nullable=True)  # username
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class SyslogEventRaw(Base):
+    """One staged raw line, written by rsyslog via ompgsql (Alembic
+    0036). `parsed` is set by the aggregator; `processed` marks the
+    row consumed by aggregation (the watermark, §3.2). Ring-purged on
+    every aggregation (24 h or 500k rows, §3.3)."""
+    __tablename__ = "syslog_events_raw"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    source_id = Column(UUID(as_uuid=True), nullable=False, index=True)
+    received_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    sender_ip = Column(String(45), nullable=False)
+    facility = Column(Integer, nullable=True)
+    severity = Column(Integer, nullable=True)
+    program = Column(String(255), nullable=True)
+    message = Column(Text, nullable=False)
+    parsed = Column(Boolean, default=False, nullable=False)
+    processed = Column(Boolean, default=False, nullable=False, index=True)
+
+
+class SyslogMinuteRollup(Base):
+    """One minute of one (source, src, dst, port, action, protocol)
+    combination (Alembic 0036). Counts add on conflict; first/last
+    seen advance. `extra` holds parsed extras (e.g. Suricata
+    signature, Unbound qname) as JSON; `imported` marks rows that came
+    from a file import rather than live ingestion."""
+    __tablename__ = "syslog_minute_rollups"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    source_id = Column(UUID(as_uuid=True), nullable=False, index=True)
+    minute = Column(DateTime, nullable=False, index=True)
+    src_ip = Column(String(45), nullable=False, index=True)
+    dst_ip = Column(String(45), nullable=True)
+    dst_port = Column(Integer, nullable=True)
+    action = Column(String(50), nullable=True)
+    protocol = Column(String(20), nullable=True)
+    ownership = Column(String(20), nullable=False, default="unknown")
+    device_id = Column(UUID(as_uuid=True), nullable=True)
+    count = Column(Integer, nullable=False, default=0)
+    bytes = Column(Integer, nullable=True)
+    first_seen = Column(DateTime, nullable=False)
+    last_seen = Column(DateTime, nullable=False)
+    sample_msg = Column(Text, nullable=True)
+    extra = Column(JSON, nullable=True)
+    imported = Column(Boolean, default=False, nullable=False)
+    # The rollup key is unique with NULLs NOT DISTINCT (Postgres 15+):
+    # two rows with dst_ip NULL are the same key, so the aggregator's
+    # ON CONFLICT upsert matches them instead of inserting duplicates.
+    __table_args__ = (
+        UniqueConstraint("source_id", "minute", "src_ip", "dst_ip",
+                         "dst_port", "action", "protocol",
+                         postgresql_nulls_not_distinct=True),
+    )
+
+
+class SyslogHourlyRollup(Base):
+    """Same shape as the minute rollup at hour grain (Alembic 0036),
+    built from the minute table, never from raw (§3.2)."""
+    __tablename__ = "syslog_hourly_rollups"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    source_id = Column(UUID(as_uuid=True), nullable=False, index=True)
+    hour = Column(DateTime, nullable=False, index=True)
+    src_ip = Column(String(45), nullable=False, index=True)
+    dst_ip = Column(String(45), nullable=True)
+    dst_port = Column(Integer, nullable=True)
+    action = Column(String(50), nullable=True)
+    protocol = Column(String(20), nullable=True)
+    ownership = Column(String(20), nullable=False, default="unknown")
+    device_id = Column(UUID(as_uuid=True), nullable=True)
+    count = Column(Integer, nullable=False, default=0)
+    bytes = Column(Integer, nullable=True)
+    first_seen = Column(DateTime, nullable=False)
+    last_seen = Column(DateTime, nullable=False)
+    sample_msg = Column(Text, nullable=True)
+    extra = Column(JSON, nullable=True)
+    imported = Column(Boolean, default=False, nullable=False)
+    __table_args__ = (
+        UniqueConstraint("source_id", "hour", "src_ip", "dst_ip",
+                         "dst_port", "action", "protocol",
+                         postgresql_nulls_not_distinct=True),
+    )
+
+
+class SyslogDnsCache(Base):
+    """One cached DNS/ASN answer (Alembic 0036). `ip` is the PK.
+    rDNS TTL 24 h, ASN TTL 7 d, cap 10,000 entries, oldest evicted
+    first (§6)."""
+    __tablename__ = "syslog_dns_cache"
+    ip = Column(String(45), primary_key=True)
+    ptr = Column(String(255), nullable=True)
+    asn = Column(String(20), nullable=True)
+    asn_org = Column(String(255), nullable=True)
+    prefix = Column(String(45), nullable=True)
+    country = Column(String(10), nullable=True)
+    resolved_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    ttl_seconds = Column(Integer, nullable=False, default=86400)
+
+
+class SyslogAlert(Base):
+    """One alert (Alembic 0036). `kind` is rate|flood|silent|
+    parse_failures|receiver_down. Cooldown is enforced via
+    `notified_at` — an alert firing during cooldown updates the row
+    (observed count rises) instead of sending again (§7.2)."""
+    __tablename__ = "syslog_alerts"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    source_id = Column(UUID(as_uuid=True), nullable=True)
+    kind = Column(String(30), nullable=False)
+    src_ip = Column(String(45), nullable=True)
+    threshold = Column(Integer, nullable=True)
+    observed = Column(Integer, nullable=False, default=0)
+    started_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    ended_at = Column(DateTime, nullable=True)
+    notified_at = Column(DateTime, nullable=True)
+    status = Column(String(20), nullable=False, default="active")  # active | acknowledged | resolved
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class SyslogReview(Base):
+    """One classification conflict to review (Alembic 0036). `kind` is
+    owned_no_device|external_in_owned_range|trusted_device_hammering.
+    Resolving never rewrites rollups or the owned list (§5.3)."""
+    __tablename__ = "syslog_reviews"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    kind = Column(String(50), nullable=False)
+    src_ip = Column(String(45), nullable=False, index=True)
+    detail = Column(JSON, nullable=True)
+    status = Column(String(20), nullable=False, default="pending")  # pending | accepted | dismissed
+    decided_by = Column(String(100), nullable=True)
+    decided_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class SyslogIngestMeta(Base):
+    """Key/value store for the ingest engine (Alembic 0036): watermark,
+    last aggregation (rows, seconds, parse failures), config_version,
+    receiver heartbeat (alive, listeners, received, dropped, queue
+    depth), disk-guard state."""
+    __tablename__ = "syslog_ingest_meta"
+    key = Column(String(100), primary_key=True)
+    value = Column(JSON, nullable=True)
+
+
 # --- 1.13.0 dashboard widgets (Alembic 0033): RSS feed cache.
 # One row per feed widget: the last fetched items, so the widget can
 # serve a stale cache with an error badge when the feed is unreachable.
@@ -1065,6 +1311,17 @@ for _slug, _run_table, _result_table in (
     ("prowler", "prowler_runs", "prowler_results"),
     ("massdns", "massdns_runs", "massdns_results"),
     ("subfinder", "subfinder_runs", "subfinder_results"),
+    # 1.27.0 Deep Discovery (Alembic 0038): neighbours, wmi, sweep,
+    # zeroconf, banner, firewall. Flow is a listener and correlation
+    # is a service — neither gets run/result tables.
+    ("neighbours", "neighbour_runs", "neighbour_results"),
+    ("wmi", "wmi_runs", "wmi_results"),
+    ("sweep", "sweep_runs", "sweep_results"),
+    ("zeroconf", "zeroconf_runs", "zeroconf_results"),
+    ("banner", "banner_runs", "banner_results"),
+    ("firewall", "firewall_runs", "firewall_results"),
+    # 1.28.0 authenticated deep scan (Alembic 0039): ssh.
+    ("ssh", "ssh_runs", "ssh_results"),
 ):
     _make_engine_models(_slug, _run_table, _result_table)
 del _slug, _run_table, _result_table
@@ -1107,12 +1364,403 @@ class EngineCredential(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
     name = Column(String(255), unique=True, nullable=False, index=True)
     kind = Column(String(50), nullable=False)  # prowler_aws | prowler_azure | prowler_gcp | subfinder
+    # 1.27.0 Deep Discovery: snmp_v1v2c | snmp_v3 | wmi | ssh | firewall_api
     provider = Column(String(50), nullable=False)  # aws | azure | gcp | <subfinder source>
     identifiers = Column(JSON, nullable=False, default=dict)  # plaintext identifiers (see above)
     secret_encrypted = Column(Text, nullable=True)
     fingerprint = Column(String(12), nullable=True)
+    # 1.27.0 Deep Discovery (Alembic 0038): credential scope —
+    # global | site | device (+ scope_ref UUID when scoped).
+    # 1.30.1 D4: the four scopes are global | device | group |
+    # engine. device → scope_ref is the inventory Device id;
+    # group → scope_ref is the Tag id (tags are the only
+    # user-managed device grouping in this codebase — there is NO
+    # device-group entity; see services/credentials.py). engine →
+    # scope_ref_text is the engine slug (a slug is not a UUID, so
+    # it cannot live in scope_ref — Alembic 0044). global → both
+    # NULL. Precedence most-specific-wins: device > group >
+    # engine > global (services/credentials.resolve_*).
+    scope = Column(String(20), default="global", nullable=False)
+    scope_ref = Column(UUID(as_uuid=True), nullable=True)
+    scope_ref_text = Column(String(100), nullable=True)
     last_used_at = Column(DateTime, nullable=True)
     last_used_ok = Column(Boolean, nullable=True)
+    created_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+# --- 1.27.0 Deep Discovery (Alembic 0038). Hand-written tables (§4.2).
+# Plain VARCHAR/JSON/Boolean/DateTime/UUID only — NEVER a Postgres
+# ENUM (the 0002 trap). Run/result tables for the six table engines
+# are generated by _make_engine_models above; these are the rest.
+class DeviceInterface(Base):
+    """One interface on one device, upserted by SNMP polling."""
+    __tablename__ = "device_interfaces"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    device_id = Column(UUID(as_uuid=True), ForeignKey("devices.id", ondelete="CASCADE"), nullable=False, index=True)
+    if_index = Column(Integer, nullable=True)
+    name = Column(String(100), nullable=True)
+    description = Column(String(500), nullable=True)
+    mac_address = Column(String(17), nullable=True)
+    ip_addresses = Column(JSON, nullable=True, default=list)
+    speed = Column(BigInteger, nullable=True)
+    duplex = Column(String(20), nullable=True)
+    mtu = Column(Integer, nullable=True)
+    status = Column(String(20), nullable=True)  # up | down | testing
+    vlan_id = Column(Integer, nullable=True)
+    poe_status = Column(String(20), nullable=True)
+    poe_watts = Column(Float, nullable=True)
+    in_octets = Column(BigInteger, nullable=True)
+    out_octets = Column(BigInteger, nullable=True)
+    in_errors = Column(BigInteger, nullable=True)
+    out_errors = Column(BigInteger, nullable=True)
+    last_polled_at = Column(DateTime, nullable=True)
+
+
+class DeviceVlan(Base):
+    """VLAN membership per device."""
+    __tablename__ = "device_vlans"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    device_id = Column(UUID(as_uuid=True), ForeignKey("devices.id", ondelete="CASCADE"), nullable=False, index=True)
+    vlan_id = Column(Integer, nullable=False)
+    name = Column(String(100), nullable=True)
+    ports = Column(JSON, nullable=True, default=list)
+    status = Column(String(20), nullable=True)
+    last_seen_at = Column(DateTime, nullable=True)
+
+
+class DeviceRoute(Base):
+    """One routing-table entry. Netmask stored AS REPORTED by the
+    device (dotted quad + prefix) — never forced to /24 (the another service
+    bug, brief §15.1)."""
+    __tablename__ = "device_routes"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    device_id = Column(UUID(as_uuid=True), ForeignKey("devices.id", ondelete="CASCADE"), nullable=False, index=True)
+    destination = Column(String(45), nullable=False)
+    netmask = Column(String(45), nullable=True)
+    gateway = Column(String(45), nullable=True)
+    interface = Column(String(100), nullable=True)
+    protocol = Column(String(20), nullable=True)  # static | ospf | bgp | connected
+    metric = Column(Integer, nullable=True)
+    last_seen_at = Column(DateTime, nullable=True)
+
+
+class DeviceWireless(Base):
+    """Best-effort controller/AP data. Empty is normal when the
+    controller exposes nothing."""
+    __tablename__ = "device_wireless"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    device_id = Column(UUID(as_uuid=True), ForeignKey("devices.id", ondelete="CASCADE"), nullable=False, index=True)
+    ssid = Column(String(100), nullable=True)
+    bssid = Column(String(17), nullable=True)
+    channel = Column(Integer, nullable=True)
+    clients = Column(Integer, nullable=True)
+    last_seen_at = Column(DateTime, nullable=True)
+
+
+class DiscoveryChange(Base):
+    """One detected change (§6) — a timeline event and an alert."""
+    __tablename__ = "discovery_changes"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    device_id = Column(UUID(as_uuid=True), ForeignKey("devices.id", ondelete="SET NULL"), nullable=True, index=True)
+    change_type = Column(String(50), nullable=False)
+    description = Column(Text, nullable=False)
+    old_value = Column(Text, nullable=True)
+    new_value = Column(Text, nullable=True)
+    run_id = Column(UUID(as_uuid=True), nullable=True)  # no FK — 0028 pattern
+    severity = Column(String(20), nullable=True)
+    acknowledged = Column(Boolean, default=False, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+
+
+class DeviceFieldProvenance(Base):
+    """The authoritative provenance record (§5.4): one row per
+    (device, field, source) that supplied a value."""
+    __tablename__ = "device_field_provenance"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    device_id = Column(UUID(as_uuid=True), ForeignKey("devices.id", ondelete="CASCADE"), nullable=False, index=True)
+    field = Column(String(50), nullable=False)
+    value = Column(Text, nullable=True)
+    source_engine = Column(String(50), nullable=False)
+    source_run_id = Column(UUID(as_uuid=True), nullable=True)  # no FK — 0028 pattern
+    confidence = Column(String(20), nullable=False)  # high | medium | low
+    first_seen_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    last_seen_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class CorrelationConflict(Base):
+    """One disagreement in the review queue (§5.4). Resolving one
+    never deletes provenance rows. Auto-resolve is OFF in v1."""
+    __tablename__ = "correlation_conflicts"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    device_id = Column(UUID(as_uuid=True), ForeignKey("devices.id", ondelete="SET NULL"), nullable=True, index=True)
+    conflict_type = Column(String(50), nullable=False)
+    field = Column(String(50), nullable=True)
+    values = Column(JSON, nullable=True, default=dict)
+    sources = Column(JSON, nullable=True, default=list)
+    severity = Column(String(20), nullable=True)
+    status = Column(String(20), default="open", nullable=False, index=True)
+    resolution = Column(JSON, nullable=True, default=dict)
+    resolved_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    resolved_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    correlation_run_id = Column(UUID(as_uuid=True), nullable=True)  # no FK
+
+
+class CorrelationRun(Base):
+    """One correlation pass (§5.4)."""
+    __tablename__ = "correlation_runs"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    trigger = Column(String(30), nullable=False)  # ingest | manual | standalone | poll | schedule
+    devices_checked = Column(Integer, default=0, nullable=False)
+    fields_merged = Column(Integer, default=0, nullable=False)
+    devices_merged = Column(Integer, default=0, nullable=False)
+    conflicts_opened = Column(Integer, default=0, nullable=False)
+    conflicts_resolved_auto = Column(Integer, default=0, nullable=False)
+    started_at = Column(DateTime, nullable=True)
+    ended_at = Column(DateTime, nullable=True)
+    status = Column(String(20), default="running", nullable=False)
+    notes = Column(Text, nullable=True)
+
+
+class FirewallRule(Base):
+    """Current rule set per firewall, upserted by each firewall run.
+    Rule order is data (order_index), not insertion order."""
+    __tablename__ = "firewall_rules"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    device_id = Column(UUID(as_uuid=True), ForeignKey("devices.id", ondelete="CASCADE"), nullable=False, index=True)
+    rule_uuid = Column(String(100), nullable=True)
+    order_index = Column(Integer, nullable=True)
+    source = Column(String(255), nullable=True)
+    destination = Column(String(255), nullable=True)
+    service = Column(String(100), nullable=True)
+    port = Column(String(100), nullable=True)
+    protocol = Column(String(20), nullable=True)
+    action = Column(String(20), nullable=True)  # allow | deny | reject
+    enabled = Column(Boolean, nullable=True)
+    log = Column(Boolean, nullable=True)
+    hit_count = Column(Integer, nullable=True)
+    last_hit_at = Column(DateTime, nullable=True)
+    description = Column(Text, nullable=True)
+    vendor = Column(String(50), nullable=True)
+    last_seen_at = Column(DateTime, nullable=True)
+
+
+class FirewallNat(Base):
+    __tablename__ = "firewall_nat"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    device_id = Column(UUID(as_uuid=True), ForeignKey("devices.id", ondelete="CASCADE"), nullable=False, index=True)
+    nat_id = Column(String(100), nullable=True)
+    kind = Column(String(20), nullable=True)  # snat | dnat | port-forward | hairpin | 1:1
+    source = Column(String(255), nullable=True)
+    destination = Column(String(255), nullable=True)
+    translated = Column(String(255), nullable=True)
+    port = Column(String(100), nullable=True)
+    enabled = Column(Boolean, nullable=True)
+    last_seen_at = Column(DateTime, nullable=True)
+
+
+class FirewallObject(Base):
+    __tablename__ = "firewall_objects"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    device_id = Column(UUID(as_uuid=True), ForeignKey("devices.id", ondelete="CASCADE"), nullable=False, index=True)
+    kind = Column(String(50), nullable=True)  # alias | address-group | service-group
+    name = Column(String(255), nullable=True)
+    members = Column(JSON, nullable=True, default=list)
+    last_seen_at = Column(DateTime, nullable=True)
+
+
+class FirewallVpn(Base):
+    """VPN tunnels per firewall. A tunnel going down is a change (§6)."""
+    __tablename__ = "firewall_vpn"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    device_id = Column(UUID(as_uuid=True), ForeignKey("devices.id", ondelete="CASCADE"), nullable=False, index=True)
+    tunnel_id = Column(String(100), nullable=True)
+    kind = Column(String(20), nullable=True)  # ipsec | wireguard | openvpn
+    peer = Column(String(255), nullable=True)
+    status = Column(String(20), nullable=True)  # up | down
+    uptime_seconds = Column(BigInteger, nullable=True)
+    bytes_in = Column(BigInteger, nullable=True)
+    bytes_out = Column(BigInteger, nullable=True)
+    last_seen_at = Column(DateTime, nullable=True)
+
+
+class FlowSession(Base):
+    """The flow listener has sessions, not runs (§2.7)."""
+    __tablename__ = "flow_sessions"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    status = Column(String(20), default="stopped", nullable=False)
+    ports = Column(JSON, nullable=True, default=dict)
+    started_at = Column(DateTime, nullable=True)
+    stopped_at = Column(DateTime, nullable=True)
+    records_received = Column(Integer, default=0, nullable=False)
+    created_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class FlowRecord(Base):
+    """One flow record. Bounded ring — retention enforced by a
+    cleanup task (§2.7). Flows NEVER create devices or upgrade links."""
+    __tablename__ = "flow_records"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    src_ip = Column(String(45), nullable=False, index=True)
+    dst_ip = Column(String(45), nullable=False, index=True)
+    src_port = Column(Integer, nullable=True)
+    dst_port = Column(Integer, nullable=True)
+    protocol = Column(Integer, nullable=True)
+    bytes = Column(BigInteger, nullable=True)
+    packets = Column(BigInteger, nullable=True)
+    start_time = Column(DateTime, nullable=True)
+    end_time = Column(DateTime, nullable=True)
+    exporter_ip = Column(String(45), nullable=True)
+    flow_version = Column(String(20), nullable=True)  # netflow5 | netflow9 | sflow | ipfix
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+
+
+# --- 1.30.5 NetFlow traffic analysis (Alembic 0046, netflow-brief.md
+# Rev. 2). The raw store is the EXISTING flow_records table — no
+# traffic_flows_raw table is created (it would duplicate a live
+# table). New tables are the four below only.
+#
+# The 5-minute rollup key (§3.2): (collector_id, bucket_5m, src_ip,
+# dst_ip, dst_port, protocol, src_device_id, ownership, app_label,
+# domain). Ownership / device match / app label / domain are computed
+# at aggregation and stored on the row, never recomputed at query
+# time. src_device_id / dst_device_id carry NO FK (the 0028 pattern
+# — deleting a device never cascades into rollups). collector_id is
+# a UUID with no FK either: deleting a collector never deletes its
+# rollups (the brief §3.4 delete discipline — a collector's data is
+# removed only through the explicit delete endpoints).
+#
+# The unique constraint uses NULLS NOT DISTINCT on Postgres (the
+# syslog 0036 pattern): two rows with dst_ip NULL are the same key,
+# so the aggregator's ON CONFLICT upsert matches them instead of
+# inserting duplicates. SQLite (the test suite) treats NULLs as
+# distinct in a unique index, so an ICMP (NULL dst_ip) upsert can
+# duplicate there — the live DB is Postgres; the upsert tests use
+# non-NULL keys and the limitation is recorded, not hidden.
+#
+# The unidentified-devices review list (§5.2) is DERIVED from the
+# 5-minute rollups (distinct src IPs with no inventory device) — it
+# is not a fifth table. Review decisions (ignored IPs) live in
+# traffic_meta as JSON lists under the "ignored_ips" key.
+
+class TrafficRollup5m(Base):
+    """One 5-minute bucket of one flow key (Alembic 0046). The
+    dataset — every Traffic view reads rollups, never raw rows."""
+    __tablename__ = "traffic_rollups_5m"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    collector_id = Column(UUID(as_uuid=True), nullable=True, index=True)
+    bucket_5m = Column(DateTime, nullable=False, index=True)
+    src_ip = Column(String(45), nullable=False, index=True)
+    dst_ip = Column(String(45), nullable=True, index=True)
+    dst_port = Column(Integer, nullable=True)
+    protocol = Column(Integer, nullable=True)  # IP protocol number (6 TCP, 17 UDP, 1 ICMP)
+    src_device_id = Column(UUID(as_uuid=True), nullable=True, index=True)
+    dst_device_id = Column(UUID(as_uuid=True), nullable=True, index=True)
+    ownership = Column(String(20), nullable=False, default="unknown")  # internal | outbound | inbound | unknown
+    app_label = Column(String(255), nullable=True, index=True)  # "HTTPS (port guess)" / "observed (Suricata: TLS)" / "Unknown"
+    app_source = Column(String(20), nullable=True)  # port_guess | suricata | dns (which tier labelled it)
+    domain = Column(String(255), nullable=True, index=True)
+    domain_source = Column(String(20), nullable=True)  # dns | sni (how the domain was learned)
+    bytes = Column(BigInteger, nullable=False, default=0)
+    packets = Column(BigInteger, nullable=False, default=0)
+    flow_count = Column(Integer, nullable=False, default=0)
+    first_seen = Column(DateTime, nullable=False)
+    last_seen = Column(DateTime, nullable=False)
+    __table_args__ = (
+        UniqueConstraint("collector_id", "bucket_5m", "src_ip", "dst_ip",
+                         "dst_port", "protocol", "src_device_id",
+                         "ownership", "app_label", "domain",
+                         postgresql_nulls_not_distinct=True),
+    )
+
+
+class TrafficRollupHourly(Base):
+    """Same shape as the 5-minute rollup at hour grain (Alembic
+    0046), built from the 5-minute table, never from raw (§3.2)."""
+    __tablename__ = "traffic_rollups_hourly"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    collector_id = Column(UUID(as_uuid=True), nullable=True, index=True)
+    hour = Column(DateTime, nullable=False, index=True)
+    src_ip = Column(String(45), nullable=False, index=True)
+    dst_ip = Column(String(45), nullable=True, index=True)
+    dst_port = Column(Integer, nullable=True)
+    protocol = Column(Integer, nullable=True)
+    src_device_id = Column(UUID(as_uuid=True), nullable=True, index=True)
+    dst_device_id = Column(UUID(as_uuid=True), nullable=True, index=True)
+    ownership = Column(String(20), nullable=False, default="unknown")
+    app_label = Column(String(255), nullable=True, index=True)
+    app_source = Column(String(20), nullable=True)
+    domain = Column(String(255), nullable=True, index=True)
+    domain_source = Column(String(20), nullable=True)
+    bytes = Column(BigInteger, nullable=False, default=0)
+    packets = Column(BigInteger, nullable=False, default=0)
+    flow_count = Column(Integer, nullable=False, default=0)
+    first_seen = Column(DateTime, nullable=False)
+    last_seen = Column(DateTime, nullable=False)
+    __table_args__ = (
+        UniqueConstraint("collector_id", "hour", "src_ip", "dst_ip",
+                         "dst_port", "protocol", "src_device_id",
+                         "ownership", "app_label", "domain",
+                         postgresql_nulls_not_distinct=True),
+    )
+
+
+class TrafficCollector(Base):
+    """One flow collector (Alembic 0046): the local OPNsense export,
+    a future remote node, or a future agent feed. token_hash is the
+    SHA-256 of the per-collector token (generated in Settings, shown
+    once, rotatable — the MISP blocklist-token pattern, never a
+    MosNIC user login). The token itself is never stored. kind is
+    opnsense | node | agent. status is active | silent | disabled."""
+    __tablename__ = "traffic_collectors"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    name = Column(String(255), unique=True, nullable=False, index=True)
+    kind = Column(String(50), nullable=False, default="opnsense")
+    token_hash = Column(String(64), nullable=True)  # sha256 hex; NULL = no token yet
+    last_seen_at = Column(DateTime, nullable=True)
+    flows_received = Column(BigInteger, nullable=False, default=0)
+    status = Column(String(20), default="active", nullable=False)
+    created_by = Column(String(100), nullable=True)  # username
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class TrafficMeta(Base):
+    """Key/value store for the traffic engine (Alembic 0046): the
+    aggregator watermark, last aggregation run (rows, seconds),
+    disk-guard state, and the unidentified-device ignore list
+    ("ignored_ips" — a JSON list of IPs the design chose to ignore). The
+    syslog_ingest_meta pattern."""
+    __tablename__ = "traffic_meta"
+    key = Column(String(100), primary_key=True)
+    value = Column(JSON, nullable=True)
+
+
+class SnmpTrap(Base):
+    """SNMP trap/inform received by the trap listener (§2.1).
+    Informational in v1 — timeline events, not findings."""
+    __tablename__ = "snmp_traps"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    device_ip = Column(String(45), nullable=False)
+    version = Column(String(10), nullable=True)
+    trap_oid = Column(String(255), nullable=True)
+    variables = Column(JSON, nullable=True, default=dict)
+    received_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    acknowledged = Column(Boolean, default=False, nullable=False)
+
+
+class DiscoverySchedule(Base):
+    """Scheduled discovery runs (one-off cadence), driven by the beat
+    poller on the check_schedules pattern (§8.5)."""
+    __tablename__ = "discovery_schedules"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    method = Column(String(50), nullable=False)
+    targets = Column(JSON, nullable=False, default=list)
+    options = Column(JSON, nullable=False, default=dict)
+    interval_minutes = Column(Integer, default=60, nullable=False)
+    next_run_at = Column(DateTime, nullable=True)
+    enabled = Column(Boolean, default=True, nullable=False)
     created_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
@@ -1204,3 +1852,150 @@ class ArpEntry(Base):
     first_seen_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     last_seen_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     conflict_status = Column(String(20), nullable=True)  # pending | accepted | kept (NULL = no conflict)
+
+# --- 1.29.0 Config drift (Alembic 0041, config-drift-brief.md §5.1).
+# Three data tables from the brief, plus three supporting rows the
+# brief's behaviour needs but its table list does not name (recorded
+# in the phase-1 report, not silent):
+#   * ConfigDriftRun — the already-running guard (§4.2, the ARP-sync
+#     pattern: a beat tick overlapping a slow run returns the running
+#     run instead of queueing a second one). Needs a DB row because
+#     the beat task and the API run in different processes; an
+#     in-memory lock cannot span them.
+#   * ConfigCredential — §5.4 Option A (preferred): dedicated
+#     config-credential rows, separate from the ssh_password vault
+#     rows (Mo's Q14 answer).
+#   * ConfigDriftAssignment — the per-device collector pick (Q13,
+#     decided 2026-12-04 ~20:05: Mo picks per box in Settings; no
+#     auto-assign; unpicked boxes get no collector). A Device column
+#     was NOT added — the task forbids changes to Device.
+#   * ConfigDriftFinding.created_by — the brief's table has no owner
+#     column, but 1.21.0 owner-scoping needs one: nightly findings
+#     carry created_by NULL (superadmin-only, Mo's Q11 answer);
+#     manual-run findings carry the user who ran them.
+#   * DeviceConfig.normaliser_version — §6.1 requires the strip-list
+#     version recorded on each row, so a hash computed under an old
+#     strip-list is never compared to one under a new one.
+
+
+class DeviceConfig(Base):
+    """One collection per device (the history; nothing is overwritten).
+    raw_config / clean_config are Fernet-encrypted at rest — a config
+    contains secrets (SNMP strings, hashes, PSKs), so it is treated
+    as a secret, never as plain text (§6.5)."""
+    __tablename__ = "device_configs"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    device_id = Column(UUID(as_uuid=True), ForeignKey("devices.id", ondelete="CASCADE"),
+                       nullable=False, index=True)
+    collector_family = Column(String(50), nullable=False)  # registry key, e.g. cisco_ios, opnsense
+    collected_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    raw_config = Column(Text, nullable=True)  # Fernet-encrypted, exactly as received
+    clean_config = Column(Text, nullable=True)  # Fernet-encrypted, after normalisation
+    config_hash = Column(String(64), nullable=True, index=True)  # SHA-256 of the clean config
+    normaliser_version = Column(Integer, nullable=False, default=1)  # strip-list version (§6.1)
+    collection_status = Column(String(20), default="ok", nullable=False)  # ok | failed | partial
+    collection_error = Column(Text, nullable=True)  # plain language, never a secret
+    source_scope = Column(String(255), nullable=True)  # org/network (Meraki), project (cloud), controller
+
+
+class ConfigBaseline(Base):
+    """One row per device per baseline type (at most two rows per
+    device: one `golden`, one `last_known_good`)."""
+    __tablename__ = "config_baselines"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    device_id = Column(UUID(as_uuid=True), ForeignKey("devices.id", ondelete="CASCADE"),
+                       nullable=False, index=True)
+    baseline_type = Column(String(20), nullable=False)  # golden | last_known_good
+    baseline_hash = Column(String(64), nullable=False)
+    baseline_config = Column(Text, nullable=True)  # Fernet-encrypted; golden = template text
+    approved_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    approved_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    golden_rule_set = Column(String(50), nullable=True)  # e.g. cisco_ios_access_switch; NULL for last_known_good
+
+    __table_args__ = (UniqueConstraint("device_id", "baseline_type", name="uq_config_baseline_device_type"),)
+
+
+class ConfigDriftFinding(Base):
+    """One row per drift event (not per line — one row per device per
+    night per change set, with the line diff inside it). A drift that
+    persists across nights updates last_seen, it does not create a
+    new row each night. NOT a VulnerabilityFinding row (brief D1):
+    drift never feeds the posture score and never double-counts an
+    engine's finding."""
+    __tablename__ = "config_drift_findings"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    device_id = Column(UUID(as_uuid=True), ForeignKey("devices.id", ondelete="SET NULL"),
+                       nullable=True, index=True)
+    device_config_id = Column(UUID(as_uuid=True), ForeignKey("device_configs.id"),
+                              nullable=True)
+    severity = Column(String(20), nullable=False, index=True)  # critical | high | medium | low | info
+    change_summary = Column(String(500), nullable=False)  # plain words, never a secret value
+    diff_text = Column(Text, nullable=True)  # Fernet-encrypted line/field diff
+    scored_parts = Column(JSON, nullable=True)  # parsed structures that scored it (§6.3)
+    status = Column(String(20), default="open", nullable=False, index=True)  # open | approved | dismissed
+    dismiss_reason = Column(Text, nullable=True)  # required when dismissed
+    first_seen = Column(DateTime, default=datetime.utcnow, nullable=False)
+    last_seen = Column(DateTime, default=datetime.utcnow, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    created_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)  # NULL = nightly (superadmin-only)
+
+
+class ConfigCredential(Base):
+    """One dedicated config-collection credential (§5.4 Option A):
+    separate from the ssh_password vault rows the SSH collector uses
+    (Mo's Q14 answer) and from the firewall_api kind (reused by the
+    phase-2 OPNsense collector, not duplicated here). The secret is
+    Fernet-encrypted; only its fingerprint is ever shown."""
+    __tablename__ = "config_credentials"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    name = Column(String(255), unique=True, nullable=False, index=True)
+    kind = Column(String(50), nullable=False)  # ssh | api_key | api_key_secret | cloud
+    family = Column(String(50), nullable=True)  # collector family this credential is for (NULL = any)
+    scope = Column(String(255), nullable=True)  # organisation / controller / device IP it applies to
+    username = Column(String(255), nullable=True)
+    secret_encrypted = Column(Text, nullable=True)  # Fernet-encrypted password / API secret
+    fingerprint = Column(String(12), nullable=True)  # sha256 hex, first 12 chars
+    last_used_at = Column(DateTime, nullable=True)
+    last_failed_at = Column(DateTime, nullable=True)
+    created_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class ConfigDriftRun(Base):
+    """One collection run (nightly or manual, one device or all).
+    The already-running guard lives here: a new run while one is
+    `running` returns the running row instead of starting a second
+    collection (§4.2, the ARP-sync pattern)."""
+    __tablename__ = "config_drift_runs"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    status = Column(String(20), default="running", nullable=False, index=True)  # running | completed | failed
+    triggered_by = Column(String(20), nullable=False)  # beat | manual | api
+    device_id = Column(UUID(as_uuid=True), ForeignKey("devices.id", ondelete="SET NULL"),
+                       nullable=True)  # NULL = all devices
+    created_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)  # NULL = nightly
+    started_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    ended_at = Column(DateTime, nullable=True)
+    devices_checked = Column(Integer, default=0, nullable=False)
+    devices_drifted = Column(Integer, default=0, nullable=False)
+    devices_failed = Column(Integer, default=0, nullable=False)
+    findings_created = Column(Integer, default=0, nullable=False)
+    note = Column(Text, nullable=True)  # e.g. strip-list re-baseline notice; never a secret
+    error = Column(Text, nullable=True)  # plain language, never a secret
+
+
+class ConfigDriftAssignment(Base):
+    """Per-device collector assignment (Q13, decided 2026-12-04
+    ~20:05): Mo picks the collector kind per box in Settings. This
+    row IS the pick — there is no auto-assign default. A device with
+    no row gets NO collector until he sets one. The auto-guess from
+    discovery data is only a suggestion the Settings UI pre-fills;
+    it is never stored or used as a collection decision on its own.
+    One row per device; collector_family "none" = never collect."""
+    __tablename__ = "config_drift_assignments"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    device_id = Column(UUID(as_uuid=True), ForeignKey("devices.id", ondelete="CASCADE"),
+                       nullable=False, unique=True, index=True)
+    collector_family = Column(String(50), nullable=False)  # registry key, or "none" = never collect
+    method = Column(String(20), nullable=True)  # ssh | api | cloud (NULL = the collector's default)
+    updated_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, nullable=False)

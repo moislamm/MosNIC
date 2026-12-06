@@ -1,3 +1,29 @@
 # Scanner shares the backend requirements (same code, nmap via apt).
 # See ../backend/requirements.txt — kept in sync: redis==6.4.0, packaging==26.4.
--r ../backend/requirements.txt
+# The scanner Dockerfile installs backend/requirements.txt first, then
+# THIS file — so this file lists the Deep Discovery pins explicitly
+# (it must NOT use `-r ../backend/requirements.txt`: that relative
+# include breaks once the file is copied into the image, and it is
+# exactly what made the 1.27.0 deploy fail — the Dockerfile's final
+# deps check imported pywinrm/scapy/dns that no pip step had installed).
+# 2026-12-04 1.27.0 attempt 1: scanner build failed at the check
+# ("import pysnmp, pywinrm, scapy, dns" exit 1) and the rollback's
+# rebuild failed the same way (failed-rollback, app down) — fixed here.
+
+# Deep Discovery 1.27.0 pins (brief §2 / §15.3 — unpinned new deps are
+# how the another service crash loop recurs, so every new dep is pinned):
+#   pysnmp==7.1.21 — same pin as backend/requirements.txt (ARP sync
+#     1.10.7); re-installing the same pin is a no-op.
+#   pywinrm==0.5.0 — WinRM/CIM + PowerShell remoting (wmi_runner).
+#   dnspython==2.9.2 — forward/reverse DNS + AXFR (sweep_runner).
+#   scapy==2.8.0 — HOST capture helper only (scripts/capture_helper.py);
+#     installed in this image too so the pin is built once, but nothing
+#     in the container imports it — the helper runs on the host.
+#   paramiko==3.5.1 — SSH collector (scanner/ssh_runner.py, 1.28.0);
+#     same pin as backend/requirements.txt:24. The scanner Dockerfile
+#     probes for it at build time (the 1.17.15 Nikto SSL lesson).
+pysnmp==7.1.21
+pywinrm==0.5.0
+dnspython==2.9.2
+scapy==2.8.0
+paramiko==3.5.1

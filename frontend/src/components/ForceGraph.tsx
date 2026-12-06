@@ -39,6 +39,15 @@ import {
 } from 'd3-force'
 import type { Simulation, SimulationLinkDatum, SimulationNodeDatum } from 'd3-force'
 import type { DeviceType } from '../api/types'
+import type { IconSetId } from '../theme'
+
+export type GraphLayout = 'force' | 'hierarchical' | 'grid'
+
+/** Edge honesty (Deep Discovery §5.2, non-negotiable): CONFIRMED =
+ *  CDP/LLDP or FDB (solid); INFERRED = same subnet + ARP only
+ *  (dashed, muted); OBSERVED = flow only (dotted, never upgrades a
+ *  link, never creates a device). */
+export type LinkHonesty = 'confirmed' | 'inferred' | 'observed'
 
 export interface GraphNode {
   id: string
@@ -53,6 +62,9 @@ export interface GraphNode {
   radius: number
   /** Dashed outline when not active. */
   inactive?: boolean
+  /** Live hover text (hostname, IPs, MAC, vendor/model, switch/port,
+   *  VLANs, neighbours, status, last seen). Never a secret. */
+  tooltip?: string
 }
 
 export interface GraphEdge {
@@ -61,6 +73,11 @@ export interface GraphEdge {
   to: string
   kind: 'subnet' | 'service' | string
   label: string
+  /** Deep Discovery honesty; absent = the pre-1.27.0 edge kinds
+   *  (subnet/service) keep their existing rendering. */
+  linkType?: LinkHonesty
+  /** Live hover text for the link (type/protocol/ports/VLAN/evidence). */
+  tooltip?: string
 }
 
 export interface ForceGraphHandle {
@@ -79,6 +96,16 @@ interface ForceGraphProps {
   onNodeDoubleClick: (id: string) => void
   /** The parent keeps this ref for SVG/PNG export (serialisation). */
   svgRef: React.RefObject<SVGSVGElement>
+  /** Layout switcher (1.27.0): force-directed (default) +
+   *  hierarchical + grid. Non-force layouts pin nodes at computed
+   *  positions and stop the simulation. */
+  layout?: GraphLayout
+  /** Topology icon set (1.27.0): cisco / standard (default) / graphic. */
+  iconSet?: IconSetId
+  /** Click a link → its evidence (1.27.0). */
+  onEdgeClick?: (edgeId: string) => void
+  /** Edge currently selected (highlighted) by the parent. */
+  selectedEdgeId?: string | null
 }
 
 interface SimNode extends SimulationNodeDatum {
@@ -96,10 +123,58 @@ const MIN_ZOOM = 0.25
 const MAX_ZOOM = 4
 const CLICK_TOLERANCE_PX = 5
 
-/** Inline SVG icons (24x24 box, white fill) per device type. No emoji. */
-export function NodeIcon({ type }: { type: DeviceType | string }) {
+/** Inline SVG icons (24x24 box, white fill) per device type. No emoji.
+ *  Icon sets (1.27.0, brief §5.2): `standard` is the default generic
+ *  set; `cisco` uses Cisco-style stencils where a matching shape
+ *  exists and falls back to the standard glyph otherwise — never
+ *  blank, never a wrong vendor's stencil; `graphic` draws the same
+ *  shapes bolder with an outer ring. Mapping is by device type /
+ *  vendor / model, not per device. */
+export function NodeIcon({ type, variant = 'standard' }: { type: DeviceType | string; variant?: IconSetId }) {
   const f = '#ffffff'
-  switch (type) {
+  // Cisco stencils: distinct shapes for the network-device types.
+  // Anything without a Cisco shape falls through to the standard
+  // glyph below (the fallback rule).
+  if (variant === 'cisco') {
+    if (type === 'switch_router') {
+      return (
+        <g fill="none" stroke={f} strokeWidth="1.8">
+          <rect x="2" y="7" width="20" height="10" rx="2" />
+          <path d="M5 10 L19 14 M19 10 L5 14" />
+        </g>
+      )
+    }
+    if (type === 'router') {
+      return (
+        <g fill="none" stroke={f} strokeWidth="1.8">
+          <circle cx="12" cy="12" r="8" />
+          <path d="M5 10 L19 14 M19 10 L5 14" />
+        </g>
+      )
+    }
+    if (type === 'firewall') {
+      return (
+        <g fill={f}>
+          <rect x="3" y="5" width="18" height="4" rx="1" />
+          <rect x="3" y="11" width="18" height="4" rx="1" />
+          <rect x="3" y="17" width="18" height="3" rx="1" />
+          <rect x="8" y="5" width="1.6" height="15" fill="#0f172a" />
+          <rect x="15" y="5" width="1.6" height="15" fill="#0f172a" />
+        </g>
+      )
+    }
+    if (type === 'ap') {
+      return (
+        <g fill="none" stroke={f} strokeWidth="1.8">
+          <path d="M5 15 a10 10 0 0 1 14 0" />
+          <path d="M8 18 a6 6 0 0 1 8 0" />
+          <circle cx="12" cy="20" r="1.4" fill={f} stroke="none" />
+        </g>
+      )
+    }
+  }
+  const glyph = (() => {
+    switch (type) {
     case 'server':
       return (
         <g fill={f}>
@@ -271,17 +346,68 @@ export function NodeIcon({ type }: { type: DeviceType | string }) {
           <path d="M4 21 c0 -4.5 3.5 -7 8 -7 s8 2.5 8 7 z" />
         </g>
       )
+    case 'firewall':
+      return (
+        <g fill={f}>
+          <rect x="3" y="5" width="18" height="4" rx="1" />
+          <rect x="3" y="11" width="18" height="4" rx="1" />
+          <rect x="3" y="17" width="18" height="3" rx="1" />
+          <rect x="8" y="5" width="1.6" height="15" fill="#0f172a" />
+          <rect x="15" y="5" width="1.6" height="15" fill="#0f172a" />
+        </g>
+      )
+    case 'router':
+      return (
+        <g fill="none" stroke={f} strokeWidth="1.8">
+          <circle cx="12" cy="12" r="8" />
+          <path d="M5 10 L19 14 M19 10 L5 14" />
+        </g>
+      )
+    case 'ap':
+      return (
+        <g fill="none" stroke={f} strokeWidth="1.8">
+          <path d="M5 15 a10 10 0 0 1 14 0" />
+          <path d="M8 18 a6 6 0 0 1 8 0" />
+          <circle cx="12" cy="20" r="1.4" fill={f} stroke="none" />
+        </g>
+      )
+    case 'subnet':
+      return (
+        <g fill="none" stroke={f} strokeWidth="1.8">
+          <rect x="3" y="6" width="18" height="12" rx="2" />
+          <path d="M3 10 h18 M8 6 v12 M16 6 v12" />
+        </g>
+      )
+    case 'zone':
+      return (
+        <g fill="none" stroke={f} strokeWidth="1.8">
+          <rect x="3" y="3" width="18" height="18" rx="2" strokeDasharray="3 2" />
+          <circle cx="12" cy="12" r="4" fill={f} stroke="none" />
+        </g>
+      )
     default:
       return (
         <text x="12" y="17" textAnchor="middle" fontSize="15" fontWeight="700" fill={f}>
           ?
         </text>
       )
+    }
+  })()
+  // Graphic set: the same glyph, drawn bolder with an outer ring —
+  // readable in all four themes (white on the node's fill colour).
+  if (variant === 'graphic') {
+    return (
+      <g>
+        <circle cx="12" cy="12" r="11" fill="none" stroke={f} strokeWidth="1.2" opacity="0.7" />
+        {glyph}
+      </g>
+    )
   }
+  return glyph
 }
 
 const ForceGraph = forwardRef<ForceGraphHandle, ForceGraphProps>(function ForceGraph(
-  { nodes, edges, showLabels, selectedId, onNodeClick, onNodeDoubleClick, svgRef },
+  { nodes, edges, showLabels, selectedId, onNodeClick, onNodeDoubleClick, svgRef, layout = 'force', iconSet = 'standard', onEdgeClick, selectedEdgeId },
   ref,
 ) {
   const [transform, setTransform] = useState({ k: 1, x: 0, y: 0 })
@@ -303,6 +429,69 @@ const ForceGraph = forwardRef<ForceGraphHandle, ForceGraphProps>(function ForceG
   } | null>(null)
   const transformRef = useRef(transform)
   transformRef.current = transform
+  // 1.27.0 layout switcher: remembers whether the last layout was
+  // pinned, so returning to force-directed unpins the nodes.
+  const prevLayoutRef = useRef<GraphLayout>('force')
+
+  /** Compute pinned positions for the non-force layouts. Grid is
+   *  row-major; hierarchical layers by BFS depth from roots (nodes
+   *  with no incoming edge), one layer per hop. */
+  const applyLayoutPositions = useCallback((list: SimNode[], links: SimLink[]) => {
+    if (layout === 'grid') {
+      const cols = Math.max(1, Math.ceil(Math.sqrt(list.length)))
+      list.forEach((sn, i) => {
+        const col = i % cols
+        const row = Math.floor(i / cols)
+        sn.x = 120 + col * 170
+        sn.y = 90 + row * 120
+        sn.fx = sn.x
+        sn.fy = sn.y
+      })
+      return
+    }
+    // Hierarchical: BFS depth from roots.
+    const incoming = new Map<string, number>()
+    for (const l of links) {
+      const target = (l.target as SimNode).id
+      incoming.set(target, (incoming.get(target) ?? 0) + 1)
+    }
+    const depth = new Map<string, number>()
+    const queue: string[] = []
+    for (const sn of list) {
+      if ((incoming.get(sn.id) ?? 0) === 0) {
+        depth.set(sn.id, 0)
+        queue.push(sn.id)
+      }
+    }
+    const byIdLocal = new Map(list.map((sn) => [sn.id, sn]))
+    while (queue.length > 0) {
+      const cur = queue.shift()!
+      const d = depth.get(cur) ?? 0
+      for (const l of links) {
+        if ((l.source as SimNode).id !== cur) continue
+        const t = (l.target as SimNode).id
+        if (!depth.has(t)) {
+          depth.set(t, d + 1)
+          queue.push(t)
+        }
+      }
+    }
+    const layers = new Map<number, SimNode[]>()
+    for (const sn of list) {
+      const d = depth.get(sn.id) ?? 0
+      if (!layers.has(d)) layers.set(d, [])
+      layers.get(d)!.push(sn)
+    }
+    for (const [d, members] of layers) {
+      members.forEach((sn, i) => {
+        sn.x = 120 + d * 200
+        sn.y = 80 + i * Math.max(70, Math.min(120, 560 / Math.max(members.length, 1)))
+        sn.fx = sn.x
+        sn.fy = sn.y
+      })
+    }
+    void byIdLocal
+  }, [layout])
 
   /** Apply current simulation positions straight to the DOM. */
   const applyPositions = useCallback(() => {
@@ -392,12 +581,28 @@ const ForceGraph = forwardRef<ForceGraphHandle, ForceGraphProps>(function ForceG
       sim.alpha(Math.max(sim.alpha(), 0.5)).restart()
     }
     applyPositions()
+    // 1.27.0 layouts: non-force layouts pin nodes at computed
+    // positions and stop the simulation; returning to force unpins
+    // them and reheats it. Dragging still works in every layout
+    // (a dragged node re-pins at its new spot).
+    if (layout !== 'force') {
+      applyLayoutPositions(list, links)
+      simRef.current?.stop()
+      applyPositions()
+    } else if (prevLayoutRef.current !== 'force') {
+      for (const sn of list) {
+        sn.fx = undefined
+        sn.fy = undefined
+      }
+      simRef.current?.alpha(1).restart()
+    }
+    prevLayoutRef.current = layout
     return () => {
       // Do not stop the sim on unmount cleanup of this effect — the
       // same sim is reused across data changes; it is stopped on
       // component unmount below.
     }
-  }, [nodes, edges, applyPositions])
+  }, [nodes, edges, applyPositions, layout, applyLayoutPositions])
 
   // Stop the simulation on unmount.
   useEffect(() => {
@@ -556,6 +761,16 @@ const ForceGraph = forwardRef<ForceGraphHandle, ForceGraphProps>(function ForceG
             if (!a || !b) return null
             const snA = simNodesRef.current.get(e.from)
             const snB = simNodesRef.current.get(e.to)
+            // 1.27.0 honesty: confirmed = solid, inferred = dashed
+            // (muted), observed = dotted. Pre-1.27.0 kinds keep their
+            // existing rendering (subnet dashed, service solid).
+            const dash =
+              e.linkType === 'inferred' ? '6 4'
+              : e.linkType === 'observed' ? '2 3'
+              : e.linkType === 'confirmed' ? undefined
+              : e.kind === 'subnet' ? '5 4' : undefined
+            const opacity = e.linkType === 'inferred' || e.linkType === 'observed' ? 0.55 : 0.7
+            const isEdgeSelected = selectedEdgeId === e.id
             return (
               <g key={e.id}>
                 <line
@@ -567,12 +782,28 @@ const ForceGraph = forwardRef<ForceGraphHandle, ForceGraphProps>(function ForceG
                   y1={snA?.y ?? WORLD_H / 2}
                   x2={snB?.x ?? WORLD_W / 2}
                   y2={snB?.y ?? WORLD_H / 2}
-                  stroke={e.kind === 'service' ? '#0d9488' : e.kind === 'neighbour' ? '#7c3aed' : '#94a3b8'}
-                  strokeWidth={e.kind === 'service' || e.kind === 'neighbour' ? 2 : 1}
-                  strokeDasharray={e.kind === 'subnet' ? '5 4' : undefined}
-                  opacity={0.7}
+                  stroke={isEdgeSelected ? '#0f172a' : e.kind === 'service' ? '#0d9488' : e.kind === 'neighbour' ? '#7c3aed' : '#94a3b8'}
+                  strokeWidth={isEdgeSelected ? 3 : e.kind === 'service' || e.kind === 'neighbour' ? 2 : 1}
+                  strokeDasharray={dash}
+                  opacity={opacity}
+                  className={onEdgeClick ? 'cursor-pointer' : undefined}
+                  onClick={(ev) => {
+                    if (!onEdgeClick) return
+                    ev.stopPropagation()
+                    onEdgeClick(e.id)
+                  }}
+                  onKeyDown={(ev) => {
+                    if (!onEdgeClick) return
+                    if (ev.key === 'Enter' || ev.key === ' ') {
+                      ev.preventDefault()
+                      onEdgeClick(e.id)
+                    }
+                  }}
+                  tabIndex={onEdgeClick ? 0 : undefined}
+                  role={onEdgeClick ? 'button' : undefined}
+                  aria-label={onEdgeClick ? `Link ${e.label || `${e.from} to ${e.to}`} — activate for evidence` : undefined}
                 >
-                  <title>{e.label}</title>
+                  <title>{e.tooltip || e.label}</title>
                 </line>
                 {/* Edge labels: 'service' edges (topology) AND engine
                  *  edge kinds (subdomain / resolves / email /
@@ -614,6 +845,7 @@ const ForceGraph = forwardRef<ForceGraphHandle, ForceGraphProps>(function ForceG
                   if (s) onNodePointerDown(e, s)
                 }}
                 onDoubleClick={() => onNodeDoubleClick(n.id)}
+                onFocus={() => onNodeClick(n.id)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault()
@@ -626,9 +858,7 @@ const ForceGraph = forwardRef<ForceGraphHandle, ForceGraphProps>(function ForceG
                 aria-label={`${n.label}, ${n.deviceType}, ${n.sublabel || ''}`}
               >
                 <title>
-                  {n.label}
-                  {n.sublabel ? ` — ${n.sublabel}` : ''}
-                  {`\nType: ${n.deviceType} (inferred)\nClick for details · double-click for host detail`}
+                  {n.tooltip || `${n.label}${n.sublabel ? ` — ${n.sublabel}` : ''}\nType: ${n.deviceType} (inferred)\nClick for details · double-click to expand`}
                 </title>
                 <circle
                   r={n.radius}
@@ -639,7 +869,7 @@ const ForceGraph = forwardRef<ForceGraphHandle, ForceGraphProps>(function ForceG
                   strokeDasharray={n.inactive ? '4 3' : undefined}
                 />
                 <g transform={`translate(-8 -8) scale(${16 / 24})`}>
-                  <NodeIcon type={n.deviceType} />
+                  <NodeIcon type={n.deviceType} variant={iconSet} />
                 </g>
                 {showLabels && (
                   <>

@@ -25,9 +25,10 @@
  * in Settings" notice instead of an empty list.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import {
   api,
+  asArray,
   buildQuery,
   addEngineToInventory,
   archiveEngineRun,
@@ -69,16 +70,36 @@ import {
 } from '../../api/client'
 import { BULK_MAX, skippedCount } from '../../api/bulk'
 import { ConfirmDialog } from '../../components/ConfirmDialog'
+import DateRangePicker from '../../components/DateRangePicker'
 import { LifecycleBar } from '../../components/LifecycleBar'
 import { TargetListInput, type RunListReport } from '../../components/TargetListInput'
-import type { Device, EngineGraph, EngineResult, EngineRun, Scan, ValidateTargetsResponse } from '../../api/types'
+import type { AppUser, Device, EngineGraph, EngineResult, EngineRun, Scan, ValidateTargetsResponse } from '../../api/types'
 import { usePermissions } from '../../context/AuthContext'
 import ForceGraph, { type ForceGraphHandle, type GraphEdge, type GraphNode } from '../../components/ForceGraph'
 import { IntelButton, type IntelKind } from '../../components/IntelLookup'
 import { PageHeader } from '../../components/Layout'
+import { HelpGuideLink } from '../../components/HelpGuide'
 import { Badge, Button, Card, CardHeader, EmptyState, ErrorBox, Pagination, Skeleton, formatDateTime, formatDuration, statusColor, useToast } from '../../components/ui'
 import { PermissionNote } from '../../components/Access'
 import { countHosts, estimateScan, formatApproxDuration, formatScanEstimate, timeoutClause } from './scanEstimate'
+
+/** SNMP MIB groups (Deep Discovery 1.27.0, brief §2.1). Each is a
+ *  selectable group in the run form, all on by default. */
+export const SNMP_MIB_GROUPS: { key: string; label: string; desc: string }[] = [
+  { key: 'system_entity', label: 'System + ENTITY', desc: 'Model, vendor, serial, firmware, uptime, hardware inventory.' },
+  { key: 'interfaces', label: 'Interfaces', desc: 'Name, MAC, IP, speed, duplex, MTU, status, errors, octets.' },
+  { key: 'ip_tcp_udp', label: 'IP + TCP/UDP', desc: 'Addresses, routing table, listening sockets.' },
+  { key: 'arp', label: 'ARP', desc: 'IP↔MAC bindings — the reliable ARP path.' },
+  { key: 'bridge_fdb', label: 'Bridge / FDB', desc: 'MAC→port forwarding database (L2 topology input).' },
+  { key: 'vlan_qbridge', label: 'VLAN / Q-BRIDGE', desc: 'VLAN membership per port, per-VLAN FDB.' },
+  { key: 'stp', label: 'STP / RSTP', desc: 'Root bridge, root port, blocked ports, port states.' },
+  { key: 'lacp', label: 'LACP', desc: 'Port-channel members and state.' },
+  { key: 'poe', label: 'PoE', desc: 'Per-port PoE status and power draw.' },
+  { key: 'lldp_cdp', label: 'LLDP / CDP', desc: 'Neighbours (feeds the Neighbours capability).' },
+  { key: 'ospf_bgp', label: 'OSPF / BGP', desc: 'Neighbours, routes, AS state.' },
+  { key: 'host_resources', label: 'HOST-RESOURCES', desc: 'CPU, memory, disks, running software.' },
+  { key: 'wireless', label: 'Wireless', desc: 'APs, SSIDs, clients — best-effort, where the controller exposes them.' },
+]
 
 export interface EngineField {
   key: string
@@ -89,6 +110,10 @@ export interface EngineField {
   defaultValue?: string | number | boolean | string[]
   options?: { value: string; label: string }[]
   rows?: number
+  /** 1.28.1: for a credential_set field, only offer vault rows of
+   *  these kinds (e.g. firewall_api for the firewall run form).
+   *  Unset = every vault row, as before. */
+  credentialKinds?: string[]
 }
 
 export interface EngineConfig {
@@ -190,6 +215,7 @@ const RESULTS_PAGE_SIZE = 50
 export default function EnginePage({ config }: { config: EngineConfig }) {
   const { slug } = config
   const navigate = useNavigate()
+  const [searchParams] = useSearchParams()
   const { hasPermission, roleName } = usePermissions()
   const { push } = useToast()
   const canRun = hasPermission(`${slug}.run`)
@@ -228,6 +254,14 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
   const [error, setError] = useState('')
   const [disabled, setDisabled] = useState(false)
   const [showArchived, setShowArchived] = useState(false)
+  // 1.21.0 per-user visibility: superadmins can narrow the run list
+  // to one owner ('' = all owners, 'mine' = my own runs).
+  const [ownerFilter, setOwnerFilter] = useState('')
+  // 1.22.0: date filter on created_at ("Runs started in this
+  // range") — page state, not URL.
+  const [dateFrom, setDateFrom] = useState<string | undefined>(undefined)
+  const [dateTo, setDateTo] = useState<string | undefined>(undefined)
+  const [ownerUsers, setOwnerUsers] = useState<AppUser[]>([])
   // Bulk delete selection (Inventory/Reports pattern): checkboxes on
   // the runs list, ids only — the list shows one page of 50, so the
   // selection can never reach the BULK_MAX (1,000) cap from here.
@@ -243,7 +277,11 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
   const [resultsTotal, setResultsTotal] = useState(0)
   const [graph, setGraph] = useState<EngineGraph | null>(null)
   const [detailLoading, setDetailLoading] = useState(false)
-  const [tab, setTab] = useState<'results' | 'graph'>('results')
+  const [tab, setTab] = useState<'results' | 'graph' | 'mib'>('results')
+  // 1.27.0 SNMP MIB groups (brief §2.1): each group is a selectable
+  // walk in the run form — all on by default. Stored as the
+  // `mib_groups` run option, so a run records exactly what it walked.
+  const [mibGroups, setMibGroups] = useState<string[]>(SNMP_MIB_GROUPS.map((g) => g.key))
   const [search, setSearch] = useState('')
   const [kindFilter, setKindFilter] = useState('')
   const [formError, setFormError] = useState('')
@@ -259,7 +297,7 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
   const [actionBusy, setActionBusy] = useState('')
   const [handoffMsg, setHandoffMsg] = useState('')
   const [wordlists, setWordlists] = useState<WordlistInfo[]>([])
-  // Engine credentials (1.14.0 Prowler): the credential-set picker
+  // Credentials (1.14.0 Prowler): the credential-set picker
   // loads the vault rows (names only — secrets are never returned).
   const [credentials, setCredentials] = useState<EngineCredential[]>([])
   const hasCredentialField = config.fields.some((f) => f.kind === 'credential_set')
@@ -281,8 +319,8 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
   const loadRuns = useCallback(async () => {
     try {
       const list = config.isScanEngine
-        ? await listScanEngineRuns(slug, { archived: showArchived, limit: 50 })
-        : await listEngineRuns(slug, { archived: showArchived, limit: 50 })
+        ? await listScanEngineRuns(slug, { archived: showArchived, limit: 50, owner: ownerFilter || undefined, from: dateFrom, to: dateTo })
+        : await listEngineRuns(slug, { archived: showArchived, limit: 50, owner: ownerFilter || undefined, from: dateFrom, to: dateTo })
       setRuns(list as AnyRun[])
       // Prune a bulk selection to rows still present (e.g. after a
       // bulk delete, or when the archived filter flips).
@@ -303,12 +341,28 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
     } finally {
       setLoading(false)
     }
-  }, [config.isScanEngine, slug, showArchived])
+  }, [config.isScanEngine, slug, showArchived, ownerFilter, dateFrom, dateTo])
+
+  // 1.21.0: the owner filter's user list (superadmins only).
+  useEffect(() => {
+    if (!isSuperadmin) return
+    api.get('/users?limit=500').then((d) => setOwnerUsers(asArray<AppUser>(d))).catch(() => undefined)
+  }, [isSuperadmin])
 
   useEffect(() => {
     setLoading(true)
     loadRuns()
   }, [loadRuns])
+
+  // 1.28.0: deep-link to one run (?run=<id>) — the HostDetail
+  // Patch status card links back to the run that collected a
+  // version. Read once on mount; selecting the run loads its
+  // detail through the normal path.
+  const deepLinkRun = searchParams.get('run')
+  useEffect(() => {
+    if (deepLinkRun) setSelectedId(deepLinkRun)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // Effective timeout for this scan engine (1.10.1 item 7): the
   // Settings value, so the estimate can warn when it would exceed
@@ -609,6 +663,8 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
       if (v === undefined) continue
       options[f.key] = f.kind === 'number' ? Number(v) : v
     }
+    // 1.27.0: the SNMP run records which MIB groups it walked.
+    if (slug === 'snmp') options.mib_groups = mibGroups
     return options
   }
 
@@ -913,7 +969,14 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
   if (disabled) {
     return (
       <div>
-        <PageHeader title={config.title} sub={config.subtitle} />
+        {/* 1.30.4: the Help guide link still shows on a disabled
+            engine's page — the guide explains what the engine does
+            and how to turn it on. */}
+        <PageHeader
+          title={config.title}
+          sub={config.subtitle}
+          actions={<HelpGuideLink guideId={config.slug} />}
+        />
         <Card>
           <EmptyState
             title={`${config.title} is off`}
@@ -935,19 +998,15 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
         title={config.title}
         sub={config.subtitle}
         actions={
-          <span className="text-xs text-slate-500 dark:text-slate-400">{config.versionNote}</span>
+          <>
+            <HelpGuideLink guideId={config.slug} />
+            <span className="text-xs text-slate-500 dark:text-slate-400">{config.versionNote}</span>
+          </>
         }
       />
-      <p className="mb-4 max-w-3xl text-sm text-slate-600 dark:text-slate-300">{config.description}</p>
-      {config.notes.length > 0 && (
-        <Card className="mb-4">
-          <ul className="list-disc space-y-1 pl-5 text-sm text-slate-600 dark:text-slate-300">
-            {config.notes.map((n) => (
-              <li key={n}>{n}</li>
-            ))}
-          </ul>
-        </Card>
-      )}
+      {/* 1.30.4: the description paragraph and notes Card moved into
+          the Help guide (guide §1 is the config description, verbatim;
+          the notes are folded into the matching guide sections). */}
       {error && <ErrorBox message={error} onRetry={() => { setLoading(true); loadRuns() }} />}
 
       {/* Run form */}
@@ -1146,9 +1205,11 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
                       className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-600 dark:bg-slate-800"
                     >
                       <option value="">— Pick a credential set —</option>
-                      {credentials.map((c) => (
-                        <option key={c.id} value={c.id}>{c.name} ({c.provider})</option>
-                      ))}
+                      {credentials
+                        .filter((c) => !f.credentialKinds || f.credentialKinds.includes(c.kind))
+                        .map((c) => (
+                          <option key={c.id} value={c.id}>{c.name} ({c.provider})</option>
+                        ))}
                     </select>
                   )}
                   {f.kind !== 'checkbox' && f.help && <p className="mt-1 text-xs text-slate-500">{f.help}</p>}
@@ -1256,10 +1317,29 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
         <CardHeader
           title="Runs"
           actions={
-            <label className="flex items-center gap-2 text-sm">
-              <input type="checkbox" checked={showArchived} onChange={(e) => setShowArchived(e.target.checked)} />
-              Show archived
-            </label>
+            <div className="flex flex-wrap items-center gap-2">
+              {/* 1.21.0: superadmins can narrow to one owner's runs. */}
+              {isSuperadmin && (
+                <select aria-label="Filter runs by owner" className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-sm dark:border-slate-600 dark:bg-slate-800" value={ownerFilter} onChange={(e) => setOwnerFilter(e.target.value)}>
+                  <option value="">All owners</option>
+                  <option value="mine">Mine</option>
+                  {ownerUsers.map((u) => (
+                    <option key={String(u.id)} value={String(u.id)}>{u.username}</option>
+                  ))}
+                </select>
+              )}
+              {/* 1.22.0: date filter — runs started in this range. */}
+              <DateRangePicker
+                label="Runs started in this range"
+                from={dateFrom ?? null}
+                to={dateTo ?? null}
+                onChange={({ from: f, to: t }) => { setDateFrom(f); setDateTo(t) }}
+              />
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={showArchived} onChange={(e) => setShowArchived(e.target.checked)} />
+                Show archived
+              </label>
+            </div>
           }
         />
         {canDelete && (
@@ -1302,6 +1382,7 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
                   <th className="py-2 pr-2">Status</th>
                   <th className="py-2 pr-2">Found</th>
                   <th className="py-2 pr-2">Started</th>
+                  <th className="py-2 pr-2">Owner</th>
                   <th className="py-2 pr-2">Elapsed</th>
                   <th className="py-2" />
                 </tr>
@@ -1336,6 +1417,7 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
                       </td>
                       <td className="py-2 pr-2 text-slate-600 dark:text-slate-300">{found}</td>
                       <td className="py-2 pr-2 text-slate-600 dark:text-slate-300">{formatDateTime(r.created_at)}</td>
+                      <td className="py-2 pr-2 text-xs text-slate-600 dark:text-slate-300">{r.owner_username ?? '—'}</td>
                       <td className="py-2 pr-2 text-slate-600 dark:text-slate-300">
                         {r.elapsed_seconds != null ? formatDuration(r.elapsed_seconds) : '—'}
                       </td>
@@ -1534,7 +1616,46 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
             >
               Graph
             </button>
+            {slug === 'snmp' && (
+              <button
+                type="button"
+                onClick={() => setTab('mib')}
+                className={`px-3 py-2 text-sm font-medium ${tab === 'mib' ? 'border-b-2 border-teal-600 text-teal-700 dark:text-teal-300' : 'text-slate-500'}`}
+              >
+                MIB groups
+              </button>
+            )}
           </div>
+
+          {tab === 'mib' && slug === 'snmp' && (
+            <div className="mt-4">
+              <p className="text-sm text-slate-600 dark:text-slate-300">
+                Which MIB groups the next run walks. All on by default — untick a group to skip it. The run records exactly which groups it walked.
+              </p>
+              <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                {SNMP_MIB_GROUPS.map((g) => {
+                  const on = mibGroups.includes(g.key)
+                  return (
+                    <label key={g.key} className="flex cursor-pointer items-start gap-2 rounded-lg border border-slate-200 px-3 py-2 text-sm dark:border-slate-700">
+                      <input
+                        type="checkbox"
+                        className="mt-0.5 h-4 w-4 accent-teal-600"
+                        checked={on}
+                        onChange={() => setMibGroups((prev) => (on ? prev.filter((k) => k !== g.key) : [...prev, g.key]))}
+                      />
+                      <span>
+                        <span className="block font-medium">{g.label}</span>
+                        <span className="block text-xs text-slate-500 dark:text-slate-400">{g.desc}</span>
+                      </span>
+                    </label>
+                  )
+                })}
+              </div>
+              <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">
+                SNMP v3 (USM — noAuthNoPriv, authNoPriv, authPriv; MD5/SHA auth, DES/3DES/AES priv) uses the vault credential picked in Settings → Credentials. The trap listener is a session, not a run — see Settings → SNMP deep discovery.
+              </p>
+            </div>
+          )}
 
           {tab === 'results' && (
             <div className="mt-4">
@@ -1608,7 +1729,7 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
                   </div>
                 )
               ) : results.length === 0 ? (
-                <EmptyState title="No results" sub={isActiveStatus(selectedStatus) ? 'The run is still going — results appear here as they are stored.' : 'This run found nothing, or nothing matches the filter.'} />
+                <EmptyState title="No results yet" sub={isActiveStatus(selectedStatus) ? 'The run is still going — results appear here as they are stored.' : 'This run found nothing, or nothing matches the filter — try clearing the filter or running the engine again.'} />
               ) : (
                 <>
                   <div className="overflow-x-auto">

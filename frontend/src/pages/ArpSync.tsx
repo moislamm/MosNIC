@@ -19,6 +19,7 @@ import type { ArpConflict, ArpEntry, ArpPurgeIn, ArpSource, ArpSyncRun } from '.
 import { ARP_KIND_LABELS, ARP_METHOD_LABELS } from '../api/types'
 import { Badge, Button, Card, EmptyState, ErrorBox, Modal, Skeleton, formatDateTime, useToast } from '../components/ui'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
 import { PermissionNote } from '../components/Access'
 import { useAuth } from '../context/AuthContext'
 
@@ -579,7 +580,9 @@ export default function ArpSync() {
   if (loading) {
     return (
       <div>
-        <PageHeader title="ARP sync" sub="MAC addresses from your router and firewall ARP tables." />
+        <PageHeader title="ARP sync" sub="MAC addresses from your router and firewall ARP tables."
+          actions={<HelpGuideLink guideId="arp-sync" />}
+        />
         <Skeleton className="h-80" />
       </div>
     )
@@ -641,8 +644,8 @@ export default function ArpSync() {
     <div>
       <PageHeader
         title="ARP sync"
-        sub="MAC addresses from your router and firewall ARP tables — so devices show a vendor without a scan ever seeing Layer 2."
-        actions={
+        sub="MAC addresses from your router and firewall ARP tables."
+        actions={<><HelpGuideLink guideId="arp-sync" />{
           <div className="flex items-center gap-3">
             {canSync && (
               <Button type="button" disabled={syncingAll || sources.length === 0} onClick={syncAll}>
@@ -660,7 +663,7 @@ export default function ArpSync() {
             )}
             <Badge color="slate">Sources: {sources.filter((s) => s.enabled).length} enabled / {sources.length} total</Badge>
           </div>
-        }
+        }</>}
       />
       {!canSync && (
         <div className="mb-4 max-w-3xl">

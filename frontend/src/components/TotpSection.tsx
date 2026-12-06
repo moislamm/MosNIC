@@ -44,9 +44,14 @@ interface TotpSetup {
 export default function TotpSection({
   totpToken,
   onDone,
+  bare,
 }: {
   totpToken?: string | null
   onDone?: () => void
+  /** 1.25.0: render the setup flow without the outer card or title
+   *  — the merged "Two-factor authentication" card on the Settings
+   *  page supplies both. Defaults to the standalone card. */
+  bare?: boolean
 }) {
   const { push } = useToast()
   const [status, setStatus] = useState<TotpStatus | null>(null)
@@ -144,6 +149,9 @@ export default function TotpSection({
   }
 
   if (loading) {
+    if (bare) {
+      return <p className="text-sm text-slate-500 dark:text-slate-400">Loading…</p>
+    }
     return (
       <Card className="p-6">
         <h2 className="mb-2 text-base font-semibold">Two-factor authentication</h2>
@@ -152,9 +160,8 @@ export default function TotpSection({
     )
   }
 
-  return (
-    <Card className="p-6">
-      <h2 className="mb-2 text-base font-semibold">Two-factor authentication</h2>
+  const body = (
+    <>
       <p className="mb-4 text-sm text-slate-500 dark:text-slate-400">
         Adds a 6-digit code from an authenticator app (Google Authenticator, Authy, 1Password…)
         to your sign-in. It applies to local sign-ins only — users signed in via RADIUS skip
@@ -290,6 +297,14 @@ export default function TotpSection({
           <Button onClick={startSetup} disabled={busy}>{busy ? 'Starting…' : 'Set up two-factor authentication'}</Button>
         </div>
       )}
+    </>
+  )
+
+  if (bare) return body
+  return (
+    <Card className="p-6">
+      <h2 className="mb-2 text-base font-semibold">Two-factor authentication</h2>
+      {body}
     </Card>
   )
 }

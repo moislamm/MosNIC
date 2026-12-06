@@ -7,6 +7,7 @@ import { LifecycleBar } from '../components/LifecycleBar'
 import { PermissionNote } from '../components/Access'
 import { usePermissions } from '../context/AuthContext'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
 
 const CHANNELS = ['email', 'telegram', 'webhook'] as const
 
@@ -14,6 +15,10 @@ const EVENT_TYPES = [
   { value: 'scan_completed', label: 'Scan completed' },
   { value: 'scan_failed', label: 'Scan failed' },
   { value: 'vulnerability_found', label: 'Vulnerability found (critical/high)' },
+  // 1.23.0 MISP light IOC feeds: the nightly CVE-watch step alerts
+  // through deliver_event_notifications ("cve_watch") when a watched
+  // vendor/product gains a new CVE.
+  { value: 'cve_watch', label: 'CVE watch: new CVE for a watched product' },
   { value: 'scheduled_scan_failed', label: 'Scheduled scan failed' },
   { value: 'new_host', label: 'New host discovered' },
   { value: 'rogue_device', label: 'Unknown device discovered (rogue)' },
@@ -22,6 +27,20 @@ const EVENT_TYPES = [
   { value: 'port_closed', label: 'Port closed' },
   { value: 'service_changed', label: 'Service changed' },
   { value: 'os_changed', label: 'OS changed' },
+  // 1.18.0 syslog ingest: the receiver raises these via
+  // deliver_event_notifications (email copy in notifications.py) —
+  // they are notification rules, NOT webhook subscriptions
+  // (WEBHOOK_EVENTS in types.ts only fires the four backend events).
+  { value: 'syslog_rate_alert', label: 'Syslog: a source is sending too fast' },
+  { value: 'syslog_flood_alert', label: 'Syslog: a source is flooding' },
+  { value: 'syslog_source_silent', label: 'Syslog: a source has gone quiet' },
+  { value: 'syslog_parse_failures', label: 'Syslog: many lines could not be read' },
+  { value: 'syslog_receiver_down', label: 'Syslog: the receiver is down' },
+  { value: 'syslog_disk_guard', label: 'Syslog: intake paused — disk low' },
+  // 1.29.0 Config drift: one nightly summary for NEW High/Critical
+  // drift findings (fire-once per drift, patch_alerts pattern).
+  // Low/Medium/Info findings never notify.
+  { value: 'config_drift', label: 'Config drift: new high/critical drift (nightly summary)' },
 ]
 
 function configString(config: Record<string, unknown> | null | undefined, key: string): string {
@@ -261,7 +280,9 @@ export default function Notifications() {
   if (loading) {
     return (
       <div>
-        <PageHeader title="Notifications" sub="How MosNIC alerts you" />
+        <PageHeader title="Notifications" sub="How MosNIC alerts you"
+          actions={<HelpGuideLink guideId="notifications" />}
+        />
         <Skeleton className="h-80" />
       </div>
     )
@@ -270,41 +291,47 @@ export default function Notifications() {
 
   return (
     <div>
-      <PageHeader title="Notifications" sub="Email, Telegram and webhook alerts for scan events — these are your own rules; every user manages theirs in My settings" />
+      <PageHeader title="Notifications" sub="How MosNIC alerts you"
+        actions={<HelpGuideLink guideId="notifications" />}
+      />
       {!canManage && (
         <div className="mb-4 space-y-1">
           <PermissionNote permission="notifications.manage" action="managing notification settings" />
         </div>
       )}
-      <div className="grid max-w-3xl gap-4">
-        <div className="flex rounded-lg border border-slate-300 dark:border-slate-600" role="tablist" aria-label="Active or archived notification settings">
-          {(['active', 'archived'] as const).map((t) => (
-            <button
-              key={t}
-              type="button"
-              role="tab"
-              aria-selected={tab === t}
-              onClick={() => {
-                setTab(t)
-                setSelectedIds(new Set())
-              }}
-              className={`px-3 py-2 text-sm font-medium ${tab === t ? 'bg-teal-600 text-white' : 'bg-white text-slate-700 hover:bg-slate-100 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'} ${t === 'active' ? 'rounded-l-lg' : 'rounded-r-lg'}`}
-            >
-              {tabLabel(t, t === 'active' ? 'Active' : 'Archived')}
-            </button>
-          ))}
-        </div>
-        {canManage && (
-          <LifecycleBar
-            count={selectedIds.size}
-            onArchive={canArchive && tab === 'active' ? bulkArchive : undefined}
-            archiveLabel="Archive"
-            onDelete={canDelete ? () => setBulkDeleting(true) : undefined}
-            onClear={() => setSelectedIds(new Set())}
-            busy={bulkBusy}
-          />
-        )}
-        <Card className="p-6">
+      {/* 1.20.0 small UI fixes: the Active/Archived tabs and the bulk-action
+          bar sit at page level above the grid (spanning both columns) so
+          they are not squeezed into half the width; the grid holds only
+          the two cards, side by side on wide screens. */}
+      <div className="mb-4 flex rounded-lg border border-slate-300 dark:border-slate-600" role="tablist" aria-label="Active or archived notification settings">
+        {(['active', 'archived'] as const).map((t) => (
+          <button
+            key={t}
+            type="button"
+            role="tab"
+            aria-selected={tab === t}
+            onClick={() => {
+              setTab(t)
+              setSelectedIds(new Set())
+            }}
+            className={`px-3 py-2 text-sm font-medium ${tab === t ? 'bg-teal-600 text-white' : 'bg-white text-slate-700 hover:bg-slate-100 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'} ${t === 'active' ? 'rounded-l-lg' : 'rounded-r-lg'}`}
+          >
+            {tabLabel(t, t === 'active' ? 'Active' : 'Archived')}
+          </button>
+        ))}
+      </div>
+      {canManage && (
+        <LifecycleBar
+          count={selectedIds.size}
+          onArchive={canArchive && tab === 'active' ? bulkArchive : undefined}
+          archiveLabel="Archive"
+          onDelete={canDelete ? () => setBulkDeleting(true) : undefined}
+          onClear={() => setSelectedIds(new Set())}
+          busy={bulkBusy}
+        />
+      )}
+      <div className="grid gap-4 lg:grid-cols-2">
+        <Card className="min-w-0 p-6">
           <h2 className="mb-1 text-base font-semibold">Your notification settings</h2>
           <p className="mb-4 text-sm text-slate-500 dark:text-slate-400">
             Each row sends one event type over one channel. Use Test to verify a channel before relying on it.
@@ -393,23 +420,7 @@ export default function Notifications() {
           </p>
         </Card>
 
-        <ConfirmDialog
-          open={!!deleting}
-          onClose={() => setDeleting(null)}
-          onConfirm={removeRow}
-          title="Delete notification setting?"
-          message={`Delete the ${deleting?.channel} alert for “${deleting?.event_type}”? This cannot be undone.`}
-        />
-
-        <ConfirmDialog
-          open={bulkDeleting}
-          onClose={() => setBulkDeleting(false)}
-          onConfirm={bulkDelete}
-          title="Delete notification settings?"
-          message={`Delete ${selectedIds.size} selected notification setting${selectedIds.size === 1 ? '' : 's'}? This cannot be undone.`}
-        />
-
-        <Card className="p-6">
+        <Card className="min-w-0 p-6">
           <h2 className="mb-4 text-base font-semibold">Add notification setting</h2>
           <form onSubmit={createRow}>
             <Field label="Channel" htmlFor="ntf-channel" hint={channelHint(newChannel)}>
@@ -455,6 +466,24 @@ export default function Notifications() {
           </form>
         </Card>
       </div>
+
+      {/* Dialogs are fixed overlays; they live outside the grid so the
+          grid holds exactly the two cards (1.20.0). */}
+      <ConfirmDialog
+        open={!!deleting}
+        onClose={() => setDeleting(null)}
+        onConfirm={removeRow}
+        title="Delete notification setting?"
+        message={`Delete the ${deleting?.channel} alert for “${deleting?.event_type}”? This cannot be undone.`}
+      />
+
+      <ConfirmDialog
+        open={bulkDeleting}
+        onClose={() => setBulkDeleting(false)}
+        onConfirm={bulkDelete}
+        title="Delete notification settings?"
+        message={`Delete ${selectedIds.size} selected notification setting${selectedIds.size === 1 ? '' : 's'}? This cannot be undone.`}
+      />
     </div>
   )
 }

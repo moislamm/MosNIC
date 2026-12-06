@@ -261,4 +261,9 @@ def test_roles_permissions_shape_is_groups_object(client, auth_headers):
         assert g["group"]
         assert isinstance(g["permissions"], list) and g["permissions"]
         for p in g["permissions"]:
-            assert p["key"] in body["all_permissions"]
+            # 1.30.0 audit G11: masterscan.view is catalogued in its
+            # group but UNGRANTED (not in all_permissions — Master
+            # Scan has not landed). Every other group key is
+            # grantable, so it must be in all_permissions.
+            assert p["key"] in body["all_permissions"] or \
+                p["key"] == "masterscan.view", p

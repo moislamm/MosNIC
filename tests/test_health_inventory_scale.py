@@ -412,7 +412,7 @@ def test_system_docker_endpoint(client, auth_headers):
     # Every surfaced container (if any) is a MosNIC container.
     for c in body["containers"]:
         assert c["name"].startswith("mosnic-") or c["name"] == "nnic-zap"
-    # This build VM has no Docker socket, so the honest answer is
+    # This build environment has no Docker socket, so the honest answer is
     # available=False; on a host WITH a socket the endpoint still
     # returns 200 with the real list — assert consistently either way.
     if not os.path.exists("/var/run/docker.sock"):

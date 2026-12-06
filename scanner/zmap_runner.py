@@ -30,7 +30,7 @@ still applies).
 
 Output: -O json, one JSON object per responding host per line
 (NDJSON). Schema is from the field list, NOT a live run (no live run
-was possible on the build VM — raw sockets denied): {"saddr",
+was possible on the build environment — raw sockets denied): {"saddr",
 "daddr", "ttl", "sport", "dport", "classification": "tcp_synack",
 "success": 1, ...}. Re-check against a live LAN capture at deploy
 time. Only success==1 rows are open ports.

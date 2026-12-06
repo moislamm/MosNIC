@@ -1,8 +1,8 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Link, useLocation, useSearchParams } from 'react-router-dom'
-import { api, asArray, buildQuery, getBranding, getBrandingLogoUrl, getErrorMessage, listArpSources, saveBlob } from '../api/client'
+import { api, asArray, buildQuery, getBranding, getBrandingLogoUrl, getBrandingTemplate, getErrorMessage, getTemplateLogoUrl, listArpSources, listBrandingTemplates, saveBlob } from '../api/client'
 import { BULK_MAX, bulkDeleteByIds, fetchAllMatching, skippedCount } from '../api/bulk'
-import type { ArpSource, AssetClass, Finding, Device, ReportBranding, ReportChart, ReportItem, Scan, TagInfo } from '../api/types'
+import type { AppUser, ArpSource, AssetClass, Finding, Device, ReportBranding, ReportBrandingTemplate, ReportChart, ReportItem, Scan, TagInfo } from '../api/types'
 import { SEVERITY_ORDER } from '../api/types'
 import { FindingDetail, SeverityBadge, SourceBadge, findingCves, findingCvssScore, findingSource, nvdUrl, sourceLabel } from '../components/Findings'
 import { Badge, Button, Card, EmptyState, ErrorBox, Field, Skeleton, Spinner, formatDateTime, inputCls, statusColor, useToast } from '../components/ui'
@@ -12,7 +12,10 @@ import { LifecycleBar } from '../components/LifecycleBar'
 import { PermissionNote } from '../components/Access'
 import { usePermissions } from '../context/AuthContext'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
 import { effectiveRange, isoToLocalDate, parseRange, rangePresetLabel } from '../api/dashboard'
+
+import { REPORT_TYPES, TYPE_LABELS, type ReportType } from '../api/reportTypes'
 
 /** PDF and CSV only. The backend used to offer xlsx/json/xml; those
  *  formats are gone — never render a button for them, even for legacy
@@ -20,25 +23,7 @@ import { effectiveRange, isoToLocalDate, parseRange, rangePresetLabel } from '..
  *  the requested format on demand via ?format=). */
 const FORMATS = ['pdf', 'csv'] as const
 
-type ReportType = 'inventory' | 'scan' | 'vulnerability' | 'executive' | 'ports' | 'port-changes'
-  | 'arp-inventory' | 'arp-changes' | 'arp-conflicts' | 'arp-sources'
-
 const ARP_TYPES: ReportType[] = ['arp-inventory', 'arp-changes', 'arp-conflicts', 'arp-sources']
-
-const REPORT_TYPES: { value: ReportType; label: string; desc: string }[] = [
-  { value: 'inventory', label: 'Inventory', desc: 'Every device on the network, with its open ports and services.' },
-  { value: 'scan', label: 'Scan results', desc: 'Everything one scan found — hosts, ports, services and findings.' },
-  { value: 'vulnerability', label: 'Vulnerability report', desc: 'Security findings from vulnerability scans, worst first.' },
-  { value: 'executive', label: 'Executive summary', desc: 'The big picture for leadership — what matters, and what needs doing.' },
-  { value: 'ports', label: 'Ports', desc: 'Every open port, by service and by number.' },
-  { value: 'port-changes', label: 'Port changes', desc: 'Which ports opened or closed over a date range, and on which devices.' },
-  { value: 'arp-inventory', label: 'ARP inventory', desc: 'What hosts and MACs the ARP sync knows about right now, with vendors and coverage.' },
-  { value: 'arp-changes', label: 'ARP changes', desc: 'What changed in the ARP data over a date range — new hosts, MAC changes, entries gone stale.' },
-  { value: 'arp-conflicts', label: 'ARP conflicts', desc: 'MAC disagreements waiting for your decision, plus what was already decided.' },
-  { value: 'arp-sources', label: 'ARP sources', desc: 'Is the ARP sync itself healthy, and does it cover the network?' },
-]
-
-const TYPE_LABELS: Record<string, string> = Object.fromEntries(REPORT_TYPES.map((t) => [t.value, t.label]))
 
 const TIERS = [
   { value: 'executive', label: 'For leadership (Executive)', short: 'Leadership', desc: 'Short and in plain words — what matters, and what happens if it is ignored.' },
@@ -69,6 +54,20 @@ const ALL_SECTIONS = [
   { key: 'arp_conflicts', label: 'Conflicts' },
   { key: 'arp_sources', label: 'Sync sources' },
   { key: 'arp_vendors', label: 'Vendors' },
+  // Syslog ingest (1.18.3): the four sections the backend syslog
+  // report type renders (services/reports.py §10.1).
+  { key: 'syslog_summary', label: 'Summary' },
+  { key: 'syslog_talkers', label: 'Top talkers' },
+  { key: 'syslog_alerts', label: 'Alerts' },
+  { key: 'syslog_reviews', label: 'Reviews pending' },
+  // Traffic (1.30.5): the six sections the backend traffic report
+  // type renders (services/reports.py §7).
+  { key: 'traffic_summary', label: 'Summary' },
+  { key: 'traffic_talkers', label: 'Top talkers' },
+  { key: 'traffic_apps', label: 'Top applications' },
+  { key: 'traffic_domains', label: 'Top domains' },
+  { key: 'traffic_unidentified', label: 'Unidentified devices' },
+  { key: 'traffic_ioc', label: 'IOC flow matches' },
   // Report charts (1.17.16, report-charts-brief.md §5.4): one label
   // per chart key. A chart is one section — ticking it off removes it
   // from the PDF, the on-screen view and the CSV table.
@@ -92,6 +91,19 @@ const ALL_SECTIONS = [
   { key: 'chart_conflicts', label: 'Conflicts by source' },
   { key: 'chart_age', label: 'Conflicts by age' },
   { key: 'chart_runs', label: 'Runs by outcome' },
+  // 1.29.0 Config drift (1.30.0 audit G2): the per-finding rows
+  // section the backend config_drift type renders
+  // (reports.py _TYPE_SECTIONS). Offered only for config_drift.
+  { key: 'config_drift_devices', label: 'Drift findings' },
+  // 1.30.1 D7 (executive roll-up): the compact counts blocks the
+  // executive report type renders (reports.py _EXEC_SECTIONS).
+  // 'log_ingest' is the pre-existing syslog leg — it was never
+  // offered here, so UI-created executive reports silently lost it;
+  // offering it makes the syslog roll-up actually appear.
+  { key: 'log_ingest', label: 'Log ingest' },
+  { key: 'config_drift_summary', label: 'Drift summary' },
+  { key: 'patch_summary', label: 'Patch summary' },
+  { key: 'flow_summary', label: 'Flow summary' },
 ] as const
 
 /** ARP grouping / sorting options (1.16.0, arp-reports-brief.md §4.4).
@@ -169,13 +181,42 @@ const SECTIONS_BY_TYPE: Record<ReportType, string[]> = {
   inventory: ['summary', 'devices', 'engine_results', 'ports', 'services', 'recommendations', 'chart_os', 'chart_class', 'chart_services'],
   scan: ['summary', 'devices', 'ports', 'services', 'vulnerabilities', 'engine_results', 'recommendations', 'chart_severity', 'chart_posture', 'chart_services', 'chart_outcome'],
   vulnerability: ['summary', 'vulnerabilities', 'engine_results', 'recommendations', 'chart_severity', 'chart_cvss', 'chart_source', 'chart_hosts'],
-  executive: ['summary', 'devices', 'vulnerabilities', 'recommendations', 'chart_severity', 'chart_posture', 'chart_changes'],
+  // 1.30.1 D7 (executive roll-up): the executive type rolls up all
+  // engines — the syslog leg ('log_ingest') plus the drift, patch
+  // and flow counts blocks. The backend drops 'devices' /
+  // 'vulnerabilities' at the executive tier (pre-existing); the
+  // roll-up keys below survive _resolve_sections.
+  executive: ['summary', 'devices', 'vulnerabilities', 'recommendations', 'chart_severity', 'chart_posture', 'chart_changes', 'log_ingest', 'config_drift_summary', 'patch_summary', 'flow_summary'],
   ports: ['summary', 'devices', 'ports', 'services', 'recommendations', 'chart_services', 'chart_ports', 'chart_os'],
   'port-changes': ['summary', 'port_changes', 'devices', 'chart_changes', 'chart_trend'],
   'arp-inventory': ['summary', 'arp_entries', 'arp_vendors', 'recommendations', 'chart_vendors', 'chart_arp_sources', 'chart_interfaces'],
   'arp-changes': ['summary', 'arp_changes', 'recommendations', 'chart_arp_changes', 'chart_arp_change_sources'],
   'arp-conflicts': ['summary', 'arp_conflicts', 'recommendations', 'chart_conflicts', 'chart_age'],
   'arp-sources': ['summary', 'arp_sources', 'recommendations', 'chart_arp_sources', 'chart_runs'],
+  syslog: ['syslog_summary', 'syslog_talkers', 'syslog_alerts', 'syslog_reviews'],
+  // 1.30.5 NetFlow traffic analysis (backend _TYPE_SECTIONS,
+  // reports.py §7): summary, talkers, apps, domains, unidentified,
+  // IOC matches. The backend owns the section keys; these are the
+  // sections the UI offers.
+  traffic: ['traffic_summary', 'traffic_talkers', 'traffic_apps', 'traffic_domains', 'traffic_unidentified', 'traffic_ioc'],
+  // 1.27.0 Deep Discovery report types (brief §7). The backend owns
+  // the section keys; these are the sections the UI offers per type.
+  topology: ['summary', 'devices', 'ports', 'engine_results', 'recommendations'],
+  'device-detail': ['summary', 'devices', 'ports', 'services', 'vulnerabilities', 'changes', 'recommendations'],
+  change: ['summary', 'changes', 'devices', 'recommendations'],
+  correlation: ['summary', 'devices', 'changes', 'recommendations'],
+  'firewall-rules': ['summary', 'devices', 'vulnerabilities', 'recommendations'],
+  'firewall-nat': ['summary', 'devices', 'recommendations'],
+  'firewall-security': ['summary', 'recommendations'],
+  // 1.28.0 patch tracking: counts + per-device rows (devices) + the
+  // CVE appendix (vulnerabilities) + recommendations. The backend
+  // owns the section keys; these are the sections the UI offers.
+  patch: ['summary', 'devices', 'vulnerabilities', 'recommendations'],
+  // 1.29.0 Config drift (backend _TYPE_SECTIONS, reports.py:325):
+  // summary, per-finding rows, recommendations. The backend owns
+  // the section keys; 'config_drift_devices' is in the backend
+  // ALL_SECTIONS, so the requested list survives _resolve_sections.
+  config_drift: ['summary', 'config_drift_devices', 'recommendations'],
 }
 
 const SCOPES = [
@@ -299,6 +340,11 @@ export default function Reports() {
   const [title, setTitle] = useState('')
   const [type, setType] = useState<ReportType>(callerReportType ?? 'inventory')
   const [format, setFormat] = useState<(typeof FORMATS)[number]>('pdf')
+  // Branding template (1.26.0): "" means the Default (today's
+  // branding); any other value is a template id, sent as
+  // template_id and recorded on the report.
+  const [templates, setTemplates] = useState<ReportBrandingTemplate[]>([])
+  const [templateId, setTemplateId] = useState('')
   const [tier, setTier] = useState<'executive' | 'senior' | 'junior'>('senior')
   const [scope, setScope] = useState<Scope>(callerRange ? 'date' : 'all')
   const [scanId, setScanId] = useState('')
@@ -360,6 +406,10 @@ export default function Reports() {
   // report type. Same pattern as Inventory / Scan History.
   const [searchParams] = useSearchParams()
   const [listSearch, setListSearch] = useState(searchParams.get('search') || '')
+  // 1.21.0 per-user visibility: superadmins can narrow the list to
+  // one owner's reports ('' = all owners, 'mine' = my own reports).
+  const [ownerFilter, setOwnerFilter] = useState('')
+  const [ownerUsers, setOwnerUsers] = useState<AppUser[]>([])
   const [counts, setCounts] = useState<{ active: number | null; archived: number | null }>({ active: null, archived: null })
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const [deleting, setDeleting] = useState<ReportItem | null>(null)
@@ -397,6 +447,41 @@ export default function Reports() {
   // logo + organisation name as the generated PDFs.
   const [branding, setBranding] = useState<ReportBranding | null>(null)
   const [brandingLogoUrl, setBrandingLogoUrl] = useState<string | null>(null)
+  // The header for the report being viewed (1.26.0, §2.2): the
+  // report's OWN template, not the live branding — a report keeps
+  // its look even when its template is later edited. Null means the
+  // Default (the live branding above).
+  const [viewBranding, setViewBranding] = useState<ReportBranding | null>(null)
+  const [viewBrandingLogoUrl, setViewBrandingLogoUrl] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!viewing) {
+      setViewBranding(null)
+      setViewBrandingLogoUrl(null)
+      return
+    }
+    if (!viewing.template_id) {
+      setViewBranding(branding)
+      setViewBrandingLogoUrl(brandingLogoUrl)
+      return
+    }
+    let cancelled = false
+    getBrandingTemplate(viewing.template_id)
+      .then(async (t) => {
+        if (cancelled) return
+        setViewBranding(t)
+        setViewBrandingLogoUrl(t.logo_url ? await getTemplateLogoUrl(t.id) : null)
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setViewBranding(branding)
+          setViewBrandingLogoUrl(brandingLogoUrl)
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [viewing, branding, brandingLogoUrl])
 
   // Tab counts (X-Total-Count via a 1-row fetch; null when the backend
   // does not send the header — the tabs then show without counts).
@@ -405,17 +490,17 @@ export default function Reports() {
   const refreshCounts = useCallback(() => {
     for (const archived of [false, true]) {
       api
-        .getPage<ReportItem>(`/reports${buildQuery({ search: listSearch.trim() || undefined, archived: archived ? true : undefined, limit: 1 })}`)
+        .getPage<ReportItem>(`/reports${buildQuery({ search: listSearch.trim() || undefined, owner: ownerFilter || undefined, archived: archived ? true : undefined, limit: 1 })}`)
         .then(({ total }) => setCounts((prev) => ({ ...prev, [archived ? 'archived' : 'active']: total })))
         .catch(() => undefined)
     }
-  }, [listSearch])
+  }, [listSearch, ownerFilter])
 
   const load = useCallback(
     (quiet = false) => {
       if (!quiet) setLoading(true)
       api
-        .get(`/reports${buildQuery({ search: listSearch.trim() || undefined, archived: tab === 'archived' ? true : undefined })}`)
+        .get(`/reports${buildQuery({ search: listSearch.trim() || undefined, owner: ownerFilter || undefined, archived: tab === 'archived' ? true : undefined })}`)
         .then((d) => setReports(asArray<ReportItem>(d)))
         .catch((e) => setError(getErrorMessage(e)))
         .finally(() => {
@@ -425,15 +510,23 @@ export default function Reports() {
       // refreshCounts() explicitly instead.
       if (!quiet) refreshCounts()
     },
-    [tab, refreshCounts, listSearch],
+    [tab, refreshCounts, listSearch, ownerFilter],
   )
   useEffect(() => {
     load()
+    // 1.21.0: the owner filter's user list (superadmins only).
+    if (isSuperadmin) {
+      api.get('/users?limit=500').then((d) => setOwnerUsers(asArray<AppUser>(d))).catch(() => undefined)
+    }
     getBranding()
       .then(async (b) => {
         setBranding(b)
         if (b.logo_url) setBrandingLogoUrl(await getBrandingLogoUrl())
       })
+      .catch(() => undefined)
+    // Branding templates (1.26.0): the report form's picker.
+    listBrandingTemplates()
+      .then((t) => setTemplates(t))
       .catch(() => undefined)
     // Prefill the detail level + sections from the caller's own
     // report preferences (My settings, Alembic 0025) — first load
@@ -706,15 +799,15 @@ export default function Reports() {
 
   // A scan report is always about one scan; a port-changes report is
   // about a date range by default, and so are the ARP change/conflict
-  // reports (last 7 days). Changing type resets the scope and the
-  // section selection to that type's sensible defaults.
+  // reports and the syslog report (last 7 days). Changing type resets
+  // the scope and the section selection to that type's sensible defaults.
   function changeType(next: ReportType) {
     setType(next)
     setSections(SECTIONS_BY_TYPE[next])
     setFormError('')
     if (next === 'scan') setScope('scan')
     else if (next === 'port-changes') setScope('date')
-    else if (next === 'arp-changes' || next === 'arp-conflicts') {
+    else if (next === 'arp-changes' || next === 'arp-conflicts' || next === 'syslog') {
       setScope('date')
       const range = last7Days()
       setDateFrom(range.from)
@@ -735,11 +828,11 @@ export default function Reports() {
   // one engine run instead (e.g. a masscan run's ports + findings).
   const effectiveScope: Scope = type === 'scan' && scope !== 'engine' ? 'scan' : scope
   // Scope options on offer: a scan-type report offers only scan/engine;
-  // an ARP report never offers engine scope (the backend 400s it).
+  // an ARP or syslog report never offers engine scope (the backend 400s it).
   const scopeOptions =
     type === 'scan'
       ? SCOPES.filter((s) => s.value === 'scan' || s.value === 'engine')
-      : isArpType
+      : isArpType || type === 'syslog'
         ? SCOPES.filter((s) => s.value !== 'engine')
         : SCOPES
   const showSeverity = type === 'vulnerability' || type === 'executive' || type === 'scan'
@@ -825,6 +918,10 @@ export default function Reports() {
         if (arpSortBy) payload.arp_sort_by = arpSortBy
       }
       if (showSeverity && minSeverity !== 'all') payload.min_severity = minSeverity
+      // Branding template (1.26.0): the choice is recorded on the
+      // report (Report.template_id + the sidecar), so the report
+      // keeps this look. "" is the Default — omitted, never sent.
+      if (templateId) payload.template_id = templateId
       await api.post('/reports', payload)
       push('success', 'Report generation started — it will appear below once ready.')
       setTitle('')
@@ -1058,7 +1155,7 @@ export default function Reports() {
       <PageHeader
         title="Reports"
         sub="Generate and download network reports"
-        actions={
+        actions={<><HelpGuideLink guideId="reports" />{
           <>
             <Link
               to="/reports/branding"
@@ -1073,25 +1170,27 @@ export default function Reports() {
               Scheduled reports
             </a>
           </>
-        }
+        }</>}
       />
       {viewing && (
         <Card className="mb-4 p-6">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
-              {/* Branded on-screen report header (A7): the same logo +
-                  organisation name the generated PDFs carry. */}
-              {branding && (
+              {/* Branded on-screen report header (A7; 1.26.0: the
+                  report's OWN template, not the live branding — a
+                  report keeps its look even when its template is
+                  later edited). */}
+              {(viewBranding ?? branding) && (
                 <div className="mb-2 flex items-center gap-2">
-                  {brandingLogoUrl && (
-                    <img src={brandingLogoUrl} alt="Report logo"
+                  {(viewBrandingLogoUrl ?? brandingLogoUrl) && (
+                    <img src={(viewBrandingLogoUrl ?? brandingLogoUrl) as string} alt="Report logo"
                       className="max-h-8 max-w-[120px] rounded bg-white p-0.5" />
                   )}
-                  <span className="text-sm font-semibold" style={{ color: branding.accent_color }}>
-                    {branding.org_name}
+                  <span className="text-sm font-semibold" style={{ color: (viewBranding ?? branding)!.accent_color }}>
+                    {(viewBranding ?? branding)!.org_name}
                   </span>
-                  {branding.header_text && (
-                    <span className="text-xs text-slate-500 dark:text-slate-400">{branding.header_text}</span>
+                  {(viewBranding ?? branding)!.header_text && (
+                    <span className="text-xs text-slate-500 dark:text-slate-400">{(viewBranding ?? branding)!.header_text}</span>
                   )}
                 </div>
               )}
@@ -1668,6 +1767,33 @@ export default function Reports() {
               </select>
             </Field>
 
+            <Field label="Branding template" htmlFor="rep-template">
+              <div className="flex items-center gap-2">
+                <select id="rep-template" className={inputCls} value={templateId} onChange={(e) => setTemplateId(e.target.value)}>
+                  <option value="">Default</option>
+                  {templates
+                    .filter((t) => !t.is_default)
+                    .map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name}
+                      </option>
+                    ))}
+                </select>
+                {templates.find((t) => (templateId ? t.id === templateId : t.is_default)) && (
+                  <span
+                    className="h-4 w-4 shrink-0 rounded-full border border-slate-300 dark:border-slate-600"
+                    style={{
+                      backgroundColor: templates.find((t) => (templateId ? t.id === templateId : t.is_default))!.accent_color,
+                    }}
+                    title={`Accent colour ${templates.find((t) => (templateId ? t.id === templateId : t.is_default))!.accent_color}`}
+                  />
+                )}
+              </div>
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                The report keeps this look. A CSV carries only the organisation name and header text — the full look shows on PDFs and on screen.
+              </p>
+            </Field>
+
             {formError && (
               <p className="mb-3 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200" role="alert">
                 {formError}
@@ -1712,6 +1838,16 @@ export default function Reports() {
               aria-label="Search reports by title or type"
               className="w-64 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-600 dark:bg-slate-800"
             />
+            {/* 1.21.0: superadmins can narrow to one owner's reports. */}
+            {isSuperadmin && (
+              <select aria-label="Filter reports by owner" className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-600 dark:bg-slate-800" value={ownerFilter} onChange={(e) => setOwnerFilter(e.target.value)}>
+                <option value="">All owners</option>
+                <option value="mine">Mine</option>
+                {ownerUsers.map((u) => (
+                  <option key={String(u.id)} value={String(u.id)}>{u.username}</option>
+                ))}
+              </select>
+            )}
           </div>
           {canPurge && (
             <div className="mb-4 flex flex-wrap items-end gap-2 rounded-lg border border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
@@ -1799,6 +1935,7 @@ export default function Reports() {
                       <th className="px-4 py-3">Format</th>
                       <th className="px-4 py-3">Status</th>
                       <th className="px-4 py-3">Created</th>
+                      <th className="px-4 py-3">Owner</th>
                       <th className="px-4 py-3">View / Download</th>
                       {canManage && <th className="px-4 py-3">Actions</th>}
                     </tr>
@@ -1836,6 +1973,7 @@ export default function Reports() {
                             </span>
                           </td>
                           <td className="px-4 py-3 text-xs text-slate-500">{formatDateTime(r.created_at)}</td>
+                          <td className="px-4 py-3 text-xs">{r.owner_username ?? '—'}</td>
                           <td className="px-4 py-3">
                             {failed ? (
                               <span className="text-xs text-slate-500">Not available</span>

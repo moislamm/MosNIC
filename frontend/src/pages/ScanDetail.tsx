@@ -8,6 +8,7 @@ import { PermissionNote } from '../components/Access'
 import { usePermissions } from '../context/AuthContext'
 import ScanStages from '../components/ScanStages'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
 import { liveOutputLines, useScanWebSocket, type ScanWsMessage } from '../components/useScanWebSocket'
 
 const TERMINAL = ['completed', 'failed', 'cancelled', 'canceled', 'error']
@@ -180,7 +181,9 @@ export default function ScanDetail() {
   if (!scan) {
     return (
       <div>
-        <PageHeader title="Scan" sub="Loading…" />
+        <PageHeader title="Scan" sub="Loading…"
+          actions={<HelpGuideLink guideId="scan-detail" />}
+        />
         <Card className="p-6">
           <p className="text-sm text-slate-500">Loading scan details…</p>
         </Card>
@@ -195,7 +198,7 @@ export default function ScanDetail() {
       <PageHeader
         title={scan.name || `Scan ${scan.id}`}
         sub={`${targets} · started ${formatDateTime(scan.started_at || scan.created_at)}`}
-        actions={
+        actions={<><HelpGuideLink guideId="scan-detail" />{
           <>
             <Button variant="secondary" onClick={() => navigate('/history')}>
               All scans
@@ -214,7 +217,7 @@ export default function ScanDetail() {
               <PermissionNote permission="scans.restart" action="restarting scans" />
             )}
           </>
-        }
+        }</>}
       />
 
       <p className="mb-4 flex flex-wrap items-center gap-2 text-sm text-slate-500 dark:text-slate-400">

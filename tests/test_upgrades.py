@@ -83,7 +83,7 @@ def test_version_info_payload_shape():
     assert set(info) == {"version", "alembic_head", "alembic_current",
                          "git_sha", "image_digest", "deployed_at"}
     assert info["version"] == CURRENT_VERSION
-    # No git checkout on the build VM (and no digest env) -> nulls, not errors.
+    # No git checkout on the build environment (and no digest env) -> nulls, not errors.
     assert info["git_sha"] is None
     assert info["image_digest"] is None
 
@@ -194,7 +194,7 @@ def test_snapshot_prune_keeps_last_3_verified_and_never_protected(db, tmp_path):
 
 def test_disk_guard_ok_on_tmp_and_refuses_when_full(monkeypatch, tmp_path):
     """The 1 GiB guard, both directions (via a stubbed disk_usage —
-    /tmp on this build VM is a 512 MB tmpfs, so a real-path assertion
+    /tmp on this build environment is a 512 MB tmpfs, so a real-path assertion
     about free space would be environment-dependent)."""
     from backend.app.services import snapshots as snap_mod
 

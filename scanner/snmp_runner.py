@@ -5,7 +5,7 @@ Install: apt snmp + onesixtyone in the scanner image. Versions
 recorded at build time (onesixtyone's package is 0.3.4-1 but the
 binary self-reports 0.3.3 — record both).
 
-Probes were honestly negative on the build VM (ALL UDP sendto is
+Probes were honestly negative on the build environment (ALL UDP sendto is
 blocked there, even loopback): snmpwalk numeric-OID runs fail with
 "Failure in sendto (Operation not permitted)", onesixtyone exits 0
 with "Error in sendto" lines. The output shapes below are from the
@@ -32,7 +32,7 @@ Community-string rules (non-negotiable):
 1. User-entered only. MosNIC ships a suggestion list of well-known
    defaults (public, private) the user explicitly opts into per run.
 2. NEVER logged — not in Celery logs, runner output, run rows, audit
-   log, reports or error messages. onesixtyone echoes the
+   log, the project notes, reports or error messages. onesixtyone echoes the
    working string as ``[public]`` — it is REDACTED before persisting
    (store matched=true + sha256(community)[:12] for dedup only).
 3. NEVER stored in plaintext in run rows or the DB. The run row
@@ -50,6 +50,15 @@ Findings: a onesixtyone hit is a finding in plain language —
 default/known strings (public, private, community) → High;
 user-supplied custom strings that work → Medium. sysDescr from the
 hit is stored as device info.
+
+Deep Discovery 1.27.0 (Step 3 in run_snmp_run, additive only):
+when the run asks for it (options deep_walk / mib_groups, or v3
+credentials in the transient secrets), each host that answered the
+legacy walk also gets pysnmp MIB-group walks via scanner/snmp_deep.py
+(all §2.1 groups selectable, v3 USM incl. 3DES) plus the §7 findings
+(snmp-v3-noauth, snmp-v3-weak-auth, snmp-public-readable). Steps 1–2
+above are UNCHANGED; the seed stage's stdlib codec is untouched.
+A deep-walk timeout is a completed 0-result host, never an error.
 """
 from __future__ import annotations
 
@@ -62,11 +71,20 @@ from pathlib import Path
 from scanner.engine_common import (
     RunCancelled, _ensure_project_root, _env, cancel_run, check_cancelled,
     engine_setting, fail_run, finish_run, load_run,
-    record_engine_version, run_process, start_run, store_results,
+    record_engine_version, run_process, scrub_secrets, start_run, store_results,
     store_findings_for_engine,
 )
 
 _ensure_project_root()
+
+# Deep Discovery 1.27.0: pysnmp walks live in scanner/snmp_deep.py.
+# Imported at module level — snmp_deep only imports pysnmp lazily
+# inside its functions, so this never breaks the legacy path when
+# pysnmp is absent.
+try:
+    from scanner import snmp_deep as _snmp_deep
+except ImportError:  # pragma: no cover — pysnmp missing
+    _snmp_deep = None
 
 SNMP_VERSION = "5.9.4 / onesixtyone 0.3.4"
 DEFAULT_COMMUNITIES = ("public", "private")
@@ -169,13 +187,264 @@ def _redact(text: str, communities: list[str]) -> str:
     return out
 
 
+# ---------------------------------------------------------------------------
+# Deep Discovery 1.27.0 — Step 3: pysnmp MIB-group walks
+# ---------------------------------------------------------------------------
+
+_DEEP_TABLE_MODELS_MISSING = "device_interfaces / device_routes / device_vlans models not present yet (migration 0038 pending)"
+
+
+def _store_deep_tables(db, host: str, interfaces: list[dict],
+                       routes: list[dict], vlans: list[dict],
+                       notes: list[str]) -> None:
+    """Upsert device_interfaces / device_routes / device_vlans for
+    one host (migration 0038, coordinator-owned). Missing models ->
+    one note, rows stay in the run results — never invented."""
+    try:
+        from backend.app.models import (Device, DeviceInterface,
+                                        DeviceRoute, DeviceVlan)
+    except (ImportError, AttributeError):
+        if _DEEP_TABLE_MODELS_MISSING not in notes:
+            notes.append(_DEEP_TABLE_MODELS_MISSING + " — interface/route/"
+                         "VLAN rows kept in run results only")
+        return
+    from datetime import datetime as _dt
+    device = db.query(Device).filter(Device.ip == host).first()
+    if device is None:
+        return
+    now = _dt.utcnow()
+    for iface in interfaces:
+        existing = db.query(DeviceInterface).filter(
+            DeviceInterface.device_id == device.id,
+            DeviceInterface.if_index == iface.get("if_index")).first()
+        values = {"name": iface.get("name"), "description": iface.get("description"),
+                  "mac_address": iface.get("mac_address"),
+                  "ip_addresses": iface.get("ip_addresses") or [],
+                  "speed": iface.get("speed"), "mtu": iface.get("mtu"),
+                  "status": iface.get("status") or "unknown",
+                  "vlan_id": iface.get("vlan_id"),
+                  "in_octets": iface.get("in_octets"),
+                  "out_octets": iface.get("out_octets"),
+                  "in_errors": iface.get("in_errors"),
+                  "out_errors": iface.get("out_errors"),
+                  "last_polled_at": now}
+        if existing:
+            for k, v in values.items():
+                setattr(existing, k, v)
+        else:
+            db.add(DeviceInterface(device_id=device.id,
+                                   if_index=iface.get("if_index"), **values))
+    for route in routes:
+        existing = db.query(DeviceRoute).filter(
+            DeviceRoute.device_id == device.id,
+            DeviceRoute.destination == route.get("destination"),
+            DeviceRoute.gateway == route.get("gateway")).first()
+        values = {"netmask": route.get("netmask"),  # AS REPORTED — never /24
+                  "interface": route.get("interface"),
+                  "protocol": route.get("protocol"),
+                  "metric": route.get("metric"), "last_seen_at": now}
+        if existing:
+            for k, v in values.items():
+                setattr(existing, k, v)
+        else:
+            db.add(DeviceRoute(device_id=device.id,
+                               destination=route.get("destination"), **values))
+    for vlan in vlans:
+        if vlan.get("vlan_id") is None:
+            continue  # device_vlans.vlan_id is NOT NULL — skip unparseable rows
+        existing = db.query(DeviceVlan).filter(
+            DeviceVlan.device_id == device.id,
+            DeviceVlan.vlan_id == vlan.get("vlan_id")).first()
+        values = {"name": vlan.get("name"), "ports": vlan.get("ports") or [],
+                  "status": str(vlan.get("status") or ""), "last_seen_at": now}
+        if existing:
+            for k, v in values.items():
+                setattr(existing, k, v)
+        else:
+            db.add(DeviceVlan(device_id=device.id,
+                              vlan_id=vlan.get("vlan_id"), **values))
+    db.commit()
+
+
+def _deep_walk_host(host: str, creds: list[dict], groups: list[str],
+                    timeout: int, retries: int) -> tuple[list[dict], list[dict], list[str], dict]:
+    """Walk the requested MIB groups on one host. Tries credentials
+    in order until one answers. Returns (result rows, findings, notes,
+    tables) where tables is {"interfaces": [...], "routes": [...],
+    "vlans": [...]} for the caller to upsert. A timeout is a note
+    with 0 rows — never an error."""
+    rows: list[dict] = []
+    findings: list[dict] = []
+    notes: list[str] = []
+    tables: dict = {"interfaces": [], "routes": [], "vlans": []}
+    if _snmp_deep is None:
+        return rows, findings, ["deep walk unavailable: pysnmp is not installed"], tables
+    secret_values = _snmp_deep.collect_secrets_from_creds(creds)
+    for cred in creds:
+        if str(cred.get("version") or "").lower() == "v3":
+            try:
+                _snmp_deep.validate_v3_cred(cred)
+            except ValueError as exc:
+                notes.append(f"{host}: v3 credential skipped ({exc})")
+                continue
+        try:
+            walked = _snmp_deep.walk_mib_groups(host, groups, cred,
+                                                timeout=timeout, retries=retries)
+        except Exception as exc:  # noqa: BLE001 — per-host, noted
+            notes.append(f"{host}: deep walk failed "
+                         f"({_snmp_deep.redact_secrets(str(exc), secret_values)})")
+            continue
+        answered = any(g.get("rows") for g in walked.values())
+        timed_out = all(g.get("error") == "Timeout: No Response"
+                        for g in walked.values() if g.get("error"))
+        if not answered and timed_out:
+            notes.append(f"{host}: deep walk — Timeout: No Response "
+                         "(no SNMP agent answered; completed, 0 results)")
+            continue
+        if not answered:
+            errs = "; ".join(_snmp_deep.redact_secrets(str(g.get("error") or ""), secret_values)
+                             for g in walked.values() if g.get("error"))
+            notes.append(f"{host}: deep walk returned nothing"
+                         + (f" ({errs})" if errs else ""))
+            continue
+        # The credential worked: record v3 weakness findings (§7).
+        if str(cred.get("version") or "").lower() == "v3":
+            for wf in _snmp_deep.weak_v3_findings(cred):
+                findings.append({**wf, "host": host, "port": 161,
+                                 "description": wf["name"] + f" on {host}.",
+                                 "matched_at": host,
+                                 "remediation": ("Use authPriv with SHA-256+ and "
+                                                 "AES-128+; disable noAuthNoPriv users."),
+                                 "plain_summary": wf["name"] + ".",
+                                 "module": "snmp-deep"})
+        else:
+            findings.append({
+                "template_id": "snmp-public-readable", "severity": "low",
+                "name": "SNMP answers from this device",
+                "host": host, "port": 161,
+                "description": f"SNMP answers on {host} with a community string — "
+                               "the agent is reachable; anyone who knows the "
+                               "community can read this device's details.",
+                "matched_at": host,
+                "remediation": ("Restrict SNMP to trusted hosts, or disable it "
+                                "if it is not needed."),
+                "plain_summary": "SNMP is readable on this device.",
+                "module": "snmp-deep"})
+        cred_summary = _snmp_deep.describe_auth_data(cred)
+        interfaces: list[dict] = []
+        routes: list[dict] = []
+        vlans: list[dict] = []
+        for group, data in walked.items():
+            group_rows = data.get("rows") or []
+            if not group_rows:
+                continue
+            if group == "interfaces":
+                if_rows = _snmp_deep.group_walked_rows(
+                    group_rows, _snmp_deep.OID_IF_ENTRY)
+                ifx_rows = _snmp_deep.group_walked_rows(
+                    group_rows, _snmp_deep.OID_IFX_ENTRY)
+                interfaces = _snmp_deep.parse_interface_rows(if_rows, ifx_rows)
+                for iface in interfaces:
+                    rows.append({"kind": "interface", "value": iface["name"],
+                                 "source": "snmp-deep",
+                                 "extra": scrub_secrets({**iface, "host": host,
+                                                         "credential": cred_summary})})
+            elif group == "ip":
+                route_rows = _snmp_deep.group_walked_rows(
+                    group_rows, _snmp_deep.OID_IP_ROUTE_ENTRY)
+                for _idx, cols in route_rows.items():
+                    route = _snmp_deep.parse_route_row(cols)
+                    if route["destination"]:
+                        routes.append(route)
+                        rows.append({"kind": "route", "value": route["destination"],
+                                     "source": "snmp-deep",
+                                     "extra": scrub_secrets({**route, "host": host,
+                                                             "credential": cred_summary})})
+                addr_rows = _snmp_deep.group_walked_rows(
+                    group_rows, _snmp_deep.OID_IP_ADDR_ENTRY)
+                for _idx, cols in addr_rows.items():
+                    ip = str(cols.get("1") or "")
+                    if ip:
+                        rows.append({"kind": "address", "value": ip,
+                                     "source": "snmp-deep",
+                                     "extra": scrub_secrets({"host": host,
+                                                             "netmask": str(cols.get("2") or ""),
+                                                             "credential": cred_summary})})
+            elif group == "arp":
+                for arp in _snmp_deep.parse_arp_rows(
+                        _snmp_deep.group_walked_rows(group_rows, _snmp_deep.OID_ARP_ENTRY)):
+                    rows.append({"kind": "arp", "value": arp["ip"],
+                                 "source": "snmp-deep",
+                                 "extra": scrub_secrets({**arp, "host": host,
+                                                         "arp_source": "snmp-table",
+                                                         "credential": cred_summary})})
+            elif group == "bridge":
+                for fdb in _snmp_deep.parse_fdb_rows(
+                        _snmp_deep.group_walked_rows(group_rows, _snmp_deep.OID_FDB_ENTRY)):
+                    rows.append({"kind": "fdb", "value": fdb["mac"],
+                                 "source": "snmp-deep",
+                                 "extra": scrub_secrets({**fdb, "host": host,
+                                                         "credential": cred_summary})})
+            elif group == "vlan":
+                vlans = _snmp_deep.parse_vlan_rows(
+                    _snmp_deep.group_walked_rows(group_rows, _snmp_deep.OID_VLAN_STATIC_ENTRY))
+                for vlan in vlans:
+                    rows.append({"kind": "vlan", "value": str(vlan["vlan_id"]),
+                                 "source": "snmp-deep",
+                                 "extra": scrub_secrets({**vlan, "host": host,
+                                                         "credential": cred_summary})})
+            elif group == "system":
+                for ent in _snmp_deep.parse_entity_rows(
+                        _snmp_deep.group_walked_rows(group_rows, _snmp_deep.OID_ENTITY_ENTRY)):
+                    if ent.get("model") or ent.get("name"):
+                        rows.append({"kind": "entity",
+                                     "value": ent.get("model") or ent.get("name") or "",
+                                     "source": "snmp-deep",
+                                     "extra": scrub_secrets({**ent, "host": host,
+                                                             "credential": cred_summary})})
+            elif group == "lldp_cdp":
+                try:
+                    from scanner import neighbours_runner as _nb
+                    cdp_rows = _nb.parse_cdp_table(
+                        [r for r in group_rows if r[0].startswith("1.3.6.1.4.1.9.9.23.")])
+                    lldp_rows = _nb.parse_lldp_table(
+                        [r for r in group_rows if r[0].startswith("1.0.8802.")])
+                    for nb in cdp_rows + lldp_rows:
+                        rows.append({"kind": "neighbour",
+                                     "value": nb.get("device_id") or nb.get("neighbour_name") or host,
+                                     "source": f"snmp-{nb['protocol']}",
+                                     "extra": scrub_secrets({**nb, "host": host,
+                                                             "link_type": "confirmed",
+                                                             "credential": cred_summary})})
+                except Exception:  # noqa: BLE001 — neighbour parse is best-effort
+                    pass
+            else:
+                # stp / lacp / poe / ospf_bgp / host_resources / wireless:
+                # raw walk rows, capped per group so a big table cannot
+                # flood the results table.
+                for oid, value in group_rows[:200]:
+                    rows.append({"kind": group[:20], "value": oid,
+                                 "source": "snmp-deep",
+                                 "extra": scrub_secrets({"host": host, "value": value,
+                                                         "credential": cred_summary})})
+                if len(group_rows) > 200:
+                    notes.append(f"{host}: {group} walk capped at 200 rows "
+                                 f"({len(group_rows)} returned)")
+        tables["interfaces"] = interfaces
+        tables["routes"] = routes
+        tables["vlans"] = vlans
+        return rows, findings, notes, tables
+    notes.append(f"{host}: deep walk — no credential answered")
+    return rows, findings, notes, tables
+
+
 def run_snmp_run(run_id: str, *, db_factory=None,
                  secrets: dict | None = None) -> dict:
     """Run one SNMP run: onesixtyone sweep first, then a system-OID
     walk with each community that worked. Communities arrive via the
     transient `secrets` task arg (never persisted) or from the
-    `snmp_communities` settings key (masked secret); the run row
-    stores only fingerprints."""
+    vault's snmp_v1v2c rows for the target host (1.30.1 D4); the
+    run row stores only fingerprints."""
     _ensure_project_root()
     from backend.app.database import SessionLocal
     from backend.app.models import Device, engine_result_model, engine_run_model
@@ -195,15 +464,20 @@ def run_snmp_run(run_id: str, *, db_factory=None,
                       engine_setting(db, "snmp_version", "2c") or "2c")
         use_defaults = bool(options.get("use_default_communities", False))
         # Communities: transient task secrets first (per-run entry),
-        # then the saved masked setting when the run asked for it.
+        # then the well-known defaults when the run asked for them,
+        # then the vault's saved communities for this host (device >
+        # group > engine 'snmp' > global — 1.30.1 D4; the legacy
+        # settings are the fallback only when the vault holds no
+        # snmp_v1v2c row at all).
         communities: list[str] = []
         if secrets and isinstance(secrets.get("communities"), list):
             communities.extend(str(c) for c in secrets["communities"] if str(c).strip())
         if use_defaults:
             communities.extend(DEFAULT_COMMUNITIES)
-        saved = engine_setting(db, "snmp_communities", "")
-        if options.get("use_saved_communities") and saved:
-            communities.extend(c.strip() for c in saved.split(",") if c.strip())
+        if options.get("use_saved_communities"):
+            from backend.app.services.credentials import snmp_communities_for_host
+            communities.extend(
+                snmp_communities_for_host(db, host=run.target, engine="snmp"))
         communities = list(dict.fromkeys(communities))
         if not communities:
             raise ValueError(
@@ -307,6 +581,49 @@ def run_snmp_run(run_id: str, *, db_factory=None,
             dev.snmp_sysdescr = by_oid.get("1.3.6.1.2.1.1.1.0") or dev.snmp_sysdescr
             dev.snmp_sysname = by_oid.get("1.3.6.1.2.1.1.5.0") or dev.snmp_sysname
             dev.snmp_sysobjectid = by_oid.get("1.3.6.1.2.1.1.2.0") or dev.snmp_sysobjectid
+        # Step 3 (1.27.0 Deep Discovery, additive only): pysnmp MIB-group
+        # walks on each host that answered Steps 1–2. Gated on
+        # options deep_walk / mib_groups or v3 credentials in secrets —
+        # a legacy run with neither behaves exactly as 1.10.0 did.
+        deep_notes: list[str] = []
+        want_deep = bool(options.get("deep_walk") or "mib_groups" in options
+                         or (secrets and secrets.get("snmp_v3")))
+        if want_deep and walked:
+            deep_groups = options.get("mib_groups")
+            if isinstance(deep_groups, str):  # settings default is a CSV string
+                deep_groups = [g.strip() for g in deep_groups.split(",") if g.strip()]
+            deep_groups = list(deep_groups or
+                               (_snmp_deep.DEFAULT_MIB_GROUPS if _snmp_deep else []))
+            v3_creds: list[dict] = []
+            if secrets and isinstance(secrets.get("snmp_v3"), list):
+                for c in secrets["snmp_v3"]:
+                    if isinstance(c, dict) and c.get("username"):
+                        v3_creds.append({"version": "v3", **{k: c.get(k) for k in
+                                        ("username", "auth_protocol", "auth_password",
+                                         "priv_protocol", "priv_password", "security_level")}})
+            for host in list(walked):
+                check_cancelled(db, run)
+                creds_try: list[dict] = list(v3_creds)
+                hit = next((h for h in hits if h["host"] == host), None)
+                if hit:
+                    community = fp_to_community.get(hit["community_fingerprint"])
+                    if community:
+                        creds_try.append({"version": "v2c", "community": community})
+                if not creds_try:
+                    continue
+                d_rows, d_findings, d_notes, d_tables = _deep_walk_host(
+                    host, creds_try, deep_groups, timeout, retries)
+                rows.extend(d_rows)
+                findings.extend(d_findings)
+                deep_notes.extend(d_notes)
+                _store_deep_tables(db, host, d_tables["interfaces"],
+                                   d_tables["routes"], d_tables["vlans"], deep_notes)
+            run.options = {**options,
+                           "community_fingerprints": [community_fingerprint(c) for c in communities],
+                           "community_count": len(communities),
+                           "mib_groups": deep_groups,
+                           "deep_notes": deep_notes[:50]}
+            db.commit()
         db.commit()
         with open(out_file, "w") as fh:
             for row in rows:

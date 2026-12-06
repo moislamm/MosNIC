@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ApiError, api, asArray, getErrorMessage, getUpgraderStatus, getVulnUpdateStatus, rollbackViaUpgrader, saveNvdApiKey, triggerMsfCheck, triggerVulnUpdate } from '../api/client'
+import { ApiError, api, asArray, getErrorMessage, getUpgraderStatus, getVulnUpdateStatus, listEngineRuns, lookupIoc, rollbackViaUpgrader, saveNvdApiKey, triggerMsfCheck, triggerVulnUpdate } from '../api/client'
 import type {
   AppVersionInfo,
   DataSourceStatus,
+  EngineRun,
   HealthStatus,
+  IocLookupResult,
   UpdateCheckResult,
   UpgradeHistoryEntry,
   UpgradeSnapshot,
@@ -14,7 +16,9 @@ import type {
 import { useAuth } from '../context/AuthContext'
 import { Badge, Button, Card, CardHeader, EmptyState, ErrorBox, Skeleton, formatDateTime, formatDuration, useToast } from '../components/ui'
 import { ConfirmDialog } from '../components/ConfirmDialog'
+import { SeverityBadge } from '../components/Findings'
 import { PageHeader } from '../components/Layout'
+import { HelpGuideLink } from '../components/HelpGuide'
 
 /**
  * Updates page (superadmin only) — safe upgrades.
@@ -88,7 +92,7 @@ function formatBytes(bytes?: number | null): string {
  *  failed step is red with its error, never silently green. */
 function sourceBadgeColor(status?: string | null): 'green' | 'amber' | 'red' | 'slate' {
   if (status === 'current') return 'green'
-  if (status === 'update_available' || status === 'partial') return 'amber'
+  if (status === 'update_available' || status === 'partial' || status === 'stale') return 'amber'
   if (status === 'failed') return 'red'
   return 'slate'
 }
@@ -99,6 +103,7 @@ function sourceStatusLabel(status?: string | null): string {
   if (status === 'partial') return 'Partial'
   if (status === 'failed') return 'Last run failed'
   if (status === 'never_run') return 'Never run'
+  if (status === 'stale') return 'Stale'
   return status ?? 'Unknown'
 }
 
@@ -106,6 +111,95 @@ function shortDigest(d?: string | null): string {
   if (!d) return '—'
   const bare = d.replace(/^sha256:/, '')
   return bare.length > 12 ? `${bare.slice(0, 12)}…` : bare
+}
+
+/** 1.28.0: the patch-advisories row for the "Data & engine updates"
+ *  table. Read from the status payload (the top-level `patch` block
+ *  first, then the nightly `last_run.patch` step) — all fields
+ *  optional, so a backend that has not landed the step yet yields a
+ *  "never run" row, never an invented time. Returns null when the
+ *  backend already reports a patch row in `sources` (no duplicates). */
+function patchAdvisoryRow(vuln: VulnUpdateStatus | null): DataSourceStatus | null {
+  if (!vuln) return null
+  const sources = vuln.sources ?? []
+  if (sources.some((s) => /patch/i.test(`${s.key ?? ''} ${s.label ?? ''}`))) return null
+  const top = vuln.patch ?? {}
+  const step = vuln.last_run?.patch ?? {}
+  const products = (Array.isArray(top.products_covered) ? top.products_covered : null)
+    ?? (Array.isArray(step.products) ? step.products : null)
+  const productsCount = products?.length
+    ?? (typeof step.products_covered === 'number' ? step.products_covered : null)
+    ?? (typeof step.products_refreshed === 'number' ? step.products_refreshed : null)
+  const cached = typeof top.advisories_cached === 'number' ? top.advisories_cached : typeof step.advisories_cached === 'number' ? step.advisories_cached : null
+  const last = top.last_refresh ?? step.completed_at ?? null
+  const error = top.error ?? step.error ?? null
+  const spacing = vuln.nvd_api_key_configured
+    ? (typeof top.nvd_spacing_with_key_seconds === 'number' ? top.nvd_spacing_with_key_seconds : 1)
+    : (typeof top.nvd_spacing_seconds === 'number' ? top.nvd_spacing_seconds : 6)
+  const next = top.next_refresh ?? `next ${vuln.schedule ?? '03:00'}`
+  const detailParts: string[] = []
+  if (productsCount !== null) detailParts.push(`${productsCount} product${productsCount === 1 ? '' : 's'} covered`)
+  if (cached !== null) detailParts.push(`${cached} advisories cached`)
+  if (products && products.length > 0) detailParts.push(products.join(', '))
+  return {
+    key: 'patch',
+    label: 'Patch advisories',
+    last_updated: last,
+    detail: detailParts.length ? detailParts.join(' · ') : '—',
+    status: error ? 'failed' : last ? 'current' : 'never_run',
+    note: last
+      ? `Refreshed nightly at ${vuln.schedule ?? '03:00'} (next: ${next}) · NVD spacing ${spacing} s${vuln.nvd_api_key_configured ? ' with key' : ''} · devices sharing a product share one advisory fetch.`
+      : 'No advisory refresh has run yet — the first nightly run is at 03:00, or press “Update now”.',
+    error: error ?? undefined,
+  }
+}
+
+/** 1.28.0: the SSH collector's last-run row. First from the status
+ *  payload's `last_run.ssh` step; failing that, from the latest SSH
+ *  engine run (the generic factory's run list). A backend that
+ *  already reports an ssh row in `sources` wins (no duplicates). */
+function sshCollectorRow(vuln: VulnUpdateStatus | null, lastRun: EngineRun | null): DataSourceStatus | null {
+  if (!vuln && !lastRun) return null
+  const sources = vuln?.sources ?? []
+  if (sources.some((s) => /(^|[^a-z])ssh([^a-z]|$)/i.test(`${s.key ?? ''} ${s.label ?? ''}`))) return null
+  const step = vuln?.last_run?.ssh
+  if (step) {
+    const hosts = typeof step.hosts_collected === 'number' ? step.hosts_collected : null
+    const failures = typeof step.failures === 'number' ? step.failures : typeof step.hosts_failed === 'number' ? step.hosts_failed : null
+    const detailParts: string[] = []
+    if (hosts !== null) detailParts.push(`${hosts} host${hosts === 1 ? '' : 's'} collected`)
+    if (failures !== null) detailParts.push(`${failures} failure${failures === 1 ? '' : 's'}`)
+    return {
+      key: 'ssh',
+      label: 'SSH collector',
+      last_updated: step.completed_at ?? null,
+      detail: detailParts.length ? detailParts.join(' · ') : '—',
+      status: step.error ? 'failed' : step.status === 'failed' ? 'failed' : step.completed_at ? 'current' : 'never_run',
+      note: 'Last SSH inventory run (packages, services, configs — read-only). A host that answers no SSH is recorded with the reason, never as up to date.',
+      error: step.error ?? undefined,
+    }
+  }
+  if (!lastRun) {
+    return {
+      key: 'ssh',
+      label: 'SSH collector',
+      last_updated: null,
+      detail: '—',
+      status: 'never_run',
+      note: 'No SSH run has been recorded yet — run the SSH engine against a Linux host to collect it.',
+    }
+  }
+  const hosts = lastRun.hosts_found ?? lastRun.results_count ?? null
+  const done = lastRun.status === 'completed'
+  return {
+    key: 'ssh',
+    label: 'SSH collector',
+    last_updated: lastRun.ended_at ?? lastRun.created_at ?? null,
+    detail: hosts !== null ? `${hosts} host${hosts === 1 ? '' : 's'} collected` : '—',
+    status: done ? 'current' : lastRun.status === 'failed' ? 'failed' : lastRun.status === 'running' || lastRun.status === 'pending' ? 'partial' : 'never_run',
+    note: `Latest SSH run (${lastRun.status}) — from the engine run list; per-host failures are on the run row.`,
+    error: lastRun.error ?? undefined,
+  }
 }
 
 function stepList(s: UpgradeStatus | null | undefined): { label: string; state: string }[] {
@@ -142,9 +236,21 @@ export default function Updates() {
    *  vuln.sources — one recorded row per source. */
   const [vuln, setVuln] = useState<VulnUpdateStatus | null>(null)
   const [vulnUpdating, setVulnUpdating] = useState(false)
+  /** 1.28.0: latest SSH engine run, for the SSH collector row
+   *  (the status payload's last_run.ssh step is preferred when the
+   *  backend exposes it — see sshCollectorRow). */
+  const [sshLastRun, setSshLastRun] = useState<EngineRun | null>(null)
   const [msfChecking, setMsfChecking] = useState(false)
   const [nvdKey, setNvdKey] = useState('')
   const [nvdSaving, setNvdSaving] = useState(false)
+  /** Threat-intelligence lookup (1.23.0): one IP or domain checked
+   *  against the local feed cache. A private address answers
+   *  found:false with a note — that is a result, never an error, so
+   *  it renders as plain text, not an error box. */
+  const [lookupValue, setLookupValue] = useState('')
+  const [lookupResult, setLookupResult] = useState<IocLookupResult | null>(null)
+  const [lookupBusy, setLookupBusy] = useState(false)
+  const [lookupError, setLookupError] = useState('')
   const [rollingBackId, setRollingBackId] = useState<string | number | null>(null)
   const [confirmUpgrade, setConfirmUpgrade] = useState(false)
   const [rollbackTarget, setRollbackTarget] = useState<UpgradeSnapshot | null>(null)
@@ -189,6 +295,11 @@ export default function Updates() {
       setHistory(asArray<UpgradeHistoryEntry>(hist))
       setStatus(st)
       setVuln(vu)
+      // 1.28.0: latest SSH run for the collector row — best effort,
+      // never blocks the page (the engine may be off or not landed).
+      listEngineRuns('ssh', { limit: 1 })
+        .then((runs) => setSshLastRun(runs[0] ?? null))
+        .catch(() => setSshLastRun(null))
       setDirectMode(false)
       // Disk space: prefer the version payload, fall back to /system/health.
       if (v?.disk_free_bytes === undefined && v?.disk?.free_bytes === undefined) {
@@ -307,6 +418,27 @@ export default function Updates() {
       setNvdSaving(false)
     }
   }, [nvdKey, toast])
+
+  /** 1.23.0: check one address against the local threat-feed cache.
+   *  An IPv4/IPv6-shaped value goes as `ip`, anything else as
+   *  `domain`. The lookup never calls a feed provider — the cache is
+   *  the only source. */
+  const handleLookup = useCallback(async () => {
+    const value = lookupValue.trim()
+    if (!value) return
+    setLookupBusy(true)
+    setLookupError('')
+    setLookupResult(null)
+    try {
+      const isIp = /^\d+\.\d+\.\d+\.\d+$/.test(value) || value.includes(':')
+      const res = await lookupIoc(isIp ? { ip: value } : { domain: value })
+      setLookupResult(res)
+    } catch (e) {
+      setLookupError(getErrorMessage(e))
+    } finally {
+      setLookupBusy(false)
+    }
+  }, [lookupValue])
 
   const diskFreeBytes =
     version?.disk_free_bytes ??
@@ -447,17 +579,23 @@ export default function Updates() {
   const failed = status && !statusSucceeded(status) && isTerminalStatus(status)
   const succeeded = status && statusSucceeded(status) && isTerminalStatus(status)
   const rollbackResult = status?.rollback_status ?? status?.rolled_back_to ?? null
+  // 1.28.0: the two dedicated rows for the "Data & engine updates"
+  // table (patch advisories + SSH collector). Each helper returns
+  // null when the backend already reports the same row in `sources`.
+  const patchRow = patchAdvisoryRow(vuln)
+  const sshRow = sshCollectorRow(vuln, sshLastRun)
+  const extraRows = [patchRow, sshRow].filter((r): r is DataSourceStatus => r !== null)
 
   return (
     <div>
       <PageHeader
         title="Updates"
         sub="Check for new versions, upgrade safely, and roll back from a snapshot."
-        actions={
+        actions={<><HelpGuideLink guideId="updates" />{
           <Button variant="secondary" onClick={() => void load()} disabled={loading || running}>
             Refresh
           </Button>
-        }
+        }</>}
       />
 
       {directMode && (
@@ -566,7 +704,7 @@ export default function Updates() {
               title="Data & engine updates"
               sub={
                 vuln?.schedule
-                  ? `Nightly refresh at ${vuln.schedule} — every source below shows when it was last updated, what version or count it holds, and whether it is current. “Update now” runs the same nightly refresh (Nuclei, Metasploit, CVE cache, CISA KEV) and never interrupts a running scan. Service scripts, ZAP and the OUI list change only with an image rebuild or redeploy.`
+                  ? `Nightly refresh at ${vuln.schedule} — every source below shows when it was last updated, what version or count it holds, and whether it is current. “Update now” runs the same nightly refresh (Nuclei, Metasploit, CVE cache, CISA KEV, patch advisories) and never interrupts a running scan. Service scripts, ZAP and the OUI list change only with an image rebuild or redeploy.`
                   : 'Every data source and engine, with when it was last updated and whether it is current. The backend has not reported updater status yet.'
               }
               actions={
@@ -584,7 +722,7 @@ export default function Updates() {
                 )
               }
             />
-            {vuln?.sources && vuln.sources.length > 0 ? (
+            {((vuln?.sources && vuln.sources.length > 0) || extraRows.length > 0) ? (
               <div className="overflow-x-auto px-5 py-4">
                 <table className="w-full text-sm">
                   <thead>
@@ -597,8 +735,25 @@ export default function Updates() {
                     </tr>
                   </thead>
                   <tbody>
-                    {vuln.sources.map((s) => (
+                    {(vuln?.sources ?? []).map((s) => (
                       <tr key={s.key ?? s.label ?? 'source'} className="border-t border-slate-200 align-top dark:border-slate-800">
+                        <td className="py-3 pr-4 font-medium">{s.label ?? s.key ?? '—'}</td>
+                        <td className="whitespace-nowrap py-3 pr-4">{s.last_updated ? formatDateTime(s.last_updated) : '—'}</td>
+                        <td className="py-3 pr-4">{s.detail ?? '—'}</td>
+                        <td className="whitespace-nowrap py-3 pr-4">
+                          <Badge color={sourceBadgeColor(s.status)}>{sourceStatusLabel(s.status)}</Badge>
+                        </td>
+                        <td className="py-3 text-slate-500 dark:text-slate-400">
+                          {s.note ?? ''}
+                          {s.error ? <span className="block text-red-700 dark:text-red-300">{s.error}</span> : null}
+                        </td>
+                      </tr>
+                    ))}
+                    {/* 1.28.0: patch advisories + SSH collector rows
+                        (from the status payload / latest SSH run —
+                        see patchAdvisoryRow / sshCollectorRow). */}
+                    {extraRows.map((s) => (
+                      <tr key={s.key ?? s.label ?? 'extra'} className="border-t border-slate-200 align-top dark:border-slate-800">
                         <td className="py-3 pr-4 font-medium">{s.label ?? s.key ?? '—'}</td>
                         <td className="whitespace-nowrap py-3 pr-4">{s.last_updated ? formatDateTime(s.last_updated) : '—'}</td>
                         <td className="py-3 pr-4">{s.detail ?? '—'}</td>
@@ -656,6 +811,86 @@ export default function Updates() {
                 <Button variant="secondary" onClick={() => void handleSaveNvdKey()} disabled={!nvdKey.trim() || nvdSaving}>
                   {nvdSaving ? 'Saving…' : 'Save NVD key'}
                 </Button>
+              </div>
+              {/* 1.23.0: check one address against the local
+                  threat-feed cache — no call to any feed provider,
+                  the cache is the only source. */}
+              <div className="mt-6 border-t border-slate-200 pt-4 dark:border-slate-800">
+                <h3 className="text-sm font-medium">Check an address</h3>
+                <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+                  Is this IP address or domain already listed as known bad by the threat feeds? Checked against the
+                  local feed cache only — nothing is sent to a feed provider.
+                </p>
+                <div className="mt-3 flex flex-wrap items-end gap-2">
+                  <label className="text-sm">
+                    <span className="mb-1 block text-xs font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                      IP address or domain
+                    </span>
+                    <input
+                      type="text"
+                      className="w-72 rounded-md border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
+                      placeholder="e.g. 203.0.113.45 or evil.example.com"
+                      value={lookupValue}
+                      onChange={(e) => setLookupValue(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault()
+                          void handleLookup()
+                        }
+                      }}
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                  </label>
+                  <Button variant="secondary" onClick={() => void handleLookup()} disabled={!lookupValue.trim() || lookupBusy}>
+                    {lookupBusy ? 'Checking…' : 'Check'}
+                  </Button>
+                </div>
+                {lookupError && (
+                  <p className="mt-3 text-sm text-red-600 dark:text-red-400" role="alert">
+                    {lookupError}
+                  </p>
+                )}
+                {lookupResult && !lookupResult.found && (
+                  <p className="mt-3 text-sm" role="status">
+                    {lookupResult.note ? (
+                      lookupResult.note
+                    ) : (
+                      <>
+                        <span className="font-medium">{lookupValue.trim()}</span> is not listed as known bad by any
+                        enabled feed.
+                      </>
+                    )}
+                  </p>
+                )}
+                {lookupResult && lookupResult.found && (lookupResult.matches?.length ?? 0) > 0 && (
+                  <ul className="mt-3 space-y-3">
+                    {lookupResult.matches?.map((m, i) => (
+                      <li key={`${m.value ?? i}`} className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 dark:border-red-900 dark:bg-red-950/40">
+                        <p className="flex flex-wrap items-center gap-2 text-sm">
+                          <span className="font-mono font-medium">{m.value}</span>
+                          {m.type && <Badge color="slate">{m.type}</Badge>}
+                          {m.severity && <SeverityBadge severity={m.severity.toLowerCase() as 'critical' | 'high' | 'medium' | 'low' | 'info'} />}
+                        </p>
+                        <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
+                          Listed as known bad by {(m.feeds ?? []).join(', ') || 'a threat feed'}
+                          {m.first_seen ? ` — first seen ${formatDateTime(m.first_seen)}` : ''}.
+                        </p>
+                        {(m.context?.family || m.context?.campaign || m.context?.event_info) && (
+                          <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
+                            {[
+                              m.context?.family ? `Malware family: ${m.context.family}` : '',
+                              m.context?.campaign ? `Campaign: ${m.context.campaign}` : '',
+                              m.context?.event_info ? `Listed as: ${m.context.event_info}` : '',
+                            ]
+                              .filter(Boolean)
+                              .join(' · ')}
+                          </p>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
             </div>
           </Card>

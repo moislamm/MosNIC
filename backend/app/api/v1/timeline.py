@@ -36,6 +36,8 @@ from sqlalchemy.orm import Session
 from ...database import get_db
 from ...permissions import require_permission
 from ...models import DeviceHistory, Scan, ScanStatus, User, VulnerabilityFinding
+from ...services.owner_scope import (apply_findings_scope,
+                                     apply_owner_scope)
 
 router = APIRouter()
 
@@ -131,8 +133,10 @@ def list_timeline(response: Response,
 
     # --- Scans: created + completed/failed -------------------------------
     # Scans have no device_id, so they drop out when a device filter is set.
+    # 1.21.0: only the caller's own scans (a superadmin sees all) —
+    # another user's scan must not surface here either.
     if not device_id:
-        for s in db.query(Scan).order_by(Scan.created_at.desc()).all():
+        for s in apply_owner_scope(db.query(Scan), Scan, db, user).order_by(Scan.created_at.desc()).all():
             targets = ", ".join(s.targets or [])
             if type in (None, "scan_created") and _in_range(s.created_at, from_, end):
                 entries.append(_entry(
@@ -158,7 +162,9 @@ def list_timeline(response: Response,
                         scan_id=s.id, severity="high"))
 
     # --- Vulnerability findings ------------------------------------------
-    fq = db.query(VulnerabilityFinding)
+    # 1.21.0, D3: findings follow their owning scan (unattributed
+    # findings stay visible to all).
+    fq = apply_findings_scope(db.query(VulnerabilityFinding), db, user)
     if device_id:
         fq = fq.filter(VulnerabilityFinding.device_id == device_id)
     if type is None or type == "new_finding":

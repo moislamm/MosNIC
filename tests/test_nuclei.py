@@ -5,7 +5,7 @@ binaries are replaced with small fake scripts (tmp_path) that write the
 same outputs the real tools would. What SQLite CANNOT prove (and only
 live Postgres can): the 0003 migration's DDL against a real Postgres
 server, and enum behaviour — 0003 deliberately uses no Postgres ENUM
-for severity, so there is no enum-label trap to hit (see migration 0002,
+for severity, so there is no enum-label trap to hit (see the project notes,
 migration 0002).
 """
 import importlib.util
@@ -497,7 +497,12 @@ def test_findings_api_contract(client, auth_headers):
         "critical": 1, "high": 0, "medium": 0, "low": 1, "info": 1, "total": 3,
         "by_source": {"nuclei": 3, "zap": 0, "metasploit": 0, "nse": 0,
                       "default-creds": 0, "whatweb": 0, "nikto": 0,
-                      "gobuster": 0, "ffuf": 0, "snmp": 0},
+                      "gobuster": 0, "ffuf": 0, "snmp": 0, "misp-ioc": 0,
+                      # 1.27.0 Deep Discovery sources, all 0 here.
+                      "snmp-deep": 0, "neighbours": 0, "wmi": 0, "sweep": 0,
+                      "zeroconf": 0, "banner": 0, "flow": 0,
+                      "firewall-rules": 0, "firewall-nat": 0,
+                      "firewall-vpn": 0, "correlation": 0},
         "with_cve": 1,
         "by_host": [{"host": "192.168.1.10", "device_id": dev_id, "count": 2},
                     {"host": "192.168.1.11", "device_id": None, "count": 1}]}, r.text
@@ -505,7 +510,13 @@ def test_findings_api_contract(client, auth_headers):
     assert r.json() == {"critical": 1, "high": 0, "medium": 0, "low": 0, "info": 1, "total": 2,
                         "by_source": {"nuclei": 2, "zap": 0, "metasploit": 0, "nse": 0,
                                       "default-creds": 0, "whatweb": 0, "nikto": 0,
-                                      "gobuster": 0, "ffuf": 0, "snmp": 0},
+                                      "gobuster": 0, "ffuf": 0, "snmp": 0,
+                                      "misp-ioc": 0,
+                                      # 1.27.0 Deep Discovery sources, all 0 here.
+                                      "snmp-deep": 0, "neighbours": 0, "wmi": 0, "sweep": 0,
+                                      "zeroconf": 0, "banner": 0, "flow": 0,
+                                      "firewall-rules": 0, "firewall-nat": 0,
+                                      "firewall-vpn": 0, "correlation": 0},
                         "with_cve": 1,
                         "by_host": [{"host": "192.168.1.10", "device_id": dev_id, "count": 2}]}
     # Per-scan and per-device endpoints.
@@ -557,7 +568,13 @@ def test_findings_cve_and_host_filters(client, auth_headers):
     assert s["critical"] == 1 and s["info"] == 1 and s["low"] == 1 and s["total"] == 3
     assert s["by_source"] == {"nuclei": 1, "zap": 0, "metasploit": 0, "nse": 0,
                               "default-creds": 0, "whatweb": 0, "nikto": 0,
-                              "gobuster": 0, "ffuf": 0, "snmp": 0}
+                              "gobuster": 0, "ffuf": 0, "snmp": 0,
+                              "misp-ioc": 0,
+                              # 1.27.0 Deep Discovery sources, all 0 here.
+                              "snmp-deep": 0, "neighbours": 0, "wmi": 0, "sweep": 0,
+                              "zeroconf": 0, "banner": 0, "flow": 0,
+                              "firewall-rules": 0, "firewall-nat": 0,
+                              "firewall-vpn": 0, "correlation": 0}
     assert s["with_cve"] == 1 and s["by_host"] == [
         {"host": "192.168.1.10", "device_id": dev_id, "count": 1}]
     s = client.get("/api/v1/findings/summary?source=nuclei", headers=auth_headers).json()
@@ -730,7 +747,7 @@ def test_migration_chain_renders_offline_including_0003(tmp_path):
     coordinator wires the full chain — `alembic upgrade head` fails
     with "Multiple head revisions are present" (found in pass 2,
     2026-11-28). That is a DEPLOY BLOCKER for the coordinator, not a
-    defect in 0003. This test proves 0003 itself."""
+    defect in 0003; see the project notes. This test proves 0003 itself."""
     alembic_bin = shutil.which("alembic")
     if not alembic_bin:
         # Fall back to the current interpreter's module (the venv's

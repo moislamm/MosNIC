@@ -14,18 +14,32 @@ import type {
   BulkClassifyResult,
   BulkLifecycleResult,
   ClassificationSettings,
+  ConfigDriftAssignment,
+  ConfigDriftCredential,
+  ConfigDriftDevice,
+  ConfigDriftFamily,
+  ConfigDriftFinding,
+  ConfigDriftGolden,
+  ConfigDriftRun,
   Device,
+  DeviceConfigBaseline,
+  DeviceConfigRow,
   EngineGraph,
   EngineResult,
   EngineRun,
   EngineValidateResult,
   ExposureCheck,
   Finding,
+  IocLookupResult,
+  IocStatus,
   NotificationSetting,
+  PatchDevice,
+  PatchSummary,
   PermissionCatalogueGroup,
   PurgeParams,
   PurgeResult,
   ReportBranding,
+  ReportBrandingTemplate,
   ReportDelivery,
   ReportItem,
   Role,
@@ -51,6 +65,12 @@ import type {
   WebhookDelivery,
   SyslogDelivery,
   SyslogDestination,
+  SyslogIngestAlert,
+  SyslogIngestOverview,
+  SyslogIngestReview,
+  SyslogIngestRollup,
+  SyslogIngestSource,
+  SyslogIngestStatus,
   SyslogStatus,
   UpgradeStatus,
   UpgraderDirectStatus,
@@ -415,6 +435,54 @@ export const api = {
     postNoBody<{ status: string; event?: string; bytes?: number }>(`/syslog/destinations/${id}/test`),
   listSyslogDeliveries: (id: string | number) => request<SyslogDelivery[]>(`/syslog/destinations/${id}/deliveries`),
   getSyslogStatus: () => request<SyslogStatus>('/syslog/status'),
+
+  /* ---------- Syslog ingest (1.18.0, INBOUND) ----------
+   * GET /syslog-ingest/status -> receiver heartbeat + sources +
+   * disk guard + last aggregation. GET /syslog-ingest/overview ->
+   * rate series + top talkers + actions + dst ports + ownership
+   * split (nothing here is DNS-resolved — see dns_note).
+   * Sources CRUD + test + resume; rollups list/export/bulk-delete;
+   * alerts list/acknowledge/delete; review list/resolve; resolve
+   * one IP / top talkers (click-to-resolve, on demand only);
+   * aggregate-now / purge-now / reclassify / reload / import / graph
+   * /ca (the CA certificate — the private key is never served). */
+  getSyslogIngestStatus: () => request<SyslogIngestStatus>('/syslog-ingest/status'),
+  getSyslogIngestOverview: (hours = 24) => request<SyslogIngestOverview>(`/syslog-ingest/overview?hours=${hours}`),
+  listSyslogIngestSources: () => request<SyslogIngestSource[]>('/syslog-ingest/sources'),
+  createSyslogIngestSource: (body: Record<string, unknown>) => postJson<SyslogIngestSource>('/syslog-ingest/sources', body),
+  updateSyslogIngestSource: (id: string, body: Record<string, unknown>) =>
+    request<SyslogIngestSource>(`/syslog-ingest/sources/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+  deleteSyslogIngestSource: (id: string) => request<{ status: string; deleted_rollups?: number }>(`/syslog-ingest/sources/${id}`, { method: 'DELETE' }),
+  testSyslogIngestSource: (id: string) => postNoBody<{ status: string; detail?: string }>(`/syslog-ingest/sources/${id}/test`),
+  resumeSyslogIngestSource: (id: string) => postNoBody<{ status: string }>(`/syslog-ingest/sources/${id}/resume`),
+  listSyslogIngestRollups: (params: Record<string, string | number | undefined>) => {
+    const q = Object.entries(params).filter(([, v]) => v !== undefined && v !== '').map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`).join('&')
+    return request<SyslogIngestRollup[]>(`/syslog-ingest/rollups${q ? `?${q}` : ''}`)
+  },
+  /** 1.19.0: same list, but via getPage so the caller gets the
+   *  server total (X-Total-Count). The plain `request` helper returns
+   *  only the parsed body — it does NOT expose the header, so the
+   *  Events tab cannot learn the filtered total from it. */
+  listSyslogIngestRollupsPage: (params: Record<string, string | number | undefined>) => {
+    const q = Object.entries(params).filter(([, v]) => v !== undefined && v !== '').map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`).join('&')
+    return api.getPage<SyslogIngestRollup>(`/syslog-ingest/rollups${q ? `?${q}` : ''}`)
+  },
+  listSyslogIngestAlerts: () => request<SyslogIngestAlert[]>('/syslog-ingest/alerts'),
+  acknowledgeSyslogIngestAlert: (id: string) => postNoBody<{ status: string }>(`/syslog-ingest/alerts/${id}/acknowledge`),
+  deleteSyslogIngestAlert: (id: string) => request<{ status: string }>(`/syslog-ingest/alerts/${id}`, { method: 'DELETE' }),
+  listSyslogIngestReviews: () => request<SyslogIngestReview[]>('/syslog-ingest/review'),
+  resolveSyslogIngestReview: (id: string, body: { decision: 'accepted' | 'dismissed'; note?: string }) => postJson<{ status: string }>(`/syslog-ingest/review/${id}/resolve`, body),
+  resolveSyslogIngestIp: (ip: string) => postJson<{ ip: string; reverse_dns?: string | null; asn?: string | null; note?: string }>('/syslog-ingest/resolve', { ip }),
+  resolveSyslogIngestTop: (limit = 20) => postJson<{ resolved: unknown[] }>('/syslog-ingest/resolve-top', { limit }),
+  aggregateSyslogIngestNow: () => postNoBody<{ status: string; task_id?: string | null; note?: string | null; processed?: number }>('/syslog-ingest/aggregate-now'),
+  purgeSyslogIngestNow: () => postNoBody<{ status: string; purged?: number }>('/syslog-ingest/purge-now'),
+  reclassifySyslogIngest: () => postNoBody<{ status: string; reclassified?: number }>('/syslog-ingest/reclassify'),
+  reloadSyslogIngest: () => postNoBody<{ status: string; operation_id?: string }>('/syslog-ingest/reload'),
+  exportSyslogIngestRollups: (params: Record<string, string | number | undefined>, format: 'csv' | 'json') => {
+    const q = Object.entries({ ...params, format }).filter(([, v]) => v !== undefined && String(v) !== '').map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`).join('&')
+    return api.download(`/syslog-ingest/rollups/export${q ? `?${q}` : ''}`)
+  },
+  getSyslogIngestGraph: (hours = 24) => request<{ nodes: unknown[]; links: unknown[]; truncated?: boolean }>(`/syslog-ingest/graph?hours=${hours}`),
 }
 
 /** Direct-upgrader calls (nginx /upgrader/ route, workstream 2).
@@ -629,6 +697,166 @@ export function getVulnUpdateStatus(): Promise<VulnUpdateStatus> {
   return api.get<VulnUpdateStatus>('/vuln-updates/status')
 }
 
+/** Patch and update tracking (1.28.0) — GET /api/v1/patch/*.
+ *  Shapes follow the authenticated-deep-scan brief §5 / patch-tracking
+ *  brief §5: summary counts by state, a paginated device list
+ *  (skip/limit + total in the body), per-device detail, and a
+ *  per-product advisory refresh. All calls are read-tolerant:
+ *  a backend that has not landed the endpoints yet answers 404 and
+ *  the caller shows the honest "not available yet" state. */
+export function getPatchSummary(): Promise<PatchSummary> {
+  return api.get<PatchSummary>('/patch/summary')
+}
+
+/** GET /patch/devices returns {devices, total} — NOT a bare array
+ *  and NOT {items}/{results}/{data}, so api.getPage's asArray()
+ *  unwraps it to [] and /patches always showed "No version data
+ *  yet" even though the summary counts were right (1.28.1 bug 4).
+ *  Unwrap the {devices} body here, at the call site — do NOT teach
+ *  the shared asArray() about {devices}, per the Roles.tsx 1.10.6
+ *  precedent: asArray is generic and another endpoint may one day
+ *  return {devices} meaning something else. The body total is used
+ *  (the endpoint also sends X-Total-Count, but api.get does not
+ *  expose headers); asArray stays only as a safety net for an
+ *  unexpected shape. Return shape is unchanged ({items, total}), so
+ *  the Inventory patch-state join keeps working. */
+export async function listPatchDevices(params: {
+  state?: string
+  product?: string
+  search?: string
+  vendor?: string
+  asset_class?: string
+  skip?: number
+  limit?: number
+}): Promise<{ items: PatchDevice[]; total: number | null }> {
+  const d = await api.get<{ devices?: PatchDevice[]; total?: number } & Record<string, unknown>>(
+    `/patch/devices${buildQuery(params)}`,
+  )
+  const items = Array.isArray(d.devices) ? d.devices : asArray<PatchDevice>(d)
+  const total = typeof d.total === 'number' && Number.isFinite(d.total) ? d.total : null
+  return { items, total }
+}
+
+export function getPatchDevice(deviceId: string | number): Promise<PatchDevice> {
+  return api.get<PatchDevice>(`/patch/devices/${encodeURIComponent(String(deviceId))}`)
+}
+
+/** Config drift (1.29.0) — the drift page, Settings section and
+ *  HostDetail card all read through these. List endpoints return a
+ *  bare array + X-Total-Count, so getPage unwraps them. */
+export function listConfigDriftFindings(params: {
+  device_id?: string
+  severity?: string
+  status?: string
+  from?: string
+  to?: string
+  skip?: number
+  limit?: number
+}): Promise<{ items: ConfigDriftFinding[]; total: number | null }> {
+  return api.getPage<ConfigDriftFinding>(`/config-drift${buildQuery(params)}`)
+}
+
+export function getConfigDriftFinding(findingId: string): Promise<ConfigDriftFinding> {
+  return api.get<ConfigDriftFinding>(`/config-drift/${encodeURIComponent(findingId)}`)
+}
+
+export function listConfigDriftDevices(params: { skip?: number; limit?: number } = {}): Promise<{ items: ConfigDriftDevice[]; total: number | null }> {
+  return api.getPage<ConfigDriftDevice>(`/config-drift/devices${buildQuery(params)}`)
+}
+
+export function listConfigDriftRuns(params: { skip?: number; limit?: number } = {}): Promise<{ items: ConfigDriftRun[]; total: number | null }> {
+  return api.getPage<ConfigDriftRun>(`/config-drift/runs${buildQuery(params)}`)
+}
+
+export function listConfigDriftFamilies(): Promise<ConfigDriftFamily[]> {
+  return api.get<ConfigDriftFamily[]>('/config-drift/families')
+}
+
+export function runConfigDrift(deviceId?: string): Promise<ConfigDriftRun> {
+  return api.post<ConfigDriftRun>('/config-drift/run', deviceId ? { device_id: deviceId } : {})
+}
+
+export function cancelConfigDriftRun(runId: string): Promise<{ status: string }> {
+  return api.post<{ status: string }>(`/config-drift/runs/${encodeURIComponent(runId)}/cancel`)
+}
+
+export function approveDriftFinding(findingId: string, note?: string): Promise<{ status: string }> {
+  return api.post<{ status: string }>(`/config-drift/${encodeURIComponent(findingId)}/approve-baseline`, note ? { note } : {})
+}
+
+export function dismissDriftFinding(findingId: string, reason: string): Promise<{ status: string }> {
+  return api.post<{ status: string }>(`/config-drift/${encodeURIComponent(findingId)}/dismiss`, { reason })
+}
+
+export function getConfigDriftGolden(): Promise<ConfigDriftGolden> {
+  return api.get<ConfigDriftGolden>('/config-drift/golden')
+}
+
+export function approveConfigDriftGolden(role: string, deviceId: string): Promise<{ device_id: string; role: string }> {
+  return api.put<{ device_id: string; role: string }>(`/config-drift/golden/${encodeURIComponent(role)}`, { device_id: deviceId })
+}
+
+export function listConfigDriftCredentials(): Promise<ConfigDriftCredential[]> {
+  return api.get<ConfigDriftCredential[]>('/config-drift/credentials')
+}
+
+export function saveConfigDriftCredential(payload: {
+  id?: string
+  name: string
+  kind: string
+  family?: string | null
+  scope?: string | null
+  username?: string | null
+  secret?: string
+}): Promise<ConfigDriftCredential> {
+  if (payload.id) {
+    const { id, ...rest } = payload
+    return api.put<ConfigDriftCredential>(`/config-drift/credentials/${encodeURIComponent(id)}`, rest)
+  }
+  return api.post<ConfigDriftCredential>('/config-drift/credentials', payload)
+}
+
+export function deleteConfigDriftCredential(id: string): Promise<{ status: string }> {
+  return api.del<{ status: string }>(`/config-drift/credentials/${encodeURIComponent(id)}`)
+}
+
+export function listConfigDriftAssignments(): Promise<ConfigDriftAssignment[]> {
+  return api.get<ConfigDriftAssignment[]>('/config-drift/assignments')
+}
+
+/** Set (or clear — family null / "none") one device's collector
+ *  pick (Q13). The pick is the only thing that decides collection;
+ *  the suggestion never creates a row. */
+export function setConfigDriftAssignment(deviceId: string, family: string | null): Promise<ConfigDriftAssignment> {
+  return api.put<ConfigDriftAssignment>(`/config-drift/assignments/${encodeURIComponent(deviceId)}`, { collector_family: family })
+}
+
+/** GET /devices/{id}/config returns {history, total, baselines} —
+ *  NOT a bare array, so getPage would unwrap it to []. Unwrap the
+ *  {history} body here, at the call site (the listPatchDevices
+ *  precedent). */
+export async function getDeviceConfigHistory(deviceId: string, params: { skip?: number; limit?: number } = {}): Promise<{ items: DeviceConfigRow[]; total: number | null; baselines: DeviceConfigBaseline[] }> {
+  const d = await api.get<{ history?: DeviceConfigRow[]; total?: number; baselines?: DeviceConfigBaseline[] } & Record<string, unknown>>(
+    `/devices/${encodeURIComponent(deviceId)}/config${buildQuery(params)}`,
+  )
+  const items = Array.isArray(d.history) ? d.history : asArray<DeviceConfigRow>(d)
+  const total = typeof d.total === 'number' && Number.isFinite(d.total) ? d.total : null
+  return { items, total, baselines: Array.isArray(d.baselines) ? d.baselines : [] }
+}
+
+export function getDeviceConfig(deviceId: string, configId: string, reveal = false): Promise<DeviceConfigRow> {
+  return api.get<DeviceConfigRow>(`/devices/${encodeURIComponent(deviceId)}/config/${encodeURIComponent(configId)}${reveal ? '?reveal=true' : ''}`)
+}
+
+/** POST /patch/refresh — refresh advisories for the named products
+ *  (empty list = all products in the map). Returns the per-product
+ *  outcome; rate-limited server-side. */
+export function refreshPatchAdvisories(products?: string[]): Promise<{ products?: Record<string, string> | null; results?: Record<string, string> | null; [key: string]: unknown }> {
+  return api.post<{ products?: Record<string, string> | null; results?: Record<string, string> | null; [key: string]: unknown }>('/patch/refresh', {
+    products: products ?? [],
+  })
+}
+
 /** POST /vuln-updates/refresh — run the updater now (superadmin-only).
  *  Defers when a scan is RUNNING rather than interrupting it. */
 export function triggerVulnUpdate(): Promise<{ status: string; detail?: string }> {
@@ -648,6 +876,28 @@ export function triggerMsfCheck(): Promise<{ status: string; detail?: string }> 
  *  stored key, or the masked placeholder to leave it unchanged. */
 export function saveNvdApiKey(key: string): Promise<Record<string, unknown>> {
   return api.put<Record<string, unknown>>('/settings', { nvd_api_key: key })
+}
+
+/** GET /ioc/status — threat-intelligence feed state: whether the
+ *  feeds are enabled, how old the cache is, and one row per feed
+ *  (last fetched, count, status). */
+export function getIocStatus(): Promise<IocStatus> {
+  return api.get<IocStatus>('/ioc/status')
+}
+
+/** GET /ioc/lookup — check one IP or domain against the local
+ *  threat-feed cache. Pass exactly one of `ip` / `domain`. A private
+ *  address answers found:false with a note, never an error. */
+export function lookupIoc(query: { ip?: string; domain?: string }): Promise<IocLookupResult> {
+  return api.get<IocLookupResult>(`/ioc/lookup${buildQuery(query)}`)
+}
+
+/** POST /ioc/rotate-token — replace the blocklist token and return
+ *  the new one. The caller shows it once (with a copy button) and
+ *  never stores it — not in state that survives the page, and never
+ *  in localStorage. */
+export function rotateIocToken(): Promise<{ token: string }> {
+  return api.post<{ token: string }>('/ioc/rotate-token')
 }
 
 /** GET /watchlist — configured sources + last-fetch metadata + cached targets. */
@@ -719,6 +969,84 @@ export async function getBrandingLogoUrl(): Promise<string | null> {
   }
 }
 
+/* ---------- Report branding templates (1.26.0) ---------- */
+
+/** GET /branding/templates — every template, Default first. */
+export function listBrandingTemplates(): Promise<ReportBrandingTemplate[]> {
+  return api.get<ReportBrandingTemplate[]>('/branding/templates')
+}
+
+/** GET /branding/templates/{id} — one template. */
+export function getBrandingTemplate(id: string): Promise<ReportBrandingTemplate> {
+  return api.get<ReportBrandingTemplate>(`/branding/templates/${id}`)
+}
+
+/** POST /branding/templates — create (settings.edit; max 3 in v1). */
+export function createBrandingTemplate(
+  body: Record<string, unknown>,
+): Promise<ReportBrandingTemplate> {
+  return api.post<ReportBrandingTemplate>('/branding/templates', body)
+}
+
+/** PUT /branding/templates/{id} — edit (settings.edit). */
+export function updateBrandingTemplate(
+  id: string,
+  body: Record<string, unknown>,
+): Promise<ReportBrandingTemplate> {
+  return api.put<ReportBrandingTemplate>(`/branding/templates/${id}`, body)
+}
+
+/** DELETE /branding/templates/{id} — delete (settings.edit; guarded). */
+export function deleteBrandingTemplate(id: string): Promise<{ status: string; id: string }> {
+  return api.del<{ status: string; id: string }>(`/branding/templates/${id}`)
+}
+
+/** POST /branding/templates/{id}/duplicate — save as copy (settings.edit). */
+export function duplicateBrandingTemplate(id: string): Promise<ReportBrandingTemplate> {
+  return api.post<ReportBrandingTemplate>(`/branding/templates/${id}/duplicate`)
+}
+
+/** POST /branding/templates/{id}/reassign — move its reports (settings.edit). */
+export function reassignBrandingTemplate(
+  id: string,
+  targetTemplateId: string,
+): Promise<{ reassigned: number; from: string; to: string }> {
+  return api.post<{ reassigned: number; from: string; to: string }>(
+    `/branding/templates/${id}/reassign`,
+    { target_template_id: targetTemplateId },
+  )
+}
+
+/** POST /branding/templates/{id}/logo — upload that template's logo (settings.edit). */
+export async function uploadTemplateLogo(
+  id: string,
+  file: File,
+): Promise<ReportBrandingTemplate> {
+  const form = new FormData()
+  form.append('file', file)
+  const res = await fetch(`${baseURL}/branding/templates/${id}/logo`, {
+    method: 'POST',
+    headers: headers(),
+    body: form,
+  })
+  return handle<ReportBrandingTemplate>(res)
+}
+
+/** DELETE /branding/templates/{id}/logo — remove it (settings.edit). */
+export function deleteTemplateLogo(id: string): Promise<ReportBrandingTemplate> {
+  return api.del<ReportBrandingTemplate>(`/branding/templates/${id}/logo`)
+}
+
+/** GET /branding/templates/{id}/logo as a blob URL for an <img>. */
+export async function getTemplateLogoUrl(id: string): Promise<string | null> {
+  try {
+    const { blob } = await api.download(`/branding/templates/${id}/logo`)
+    return URL.createObjectURL(blob)
+  } catch {
+    return null
+  }
+}
+
 // ---------------------------------------------------------------------
 // 1.10.0 engines (backend/app/api/v1/_engine_factory.py +
 // _scan_engine_factory.py).
@@ -774,11 +1102,11 @@ function scanRunsBase(slug: string): string {
   return `/${slug}-runs`
 }
 
-export function listEngineRuns(slug: string, params?: { archived?: boolean; limit?: number; skip?: number }): Promise<EngineRun[]> {
+export function listEngineRuns(slug: string, params?: { archived?: boolean; limit?: number; skip?: number; owner?: string; from?: string; to?: string }): Promise<EngineRun[]> {
   // buildQuery already starts with '?' — do not add another one
   // (the old `?${q}` sent "??limit=…" and the backend silently
   // dropped every param, so limit/skip/archived never applied).
-  const q = buildQuery({ archived: params?.archived, limit: params?.limit, skip: params?.skip })
+  const q = buildQuery({ archived: params?.archived, limit: params?.limit, skip: params?.skip, owner: params?.owner, from: params?.from, to: params?.to })
   return api.get<EngineRun[]>(`${tableRunsBase(slug)}${q}`)
 }
 
@@ -860,6 +1188,20 @@ export async function importEngineFile(slug: string, file: File, params?: Record
   return handle<EngineRun>(res)
 }
 
+/** Syslog ingest import (1.18.0): POST /syslog-ingest/import with a
+ *  multipart `file` + ?source_id=. Parsed with the same parsers as
+ *  live ingestion, aggregated with imported=true. Max 50 MB. */
+export async function importSyslogIngestFile(sourceId: string, file: File): Promise<{ source_id: string; filename: string; lines: number; rollups: number; parse_failures: number }> {
+  const form = new FormData()
+  form.append('file', file)
+  const res = await fetch(`${baseURL}/syslog-ingest/import?source_id=${encodeURIComponent(sourceId)}`, {
+    method: 'POST',
+    headers: headers(),
+    body: form,
+  })
+  return handle<{ source_id: string; filename: string; lines: number; rollups: number; parse_failures: number }>(res)
+}
+
 /** Harvester / Amass handoff: one-click Nmap scan of a discovered
  *  host's resolved IPs. Returns the created scan id + targets. */
 export function scanEngineHost(slug: string, runId: string | number, host: string): Promise<{ scan_id: string; targets: string[] }> {
@@ -900,11 +1242,16 @@ export function listEngines(): Promise<EngineInfo[]> {
 export interface EngineCredential {
   id: string
   name: string
-  kind: 'prowler_aws' | 'prowler_azure' | 'prowler_gcp' | 'subfinder'
+  kind: 'prowler_aws' | 'prowler_azure' | 'prowler_gcp' | 'subfinder' | 'ssh_password' | 'firewall_api' | 'snmp_v1v2c' | 'snmp_v3' | 'wmi'
   provider: string
   identifiers: Record<string, string>
   secret: string | null
   fingerprint: string | null
+  /** 1.30.1 D4: global (no ref), device (scope_ref = Device id),
+   *  group (scope_ref = Tag id), engine (scope_ref_text = slug). */
+  scope: string
+  scope_ref: string | null
+  scope_ref_text: string | null
   last_used_at: string | null
   last_used_ok: boolean | null
   created_by: string | null
@@ -922,6 +1269,9 @@ export function createEngineCredential(payload: {
   identifiers?: Record<string, string>
   secret: string
   session_token?: string
+  scope?: string
+  scope_ref?: string | null
+  scope_ref_text?: string | null
 }): Promise<EngineCredential> {
   return api.post<EngineCredential>('/engine-credentials', payload)
 }
@@ -931,6 +1281,9 @@ export function updateEngineCredential(id: string, payload: {
   identifiers?: Record<string, string>
   secret?: string
   session_token?: string
+  scope?: string
+  scope_ref?: string | null
+  scope_ref_text?: string | null
 }): Promise<EngineCredential> {
   return api.put<EngineCredential>(`/engine-credentials/${id}`, payload)
 }
@@ -947,9 +1300,9 @@ export function testEngineCredential(id: string): Promise<{ status: string; cred
 
 // --- Scan-table engines (masscan / zmap): rows are Scan. ---
 
-export function listScanEngineRuns(slug: string, params?: { archived?: boolean; limit?: number; skip?: number }): Promise<Scan[]> {
+export function listScanEngineRuns(slug: string, params?: { archived?: boolean; limit?: number; skip?: number; owner?: string; from?: string; to?: string }): Promise<Scan[]> {
   // buildQuery already starts with '?' — see listEngineRuns.
-  const q = buildQuery({ archived: params?.archived, limit: params?.limit, skip: params?.skip })
+  const q = buildQuery({ archived: params?.archived, limit: params?.limit, skip: params?.skip, owner: params?.owner, from: params?.from, to: params?.to })
   return api.get<Scan[]>(`${scanRunsBase(slug)}${q}`)
 }
 

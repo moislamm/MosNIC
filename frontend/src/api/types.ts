@@ -85,6 +85,11 @@ export interface Scan {
   ports_found?: number
   elapsed_seconds?: number
   created_at?: string
+  /** Per-user visibility (1.21.0): who ran the scan, and their
+   *  display name ("—" for NULL, "deleted user" where the id no
+   *  longer resolves). */
+  created_by?: string | null
+  owner_username?: string | null
   started_at?: string
   finished_at?: string
   error?: string | null
@@ -119,6 +124,9 @@ export interface EngineRun {
   archived?: boolean
   archived_at?: string | null
   created_by?: string | null
+  /** Per-user visibility (1.21.0): the owner's display name
+   *  ("—" for NULL, "deleted user" where the id no longer resolves). */
+  owner_username?: string | null
   created_at?: string
   started_at?: string | null
   ended_at?: string | null
@@ -235,16 +243,20 @@ export const SEVERITY_ORDER: FindingSeverity[] = ['critical', 'high', 'medium', 
  *  Rows without a source are Nuclei findings (pre-contract data).
  *  'default-creds' rows are written by the default-credential stage
  *  (scanner/default_creds.py, WS-D). ('nse' rows exist server-side too
- *  but have no frontend filter yet — pre-existing gap, out of scope.) */
-export type FindingSource = 'nuclei' | 'zap' | 'metasploit' | 'default-creds'
+ *  but have no frontend filter yet — pre-existing gap, out of scope.)
+ *  'misp-ioc' rows are written by the nightly threat-intelligence
+ *  step (1.23.0): an address in MosNIC's own data that a public
+ *  threat feed lists as known bad. */
+export type FindingSource = 'nuclei' | 'zap' | 'metasploit' | 'default-creds' | 'misp-ioc'
 
-export const FINDING_SOURCES: FindingSource[] = ['nuclei', 'zap', 'metasploit', 'default-creds']
+export const FINDING_SOURCES: FindingSource[] = ['nuclei', 'zap', 'metasploit', 'default-creds', 'misp-ioc']
 
 export const SOURCE_LABELS: Record<FindingSource, string> = {
   nuclei: 'Nuclei',
   zap: 'ZAP',
   metasploit: 'Metasploit',
   'default-creds': 'Default credentials',
+  'misp-ioc': 'Known bad addresses',
 }
 
 /** One row from GET /findings (FindingOut, exact contract fields). */
@@ -364,6 +376,12 @@ export interface Device {
   wmi_hostname?: string | null
   /** Added by the backend (DeviceOut.open_ports); absent until then. */
   open_ports?: number | null
+  /** Patch status (1.28.0): the device's worst patch state
+   *  (vulnerable-kev / vulnerable / ok / unknown / not-covered),
+   *  computed by the backend from the version signals it holds.
+   *  Absent = not judged (no signals or the backend has not
+   *  landed the field yet) — never read as "up to date". */
+  patch_state?: string | null
   /** Inventory columns (1.17.12, §6.2): the latest ARP entry for the
    *  device's IP, bulk-joined by GET /devices — null when no entry
    *  has ever synced for this IP. */
@@ -502,6 +520,12 @@ export interface TopologyNode {
   open_ports: number
   score: number
   band: 'good' | 'fair' | 'poor' | 'critical'
+  /** 1.29.0 Config drift: open drift findings for the device + worst
+   *  open severity (null = none open). Present only for
+   *  config_drift.view holders; omitted otherwise. Display-only —
+   *  drift never feeds the posture score. */
+  drift_open?: number
+  drift_worst?: string | null
 }
 
 /** Device types the backend classifier returns (plus 'unknown'). */
@@ -656,6 +680,14 @@ export interface ReportItem {
   format?: string | null
   status: string
   created_at?: string
+  /** Branding template (1.26.0): the template this report was
+   *  generated with (the Default when none was picked). */
+  template_id?: string | null
+  /** Per-user visibility (1.21.0): who generated the report, and
+   *  their display name ("—" for NULL, "deleted user" where the id
+   *  no longer resolves). */
+  created_by?: string | null
+  owner_username?: string | null
   /** Lifecycle (backend archive contract); missing means not archived. */
   archived?: boolean
   archived_at?: string | null
@@ -724,6 +756,8 @@ export interface AppUser {
   role_id?: string | number | null
   is_active?: boolean
   created_at?: string
+  /** Last successful login (1.20.0): ISO 8601 UTC, or null if the user has never logged in. */
+  last_login_at?: string | null
   /** TOTP two-factor (Alembic 0015): whether the user has it enabled. */
   totp_enabled?: boolean
 }
@@ -956,6 +990,26 @@ export interface VulnUpdateRun {
     count?: number | null
     fetched_at?: string | null
   }) | null
+  /** Patch advisories step (1.28.0): the nightly refresh_patch_advisories
+   *  step. Per-product outcome lives in `products` when the backend
+   *  records it; all fields optional — read tolerantly. */
+  patch?: (VulnUpdateStep & {
+    products?: string[] | null
+    products_refreshed?: number | null
+    products_covered?: number | null
+    advisories_cached?: number | null
+    devices_judged?: number | null
+    outcomes?: Record<string, string> | null
+  }) | null
+  /** SSH collector step (1.28.0): the last SSH run's outcome as
+   *  recorded by the nightly status payload, when the backend
+   *  exposes it. The Updates page falls back to the engine run
+   *  list when this is absent. */
+  ssh?: (VulnUpdateStep & {
+    hosts_collected?: number | null
+    failures?: number | null
+    hosts_failed?: number | null
+  }) | null
 }
 
 /** One row of the Updates page's "Data & engine updates" table
@@ -998,6 +1052,257 @@ export interface VulnUpdateStatus {
    *  / engine, each a recorded fact from the backend. Absent on
    *  older backends — the page then shows an honest empty state. */
   sources?: DataSourceStatus[] | null
+  /** Patch advisories (1.28.0): the top-level patch block the
+   *  status payload carries when the backend exposes it — products
+   *  covered, advisories cached, last/next refresh, NVD spacing.
+   *  All fields optional; the Updates page reads tolerantly and
+   *  falls back to last_run.patch when this block is absent. */
+  patch?: {
+    products_covered?: string[] | null
+    products_refreshed?: string[] | null
+    advisories_cached?: number | null
+    last_refresh?: string | null
+    next_refresh?: string | null
+    nvd_spacing_seconds?: number | null
+    nvd_spacing_with_key_seconds?: number | null
+    enabled?: boolean | null
+    status?: string | null
+    error?: string | null
+    [key: string]: unknown
+  } | null
+}
+
+/** Patch and update tracking (1.28.0) — GET /api/v1/patch/*. The
+ *  five states, worst first: vulnerable-kev > vulnerable > ok >
+ *  unknown > not-covered. "ok" means "no known vulnerabilities for
+ *  this version" — never "up to date". */
+export type PatchState = 'vulnerable-kev' | 'vulnerable' | 'ok' | 'unknown' | 'not-covered'
+
+export const PATCH_STATES: PatchState[] = ['vulnerable-kev', 'vulnerable', 'ok', 'unknown', 'not-covered']
+
+export const PATCH_STATE_LABELS: Record<PatchState, string> = {
+  'vulnerable-kev': 'Vulnerable (known exploited)',
+  vulnerable: 'Vulnerable',
+  ok: 'No known vulnerabilities',
+  unknown: 'Unknown',
+  'not-covered': 'Not covered',
+}
+
+/** 1.29.0 Config drift states (worst open drift severity per device,
+ *  plus 'none' for no open drift finding). Mirrors PATCH_STATES. */
+export type DriftState = 'critical' | 'high' | 'medium' | 'low' | 'info' | 'none'
+
+export const DRIFT_STATES: DriftState[] = ['critical', 'high', 'medium', 'low', 'info', 'none']
+
+export const DRIFT_STATE_LABELS: Record<DriftState, string> = {
+  critical: 'Critical drift',
+  high: 'High drift',
+  medium: 'Medium drift',
+  low: 'Low drift',
+  info: 'Info drift',
+  none: 'No drift',
+}
+
+export const PATCH_STATE_DESCRIPTIONS: Record<PatchState, string> = {
+  'vulnerable-kev': 'A CVE in the CISA known-exploited list affects this version.',
+  vulnerable: 'A High or Critical CVE affects this version.',
+  ok: 'No known vulnerabilities for this version.',
+  unknown: 'No version collected, or the version could not be read.',
+  'not-covered': 'This product is outside the versions MosNIC tracks.',
+}
+
+/** Where one version signal came from — a collector proved it
+ *  (wmi / ssh) or a scan guessed at it (snmp / nmap / whatweb). */
+export type PatchSource = 'wmi' | 'ssh' | 'snmp' | 'nmap' | 'whatweb'
+
+export const PATCH_SOURCE_LABELS: Record<string, string> = {
+  wmi: 'WMI',
+  ssh: 'SSH',
+  snmp: 'SNMP',
+  nmap: 'Nmap',
+  whatweb: 'WhatWeb',
+}
+
+export interface PatchCve {
+  id: string
+  cvss?: number | null
+  band?: string | null
+  kev?: boolean | null
+  fixed_in?: string | null
+  nvd?: string | null
+  also_found_by?: string | null
+  [key: string]: unknown
+}
+
+export interface PatchSignal {
+  product: string
+  label?: string | null
+  raw?: string | null
+  parsed?: string | null
+  state: string
+  source?: string | null
+  run_id?: string | null
+  reason?: string | null
+  cves?: PatchCve[] | null
+  [key: string]: unknown
+}
+
+export interface PatchDevice {
+  device_id: string
+  ip?: string | null
+  hostname?: string | null
+  state: string
+  signals?: PatchSignal[] | null
+  advisories_as_of?: string | null
+  advisories_cached?: boolean | null
+  [key: string]: unknown
+}
+
+export interface PatchSummary {
+  counts?: Record<string, number> | null
+  devices_with_signals?: number | null
+  devices_total?: number | null
+  products_covered?: string[] | null
+  advisories_as_of?: string | null
+  advisories_cached?: boolean | null
+  status?: string | null
+  [key: string]: unknown
+}
+
+/** Config drift (1.29.0) — GET /config-drift. One row per drift
+ *  finding; change_summary is plain words, diff_text (on the detail
+ *  endpoint) is the redacted unified diff — secret values are never
+ *  in either. */
+export interface ConfigDriftFinding {
+  id: string
+  device_id?: string | null
+  device?: string | null
+  device_config_id?: string | null
+  severity: string
+  change_summary?: string | null
+  status: string
+  dismiss_reason?: string | null
+  first_seen?: string | null
+  last_seen?: string | null
+  created_at?: string | null
+  created_by?: string | null
+  diff_text?: string | null
+  scored_parts?: Record<string, unknown> | null
+  [key: string]: unknown
+}
+
+/** One row of GET /config-drift/devices — per-device drift status
+ *  (§10 table). collector_family is Mo's per-device pick (Q13);
+ *  suggestion is the discovery-data pre-fill, never a decision. */
+export interface ConfigDriftDevice {
+  device_id: string
+  ip?: string | null
+  hostname?: string | null
+  collector_family?: string | null
+  method?: string | null
+  suggestion?: string | null
+  last_collected_at?: string | null
+  config_hash?: string | null
+  collection_status?: string | null
+  baseline?: string | null
+  open_counts?: Record<string, number> | null
+  [key: string]: unknown
+}
+
+export interface ConfigDriftRun {
+  id: string
+  status: string
+  triggered_by?: string | null
+  device_id?: string | null
+  started_at?: string | null
+  ended_at?: string | null
+  devices_checked?: number | null
+  devices_drifted?: number | null
+  devices_failed?: number | null
+  findings_created?: number | null
+  note?: string | null
+  error?: string | null
+  created_by?: string | null
+  [key: string]: unknown
+}
+
+export interface ConfigDriftFamily {
+  key: string
+  label: string
+  transport: string
+  method: string
+  collector_registered?: boolean | null
+  [key: string]: unknown
+}
+
+/** A dedicated config-credential row (§5.4 Option A). The secret is
+ *  masked on read ("********") — the fingerprint is the only
+ *  identifying value the UI ever sees. */
+export interface ConfigDriftCredential {
+  id: string
+  name: string
+  kind: string
+  family?: string | null
+  scope?: string | null
+  username?: string | null
+  secret?: string | null
+  fingerprint?: string | null
+  last_used_at?: string | null
+  last_failed_at?: string | null
+  created_at?: string | null
+  [key: string]: unknown
+}
+
+export interface ConfigDriftAssignment {
+  device_id: string
+  device?: string | null
+  ip?: string | null
+  hostname?: string | null
+  device_type?: string | null
+  mac_vendor?: string | null
+  collector_family?: string | null
+  method?: string | null
+  suggestion?: string | null
+  [key: string]: unknown
+}
+
+export interface ConfigDriftGolden {
+  rule_sets?: Record<string, string[]> | null
+  baselines?: {
+    device_id: string
+    device?: string | null
+    golden_rule_set?: string | null
+    baseline_hash?: string | null
+    approved?: boolean | null
+    approved_at?: string | null
+  }[] | null
+  [key: string]: unknown
+}
+
+/** One stored config copy — GET /devices/{id}/config/{config_id}.
+ *  The response carries `config` (masked clean config by default;
+ *  full raw only with ?reveal=true, superadmin-only) + `masked`. */
+export interface DeviceConfigRow {
+  id: string
+  collector_family?: string | null
+  collected_at?: string | null
+  config_hash?: string | null
+  collection_status?: string | null
+  collection_error?: string | null
+  source_scope?: string | null
+  normaliser_version?: number | null
+  config?: string | null
+  masked?: boolean | null
+  [key: string]: unknown
+}
+
+export interface DeviceConfigBaseline {
+  baseline_type: string
+  baseline_hash?: string | null
+  approved_at?: string | null
+  approved?: boolean | null
+  golden_rule_set?: string | null
+  [key: string]: unknown
 }
 
 /** POST /vuln-updates/msf-check response (queued; the check runs
@@ -1005,6 +1310,53 @@ export interface VulnUpdateStatus {
 export interface MsfCheckResult {
   status: string
   detail?: string | null
+}
+
+/** Threat-intelligence feeds (1.23.0) — GET /ioc/status. One row
+ *  per feed: when it was last fetched, how many known-bad addresses
+ *  it holds, and whether it is current. `status` is one of current /
+ *  failed / never_run / stale; `note` / `error` explain a stale or
+ *  failed feed in plain words. */
+export interface IocFeedStatus {
+  key?: string | null
+  label?: string | null
+  fetched_at?: string | null
+  count?: number | null
+  status?: string | null
+  note?: string | null
+  error?: string | null
+}
+
+export interface IocStatus {
+  enabled?: boolean | null
+  cache_age_seconds?: number | null
+  feeds?: IocFeedStatus[] | null
+}
+
+/** One match from GET /ioc/lookup — an address or domain the local
+ *  threat-feed cache lists as known bad. `context` is the plain-words
+ *  background the feed gives (malware family, campaign, what the
+ *  feed lists it as); the raw feed wording is never shown. */
+export interface IocMatch {
+  value?: string | null
+  type?: string | null
+  feeds?: string[] | null
+  first_seen?: string | null
+  last_seen?: string | null
+  context?: {
+    family?: string | null
+    campaign?: string | null
+    event_info?: string | null
+  } | null
+  severity?: string | null
+}
+
+/** GET /ioc/lookup — `found` false with a `note` for a private
+ *  address (never matched, never an error) or a clean address. */
+export interface IocLookupResult {
+  found?: boolean | null
+  matches?: IocMatch[] | null
+  note?: string | null
 }
 
 export interface HealthStatus {
@@ -1131,6 +1483,104 @@ export interface WebhookDelivery {
 
 /** Events a webhook can subscribe to (backend WEBHOOK_EVENTS). */
 export const WEBHOOK_EVENTS = ['scan_completed', 'rogue_device', 'critical_finding', 'pentest_finding'] as const
+
+/** 1.18.0 syslog ingest (INBOUND log collection — the receiver).
+ *  Shapes mirror backend/app/api/v1/syslog_ingest.py exactly. */
+export interface SyslogIngestSource {
+  id: string
+  name: string
+  kind: 'opnsense' | 'generic' | 'pfsense' | 'suricata' | 'aegis' | 'unbound'
+  host: string | null
+  allowed_sender: string
+  protocol: 'udp' | 'tcp' | 'tls'
+  format: 'auto' | 'rfc3164' | 'rfc5424' | 'cef' | 'json'
+  owned_networks: unknown
+  tls_client_fingerprint: string | null
+  // 1.30.1 D5: the per-source cap field was deleted here.
+  enabled: boolean
+  status: 'ok' | 'silent' | 'throttled' | 'quarantined' | 'never'
+  last_seen_at: string | null
+  messages_received: number
+  last_error: string | null
+  created_by: string | null
+  created_at: string | null
+}
+
+export interface SyslogIngestStatus {
+  enabled: boolean
+  receiver: {
+    alive: boolean
+    listeners: string[] | null
+    received: number | null
+    dropped: number | null
+    dropped_unknown_sender: number | null
+    queue_depth: number | null
+    at: string | null
+  }
+  last_aggregation: Record<string, unknown>
+  disk_guard: Record<string, unknown>
+  config_version: number | null
+  sources: SyslogIngestSource[]
+  parser_version: string
+}
+
+export interface SyslogIngestOverview {
+  hours: number
+  series: { hour: string; count: number }[]
+  top_talkers: { src_ip: string; ownership: string; device_id: string | null; device_hostname: string | null; count: number }[]
+  actions: { action: string; count: number }[]
+  dst_ports: { dst_port: number | null; count: number }[]
+  ownership: { ownership: string; count: number }[]
+  pending_reviews: number
+  active_alerts: number
+  dns_note: string
+}
+
+export interface SyslogIngestRollup {
+  id: string
+  source_id: string
+  minute: string
+  src_ip: string
+  dst_ip: string | null
+  dst_port: number | null
+  action: string | null
+  protocol: string | null
+  ownership: string
+  device_id: string | null
+  device_hostname: string | null
+  count: number
+  bytes: number
+  first_seen: string | null
+  last_seen: string | null
+  sample_msg: string | null
+  extra: Record<string, unknown> | null
+  imported: boolean
+}
+
+export interface SyslogIngestAlert {
+  id: string
+  source_id: string | null
+  kind: 'rate' | 'flood' | 'silent' | 'parse_failures' | 'receiver_down'
+  src_ip: string | null
+  threshold: number | null
+  observed: number | null
+  started_at: string | null
+  ended_at: string | null
+  notified_at: string | null
+  status: 'active' | 'acknowledged'
+  created_at: string | null
+}
+
+export interface SyslogIngestReview {
+  id: string
+  kind: 'owned_no_device' | 'external_in_owned_range' | 'trusted_device_hammering'
+  src_ip: string
+  detail: Record<string, unknown> | null
+  status: 'pending' | 'accepted' | 'dismissed'
+  decided_by: string | null
+  decided_at: string | null
+  created_at: string | null
+}
 
 /** 1.12.0 syslog / SIEM: one destination (GET /syslog/destinations).
  *  The TLS CA bundle is NEVER returned — only has_ca_cert. */
@@ -1422,8 +1872,8 @@ export interface DockerStatsResponse {
 }
 
 /** Group-by keys for the Inventory grouped view (A6: + type, trusted;
- *  A10: + class, tag). */
-export type InventoryGroupBy = 'subnet' | 'type' | 'vendor' | 'os' | 'status' | 'trusted' | 'class' | 'tag'
+ *  A10: + class, tag; 1.28.0: + patch — group by patch state). */
+export type InventoryGroupBy = 'subnet' | 'type' | 'vendor' | 'os' | 'status' | 'trusted' | 'class' | 'tag' | 'patch' | 'drift'
 
 /** --- Asset classification + tagging (A10, Alembic 0023) --- */
 
@@ -1631,6 +2081,28 @@ export interface ReportBranding {
   logo: string
   logo_url: string | null
   logo_pdf_supported: boolean
+}
+
+/** One report branding template (1.26.0): the six branding fields
+ *  as a record, plus the record fields and the live report count.
+ *  `is_default` is the Default — today's branding, seeded from the
+ *  six branding_* settings keys. */
+export interface ReportBrandingTemplate {
+  id: string
+  name: string
+  org_name: string
+  header_text: string
+  footer_text: string
+  accent_color: string
+  sections: Record<string, string[]>
+  logo: string
+  logo_url: string | null
+  logo_pdf_supported: boolean
+  is_default: boolean
+  created_by: string | null
+  created_at: string | null
+  updated_at: string | null
+  report_count: number
 }
 
 /* ---------- ARP sync (1.10.7, mac-arp-sync-brief.md) ----------

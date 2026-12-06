@@ -25,9 +25,8 @@
 #   postgres 5433:5432
 #   redis    internal only (no host port)
 #
-# BUILD CONTEXTS — VERIFIED against the real code (2026-11-27, after
-# the other agents landed backend/, scanner/, worker/, scheduler/):
-# every Python service imports across package boundaries, so ALL of
+# BUILD CONTEXTS — every Python service imports across package
+# boundaries, so ALL of
 # them need the PROJECT-ROOT build context:
 #   backend  imports scanner.nmap_runner (scans.py) — needs backend/ + scanner/
 #   worker   imports backend.app.config + scanner.nmap_runner — needs all three
@@ -37,22 +36,19 @@
 # Each Dockerfile MUST therefore COPY the packages it needs from the
 # root, e.g. `COPY backend/ ./backend/` + `COPY scanner/ ./scanner/`
 # (+ `COPY worker/ ./worker/`), NOT a bare `COPY . .` from a
-# per-directory context. The Dockerfiles do NOT exist yet (other
-# agents own them) — whoever writes them must follow this, or the
-# build WILL fail. Frontend alone uses its own context (./frontend).
-# The scheduler reuses the worker image (proven pattern from another deployment:
-# beat ran from the worker image); if scheduler/ ships its own
-# Dockerfile, switch its build to `dockerfile: ./scheduler/Dockerfile`.
+# per-directory context, or the build WILL fail. Frontend alone
+# uses its own context (./frontend). The scheduler reuses the
+# worker image.
 #
-# CELERY APP MODULE — VERIFIED: worker/celery_app.py exists and
-# defines `celery_app`. Task routes (worker/celery_app.py):
+# CELERY APP MODULE — worker/celery_app.py defines `celery_app`.
+# Task routes (worker/celery_app.py):
 #   run_scan / run_scheduled_scan / check_schedules -> queue `scans`
 #   generate_report   -> queue `reports`
 #   send_notification -> queue `notifications`
 # There is NO `default` queue — the generic worker MUST listen on
 # `reports,notifications` and the scanner on `scans`, or tasks starve.
 #
-# ENV VAR NAMES — VERIFIED against backend/app/config.py: the backend
+# ENV VAR NAMES — the backend
 # reads SECRET_KEY (also the JWT signing key), JWT_ALGORITHM,
 # JWT_ACCESS_TOKEN_EXPIRE_MINUTES, CORS_ORIGINS, DATABASE_URL,
 # REDIS_URL, CELERY_*, ALLOWED_TARGET_NETWORKS, MAX_CONCURRENT_SCANS,
@@ -61,12 +57,11 @@
 # those stay in .env.example as reserved, and are NOT passed to
 # containers, so nobody mistakes them for working settings.
 #
-# RESOURCES — the server has 3.8G RAM and only ~4.3G free disk.
-# Keep images slim (python:3.12-slim, node:20-alpine, nginx:alpine)
-# and the limits below modest. No extra heavy services.
+# RESOURCES — keep images slim (python:3.12-slim, node:20-alpine,
+# nginx:alpine) and the limits below modest.
 #
 # Copy .env.example to .env and fill in secrets before
-# `docker compose up -d` (or run ././install.sh, which
+# `docker compose up -d` (or run ./install.sh, which
 # generates the secrets for you).
 
 name: mosnic
@@ -189,6 +184,13 @@ services:
       # MosNIC project (mosnic-* + nnic-zap) before returning it.
       # Backend only — never the frontend.
       - /var/run/docker.sock:/var/run/docker.sock:ro
+      # 1.18.0: the syslog receiver's config volume — the backend
+      # generates rsyslog.conf + the sender lookup table into it
+      # (backend/app/services/syslog_ingest.py), the receiver reads
+      # them at /etc/rsyslog.d. Mounted rw in both: the receiver's
+      # entrypoint also writes the self-signed TLS material here at
+      # first start, and the backend keeps rsyslog.conf.prev.
+      - nnic_syslog_config:/srv/syslog-config
     networks:
       - mosnic-net
     deploy:
@@ -217,6 +219,13 @@ services:
       dockerfile: ./scanner/Dockerfile
     image: mosnic-scanner:1.0
     container_name: mosnic-scanner
+    # Flow listener UDP publishes (1.28.3 fix, carried into 1.29.0): the
+    # listener binds 2055/6343/4739 inside the container; without these
+    # publishes OPNsense NetFlow/sFlow/IPFIX never arrives. Do NOT remove.
+    ports:
+      - "2055:2055/udp"
+      - "6343:6343/udp"
+      - "4739:4739/udp"
     restart: unless-stopped
     command: celery -A worker.celery_app worker --loglevel=info -Q scans --concurrency=${MAX_CONCURRENT_SCANS:-3}
     cap_add:
@@ -310,20 +319,16 @@ services:
         limits:
           cpus: "0.75"
           # Nuclei needs this: the full 14.5k-template set OOM-kills
-          # the nuclei subprocess at 512M (exit -9, scan FAILED loud,
-          # seen live 2026-11-28). 2G fits the host (3.8G RAM, ~2.5G
-          # available at deploy time); do not lower without re-testing
-          # a real vulnerability scan.
+          # the nuclei subprocess at 512M. Do not lower without
+          # re-testing a real vulnerability scan.
           memory: 2G
     # No HTTP port by design. Scanner health is reported through the
     # backend's /api/v1/scans/status endpoint and Celery worker logs.
 
   # --- OWASP ZAP daemon (enabled) ---
-  # The ZAP service runs OWASP ZAP as an API scanner; the backend
-  # calls it over the internal Docker network (http://zap:8090). It
-  # listens on the Docker network ONLY (no host port), runs the API
-  # daemon with the API key from ZAP_API_KEY, and must never be
-  # published to the host.
+  # Runs OWASP ZAP as an API scanner on the internal Docker network
+  # only (http://zap:8090, no host port), authenticated by ZAP_API_KEY.
+  # It must never be published to the host.
   zap:
     image: zaproxy/zap-bare
     container_name: nnic-zap
@@ -348,13 +353,12 @@ services:
     # ZAP runs as the zap user (uid 1000) inside its image; no caps.
 
   # --- Metasploit framework (enabled) ---
-  # The Metasploit service runs msfrpcd with SSL DISABLED (-S) so the
-  # scanner's stdlib-only client can speak plain HTTP; that is safe
-  # ONLY because the RPC is reachable solely inside mosnic-net (NO
-  # host port) and authenticated by METASPLOIT_RPC_PASSWORD (generated
-  # by install.sh). Token timeout is raised to 3600 s (-t) so long
-  # stages do not outlive the token. The image tag is pinned via
-  # MSF_IMAGE_TAG in .env (default 6.5.13).
+  # Runs msfrpcd with SSL disabled (-S) so the scanner's stdlib-only
+  # client can speak plain HTTP. That is safe only because the RPC is
+  # reachable solely inside mosnic-net (no host port) and authenticated
+  # by METASPLOIT_RPC_PASSWORD (generated by install.sh). Token timeout
+  # is raised to 3600 s (-t) so long stages do not outlive the token.
+  # The image tag is pinned via MSF_IMAGE_TAG in .env (default 6.5.13).
   metasploit:
     # Image tag pinned via MSF_IMAGE_TAG in .env (default 6.5.13).
     # The pin lives in .env — NOT here — because a bundle extract
@@ -595,6 +599,68 @@ services:
       retries: 5
       start_period: 10s
 
+  # 1.18.0: syslog ingest receiver (rsyslog, the 12th container).
+  # Devices send logs TO MosNIC on 514 UDP / 514 TCP / 6514 TLS;
+  # rsyslog writes straight to Postgres via ompgsql (no new DB,
+  # no queue). LAN-ONLY binding: every port is published on
+  # ${HOST_LAN_IP} (the deploy driver detects the LAN IP and sets it
+  # in the live .env — without it the ports would bind all interfaces
+  # and the host's public IP would answer syslog). The receiver runs
+  # only the generated config; the backend regenerates it on every
+  # source/settings change and reloads via POST /syslog/reload.
+  mosnic-syslog:
+    build:
+      context: ./syslog
+      dockerfile: Dockerfile
+    image: mosnic-syslog:1.0
+    container_name: mosnic-syslog
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_started
+    environment:
+  # The watchdog's psql heartbeat (see syslog/watchdog.py).
+      PGHOST: postgres
+      PGDATABASE: ${POSTGRES_DB:-nnic}
+      PGUSER: ${POSTGRES_USER:-nnic}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      SYSLOG_HOSTNAME: ${SYSLOG_HOSTNAME:-mosnic}
+      HOST_LAN_IP: ${HOST_LAN_IP:-}
+  # 1.18.5: the host ports the receiver is published on — the
+  # watchdog reports these in its heartbeat so the page shows the
+  # ports a sender actually uses (5514), not the container ports
+  # (514). Must match the ports mapping below.
+      SYSLOG_HOST_UDP_PORT: "5514"
+      SYSLOG_HOST_TCP_PORT: "5514"
+      SYSLOG_HOST_TLS_PORT: "6514"
+    ports:
+      - "${HOST_LAN_IP:-0.0.0.0}:5514:514/udp"
+      - "${HOST_LAN_IP:-0.0.0.0}:5514:514"
+      - "${HOST_LAN_IP:-0.0.0.0}:6514:6514"
+    volumes:
+  # Shared with the backend (rw both ways — see the backend
+  # mount above): config + TLS material here, spool here.
+      - nnic_syslog_config:/etc/rsyslog.d
+      - nnic_syslog_spool:/var/spool/rsyslog
+      - nnic_syslog_logs:/var/log/rsyslog
+    networks:
+      - mosnic-net
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 256M
+    healthcheck:
+  # Start-only: rsyslogd -N1 validates the loaded config. The
+  # watchdog's heartbeat (syslog_ingest_meta receiver_heartbeat)
+  # is the live health signal; a periodic healthcheck would
+  # restart a receiver that is fine but busy.
+      test: ["CMD-SHELL", "rsyslogd -N1 -f /etc/rsyslog.d/rsyslog.conf"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
 networks:
   mosnic-net:
     name: mosnic-net
@@ -619,3 +685,14 @@ volumes:
   # NOT stored here — they ship in the image at /app/scanner/wordlists.
   nnic_wordlists:
     name: nnic_wordlists
+  # 1.18.0: syslog ingest receiver — the generated rsyslog.conf +
+  # sender lookup table + self-signed TLS material (shared rw between
+  # the backend at /srv/syslog-config and the receiver at
+  # /etc/rsyslog.d), the disk-assisted ompgsql spool, and the impstats
+  # / local log directory the watchdog tails.
+  nnic_syslog_config:
+    name: nnic_syslog_config
+  nnic_syslog_spool:
+    name: nnic_syslog_spool
+  nnic_syslog_logs:
+    name: nnic_syslog_logs

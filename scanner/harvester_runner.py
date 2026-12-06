@@ -1,6 +1,6 @@
 """theHarvester 5.0.0 OSINT runner (MosNIC 1.10.0).
 
-Install choice (probe report 2026-11-29, ~/workspace/engine-briefs/
+Install choice (probe report 2026-11-29, the design notes/engine-briefs/
 harvester-probe-report.md): theHarvester 5.0.0 needs Python >=3.14,
 so the scanner base image is python:3.14-slim and theHarvester is
 installed from the GitHub source (``pip install theHarvester`` is a

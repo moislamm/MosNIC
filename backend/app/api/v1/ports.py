@@ -175,6 +175,8 @@ def export_ports(port: int | None = None, service: str | None = None,
                  protocol: str | None = Query(None, description="Filter by protocol: tcp | udp"),
                  asset_class: str | None = Query(None, description="Filter to ports on devices in this asset class (name or id)"),
                  tag: str | None = Query(None, description="Filter to ports on devices carrying this tag"),
+                 from_: str | None = Query(None, alias="from", description="Only ports first seen at or after this ISO 8601 UTC time"),
+                 to: str | None = Query(None, description="Only ports first seen before this ISO 8601 UTC time"),
                  db: Session = Depends(get_db), user: User = Depends(require_permission("inventory.view"))):
     """Export port rows as CSV — exactly the rows the caller's current
     filters match (1.10.6). Same filter params as GET /ports, but NO
@@ -186,6 +188,15 @@ def export_ports(port: int | None = None, service: str | None = None,
     device_ids = _resolve_class_tag_ids(db, asset_class, tag)
     conds = _port_conditions(port, service, device_id, state, search, protocol,
                              device_ids=device_ids)
+    # Date filter (1.22.0): exactly as the flat GET /ports list does.
+    try:
+        range_from, range_to = parse_range_params(from_, to)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if range_from is not None:
+        conds.append(Port.first_seen >= range_from)
+    if range_to is not None:
+        conds.append(Port.first_seen < range_to)
     rows = (db.query(Port, Device.ip, Device.hostname)
             .outerjoin(Device, Port.device_id == Device.id)
             .filter(*conds).order_by(Port.port, Port.protocol).all())
@@ -224,6 +235,8 @@ def ports_by_port(port: int | None = None, service: str | None = None,
                   protocol: str | None = Query(None, description="Filter by protocol: tcp | udp"),
                   asset_class: str | None = Query(None, description="Filter to ports on devices in this asset class (name or id)"),
                   tag: str | None = Query(None, description="Filter to ports on devices carrying this tag"),
+                  from_: str | None = Query(None, alias="from", description="Only ports first seen at or after this ISO 8601 UTC time"),
+                  to: str | None = Query(None, description="Only ports first seen before this ISO 8601 UTC time"),
                   sort: str = Query("hosts-desc", description="hosts-desc | port-asc | port-desc | service-asc"),
                   skip: int = Query(0, ge=0, description="Groups to skip (group pagination)"),
                   limit: int = Query(20, ge=1, le=100, description="Groups per page"),
@@ -238,10 +251,21 @@ def ports_by_port(port: int | None = None, service: str | None = None,
     hosts: [{device_id, ip, hostname, state, service_product,
     service_version}]}], "total_groups": N}; X-Total-Count is also N.
     host_count is the full distinct-device count for the group even
-    when hosts is capped by hosts_limit."""
+    when hosts is capped by hosts_limit. Date filter (1.22.0): the
+    range filters the underlying ports by Port.first_seen BEFORE
+    grouping, so a group appears only if it has ports first seen in
+    range and its counts are the in-range counts."""
     device_ids = _resolve_class_tag_ids(db, asset_class, tag)
     conds = _port_conditions(port, service, device_id, state, search, protocol,
                              device_ids=device_ids)
+    try:
+        range_from, range_to = parse_range_params(from_, to)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if range_from is not None:
+        conds.append(Port.first_seen >= range_from)
+    if range_to is not None:
+        conds.append(Port.first_seen < range_to)
     groups, total = _fetch_groups(db, conds, sort=sort, skip=skip,
                                   limit=limit, hosts_limit=hosts_limit)
     if response is not None:

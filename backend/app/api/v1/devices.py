@@ -11,7 +11,8 @@ import ipaddress
 
 from ...database import get_db
 from ...permissions import refresh_role_permissions, require_permission
-from ...models import (AssetClass, Device, DeviceHistory, DeviceTag, MetasploitSession, Port,
+from ...models import (AssetClass, ConfigDriftFinding, Device, DeviceHistory, DeviceInterface, DeviceNeighbour,
+                       DeviceRoute, DeviceTag, DeviceVlan, DiscoveryChange, MetasploitSession, Port,
                        PostureHistory, Tag, User, VulnerabilityFinding)
 from ...schemas import (BulkActionIn, BulkClassifyIn, BulkIdsIn, DeviceOut, DevicePatch,
                         DevicePurgeIn, PortOut)
@@ -22,8 +23,84 @@ from ...services.classification import (resolve_asset_class, set_device_tags,
                                         tag_names_for_devices)
 from ...services.device_type import suggestion_agrees
 from ...services.inventory_grouping import GROUP_BY_KEYS, group_devices, group_devices_2level
+from ...services.owner_scope import apply_owner_scope
 
 router = APIRouter()
+
+
+# --- 1.29.0 Config drift: worst-open-severity per device -----------------
+_DRIFT_SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+_DRIFT_STATES = ("critical", "high", "medium", "low", "info", "none")
+_DRIFT_STATE_LABELS = {"critical": "Critical drift", "high": "High drift", "medium": "Medium drift",
+                       "low": "Low drift", "info": "Info drift", "none": "No drift"}
+
+
+def _drift_worst_by_device(db: Session, user: User) -> dict:
+    """{device_id: worst open drift severity} — one grouped load, not
+    N+1. Owner-scoped exactly like GET /config-drift (Q11): a
+    non-superadmin sees only their own findings, so their worst state
+    never reflects nightly findings they cannot see. `user` is
+    required — a drift query without a user context fails closed
+    (the caller raises) rather than leaking unscoped counts."""
+    q = db.query(ConfigDriftFinding).filter(ConfigDriftFinding.status == "open")
+    q = apply_owner_scope(q, ConfigDriftFinding, db, user)
+    worst: dict = {}
+    for f in q.all():
+        if not f.device_id:
+            continue
+        cur = worst.get(f.device_id)
+        if cur is None or _DRIFT_SEVERITY_RANK.get(f.severity, 99) < _DRIFT_SEVERITY_RANK.get(cur, 99):
+            worst[f.device_id] = f.severity
+    return worst
+
+
+def _apply_drift_state_filter(q, db: Session, user: User, drift_state: str):
+    """GET /devices ?drift_state= — worst open drift severity, or
+    "none" for devices with no open drift finding (owner-scoped)."""
+    if drift_state not in _DRIFT_STATES:
+        raise ValueError(f"drift_state must be one of: {', '.join(_DRIFT_STATES)}")
+    worst = _drift_worst_by_device(db, user)
+    if drift_state == "none":
+        return q if not worst else q.filter(~Device.id.in_(list(worst.keys())))
+    ids = [did for did, s in worst.items() if s == drift_state]
+    return q.filter(Device.id.in_(ids))
+
+
+# --- 1.30.0 audit G1: patch state, same computed-view shape as drift --
+from ...services.patch import PATCH_STATES as _PATCH_STATES
+_PATCH_STATE_LABELS = {"vulnerable-kev": "Vulnerable (known exploited)",
+                       "vulnerable": "Vulnerable",
+                       "ok": "No known vulnerabilities",
+                       "unknown": "Unknown",
+                       "not-covered": "Not covered"}
+
+
+def _patch_states_by_device(db: Session, devices=None) -> dict:
+    """{str(device_id): patch state} — one bulk compute over the
+    given devices (all devices when None, archived included: the
+    archived tab filters by patch state too). allow_fetch=False, so
+    the bulk path never blocks on NVD; the nightly refresh warms the
+    cache. Same computed-view join shape as drift's
+    _drift_worst_by_device: the state is computed, not stored, so a
+    filter/grouping always reflects the current judgement."""
+    from ...services.patch import compute_patch_states
+    if devices is None:
+        devices = db.query(Device).all()
+    states = compute_patch_states(db, devices=list(devices), allow_fetch=False)
+    return {did: info.get("state") for did, info in states.items()}
+
+
+def _apply_patch_state_filter(q, db: Session, patch_state: str,
+                              patch_states: dict | None = None):
+    """GET /devices ?patch_state= — worst patch state for the device.
+    `patch_states` is the precomputed map when the caller already
+    has it (list/groups compute it once per request); otherwise it
+    is computed here."""
+    if patch_state not in _PATCH_STATES:
+        raise ValueError(f"patch_state must be one of: {', '.join(_PATCH_STATES)}")
+    states = patch_states if patch_states is not None else _patch_states_by_device(db)
+    ids = [uuid.UUID(did) for did, s in states.items() if s == patch_state]
+    return q.filter(Device.id.in_(ids))
 
 
 def _open_port_counts(db: Session) -> dict:
@@ -34,7 +111,8 @@ def _open_port_counts(db: Session) -> dict:
     return dict(rows)
 
 
-def _to_device_out(db: Session, devices, counts: dict | None = None) -> list[DeviceOut]:
+def _to_device_out(db: Session, devices, counts: dict | None = None,
+                   patch_states: dict | None = None) -> list[DeviceOut]:
     counts = counts if counts is not None else _open_port_counts(db)
     ids = [d.id for d in devices]
     # Tag names + class names in bulk (one query each, not N+1).
@@ -65,6 +143,11 @@ def _to_device_out(db: Session, devices, counts: dict | None = None) -> list[Dev
             o.arp_source = arp["source"]
             o.arp_last_seen = arp["last_seen_at"]
             o.arp_interface = arp["interface"]
+        # 1.30.0 audit G1: the row carries its patch state when the
+        # caller supplied the computed map (list/export for
+        # patch.view holders) — null otherwise, never a stale join.
+        if patch_states is not None:
+            o.patch_state = patch_states.get(str(d.id))
         out.append(o)
     return out
 
@@ -105,10 +188,35 @@ def _subnet_prefix(subnet: str) -> str:
     return s
 
 
-def _apply_group_filter(q, group_by: str, group: str, db: Session | None = None):
+def _apply_group_filter(q, group_by: str, group: str, db: Session | None = None,
+                        user: User | None = None, patch_states: dict | None = None):
     """One group key/value against the query (A6: shared by the
     primary group filter and the subgroup filter, so a subgroup view
     shows exactly its rows)."""
+    if group_by == "patch":
+        # 1.30.0 audit G1: group value is a patch state
+        # ("vulnerable-kev" | "vulnerable" | "ok" | "unknown" |
+        # "not-covered"). Computed view, like drift — no device
+        # column holds it. `patch_states` is the precomputed map
+        # when the caller already has it.
+        if group not in _PATCH_STATES:
+            raise ValueError(f"Unknown patch group: {group!r} (expected one of {', '.join(_PATCH_STATES)})")
+        states = patch_states if patch_states is not None else _patch_states_by_device(db)
+        return q.filter(Device.id.in_(
+            [uuid.UUID(did) for did, s in states.items() if s == group]))
+    if group_by == "drift":
+        # 1.29.0 Config drift: group value is a worst-severity key
+        # ("critical" | ... | "info") or "none". Owner-scoped — a
+        # bulk/list filter by drift group needs the caller's user,
+        # so without one this fails closed (400), never unscoped.
+        if user is None:
+            raise ValueError("drift grouping needs a signed-in user")
+        if group not in _DRIFT_STATES:
+            raise ValueError(f"Unknown drift group: {group!r} (expected one of {', '.join(_DRIFT_STATES)})")
+        worst = _drift_worst_by_device(db, user)
+        if group == "none":
+            return q if not worst else q.filter(~Device.id.in_(list(worst.keys())))
+        return q.filter(Device.id.in_([did for did, s in worst.items() if s == group]))
     if group_by == "subnet":
         prefix = _subnet_prefix(group)
         return q.filter(Device.ip.like(f"{prefix}%")) if prefix.endswith(".") else q.filter(Device.ip == prefix)
@@ -146,7 +254,8 @@ def _apply_group_filter(q, group_by: str, group: str, db: Session | None = None)
 def _apply_filters(q, search=None, status=None, os_name=None, trusted=None,
                    vendor=None, subnet=None, group_by=None, group=None,
                    device_type=None, subgroup_by=None, subgroup=None,
-                   asset_class=None, tag=None, db: Session | None = None):
+                   asset_class=None, tag=None, db: Session | None = None,
+                   user: User | None = None, patch_states: dict | None = None):
     """Shared filter set for GET /devices and GET /devices/groups, so
     the group counts always describe exactly the rows the list would
     show. `group_by` + `group` is the server-side group filter the
@@ -184,9 +293,9 @@ def _apply_filters(q, search=None, status=None, os_name=None, trusted=None,
         prefix = _subnet_prefix(subnet)
         q = q.filter(Device.ip.like(f"{prefix}%")) if prefix.endswith(".") else q.filter(Device.ip == prefix)
     if group_by and group:
-        q = _apply_group_filter(q, group_by, group, db)
+        q = _apply_group_filter(q, group_by, group, db, user, patch_states)
     if subgroup_by and subgroup:
-        q = _apply_group_filter(q, subgroup_by, subgroup, db)
+        q = _apply_group_filter(q, subgroup_by, subgroup, db, user, patch_states)
     return q
 
 
@@ -202,7 +311,7 @@ def list_devices(response: Response, search: str | None = None, status: str | No
                  order: str | None = Query(None, description="asc|desc — default desc for dates, asc otherwise"),
                  vendor: str | None = Query(None, description="Filter by MAC vendor (substring match)"),
                  subnet: str | None = Query(None, description="Filter by subnet: /8, /16 or /24 CIDR, or a 192.168.1. prefix"),
-                 group_by: str | None = Query(None, description="Group filter key: subnet|type|vendor|os|status|trusted (with `group`)"),
+                 group_by: str | None = Query(None, description="Group filter key: subnet|type|vendor|os|status|trusted|class|tag|drift|patch (with `group`)"),
                  group: str | None = Query(None, description="Group value to show, with `group_by`"),
                  subgroup_by: str | None = Query(None, description="Subgroup filter key (with `subgroup`); must differ from group_by"),
                  subgroup: str | None = Query(None, description="Subgroup value to show, with `subgroup_by`"),
@@ -210,6 +319,8 @@ def list_devices(response: Response, search: str | None = None, status: str | No
                  asset_class: str | None = Query(None, description="Filter by asset class: name, id, or 'Unclassified' (no class set)"),
                  tag: str | None = Query(None, description="Filter by tag name (case-insensitive)"),
                  trusted: bool | None = Query(None, description="Filter by trust: true = trusted only, false = unknown (untrusted) only"),
+                 drift_state: str | None = Query(None, description="1.29.0: filter by worst open config-drift severity: critical|high|medium|low|info|none"),
+                 patch_state: str | None = Query(None, description="1.30.0: filter by worst patch state: vulnerable-kev|vulnerable|ok|unknown|not-covered"),
                  archived: bool = Query(False, description="True lists only archived devices; default lists only non-archived"),
                  from_: str | None = Query(None, alias="from", description="Only devices first seen at or after this ISO 8601 UTC time"),
                  to: str | None = Query(None, description="Only devices first seen before this ISO 8601 UTC time"),
@@ -231,11 +342,22 @@ def list_devices(response: Response, search: str | None = None, status: str | No
         raise HTTPException(status_code=400, detail=f"sort must be one of: {', '.join(_SORT_COLUMNS)}")
     if order is not None and order.lower() not in ("asc", "desc"):
         raise HTTPException(status_code=400, detail="order must be 'asc' or 'desc'")
+    # 1.30.0 audit G1: the patch map is computed once per request
+    # when the filter or a patch grouping needs it, and reused for
+    # the row states below — never recomputed per row.
+    patch_states = None
+    if patch_state is not None or group_by == "patch" or subgroup_by == "patch":
+        patch_states = _patch_states_by_device(db)
     try:
         q = _apply_filters(db.query(Device).filter(Device.archived == archived),
                            search, status, os_name, trusted, vendor, subnet, group_by, group,
                            device_type=device_type, subgroup_by=subgroup_by, subgroup=subgroup,
-                           asset_class=asset_class, tag=tag, db=db)
+                           asset_class=asset_class, tag=tag, db=db, user=user,
+                           patch_states=patch_states)
+        if drift_state is not None:
+            q = _apply_drift_state_filter(q, db, user, drift_state)
+        if patch_state is not None:
+            q = _apply_patch_state_filter(q, db, patch_state, patch_states)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     # Range (§6.2): GET /devices filters on first_seen.
@@ -263,7 +385,14 @@ def list_devices(response: Response, search: str | None = None, status: str | No
     total = q.count()
     response.headers["X-Total-Count"] = str(total)
     rows = q.order_by(*order_clause).offset(skip).limit(limit).all()
-    return _to_device_out(db, rows)
+    # 1.30.0 audit G1: the rows carry their patch state for
+    # patch.view holders (the per-row chip + the client-side group
+    # bookkeeping) — computed page-scoped when no filter/grouping
+    # already computed the full-estate map above. Without patch.view
+    # the rows carry null, never a wrong chip.
+    if patch_states is None and "patch.view" in refresh_role_permissions(db, user):
+        patch_states = _patch_states_by_device(db, devices=rows)
+    return _to_device_out(db, rows, patch_states=patch_states)
 
 
 @router.get("/devices/export")
@@ -272,7 +401,7 @@ def export_devices(search: str | None = None, status: str | None = None,
                    order: str | None = Query(None, description="asc|desc — default desc for dates, asc otherwise"),
                    vendor: str | None = Query(None, description="Filter by MAC vendor (substring match)"),
                    subnet: str | None = Query(None, description="Filter by subnet: /8, /16 or /24 CIDR, or a 192.168.1. prefix"),
-                   group_by: str | None = Query(None, description="Group filter key: subnet|type|vendor|os|status|trusted (with `group`)"),
+                   group_by: str | None = Query(None, description="Group filter key: subnet|type|vendor|os|status|trusted|class|tag|drift|patch (with `group`)"),
                    group: str | None = Query(None, description="Group value to show, with `group_by`"),
                    subgroup_by: str | None = Query(None, description="Subgroup filter key (with `subgroup`); must differ from group_by"),
                    subgroup: str | None = Query(None, description="Subgroup value to show, with `subgroup_by`"),
@@ -280,7 +409,11 @@ def export_devices(search: str | None = None, status: str | None = None,
                    asset_class: str | None = Query(None, description="Filter by asset class: name, id, or 'Unclassified' (no class set)"),
                    tag: str | None = Query(None, description="Filter by tag name (case-insensitive)"),
                    trusted: bool | None = Query(None, description="Filter by trust: true = trusted only, false = unknown (untrusted) only"),
+                   drift_state: str | None = Query(None, description="1.29.0: filter by worst open config-drift severity: critical|high|medium|low|info|none"),
+                   patch_state: str | None = Query(None, description="1.30.0: filter by worst patch state: vulnerable-kev|vulnerable|ok|unknown|not-covered"),
                    archived: bool = Query(False, description="True exports only archived devices; default exports only non-archived"),
+                   from_: str | None = Query(None, alias="from", description="Only devices first seen at or after this ISO 8601 UTC time"),
+                   to: str | None = Query(None, description="Only devices first seen before this ISO 8601 UTC time"),
                    columns: str | None = Query(None, description="1.17.12 (§8): comma-separated inventory column keys, in the order they should appear in the file. Absent, the export is today's fixed set."),
                    db: Session = Depends(get_db), user: User = Depends(require_permission("inventory.view"))):
     """Export the Inventory as CSV — exactly the rows the caller's
@@ -305,13 +438,34 @@ def export_devices(search: str | None = None, status: str | None = None,
         raise HTTPException(status_code=400, detail=f"sort must be one of: {', '.join(_SORT_COLUMNS)}")
     if order is not None and order.lower() not in ("asc", "desc"):
         raise HTTPException(status_code=400, detail="order must be 'asc' or 'desc'")
+    # 1.30.0 audit G1: same once-per-request patch map as the list
+    # endpoint, reused for the filter/grouping and the row states.
+    patch_states = None
+    if patch_state is not None or group_by == "patch" or subgroup_by == "patch":
+        patch_states = _patch_states_by_device(db)
     try:
         q = _apply_filters(db.query(Device).filter(Device.archived == archived),
                            search, status, os_name, trusted, vendor, subnet, group_by, group,
                            device_type=device_type, subgroup_by=subgroup_by, subgroup=subgroup,
-                           asset_class=asset_class, tag=tag, db=db)
+                           asset_class=asset_class, tag=tag, db=db, user=user,
+                           patch_states=patch_states)
+        if drift_state is not None:
+            q = _apply_drift_state_filter(q, db, user, drift_state)
+        if patch_state is not None:
+            q = _apply_patch_state_filter(q, db, patch_state, patch_states)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    # Date filter (1.22.0): exactly as GET /devices does — the
+    # docstring above promises this export keeps step with the list.
+    from ...services.dashboard_widgets import parse_range_params
+    try:
+        range_from, range_to = parse_range_params(from_, to)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if range_from is not None:
+        q = q.filter(Device.first_seen >= range_from)
+    if range_to is not None:
+        q = q.filter(Device.first_seen < range_to)
     col = _SORT_COLUMNS[sort]
     direction = order.lower() if order else ("desc" if sort in ("last_seen", "first_seen") else "asc")
     order_clause = ([col.desc(), Device.id.desc()] if direction == "desc"
@@ -323,7 +477,7 @@ def export_devices(search: str | None = None, status: str | None = None,
     # the caller lacks → 400 naming it (D10 — the export must not
     # leak counts the caller may not see).
     export_columns = _parse_export_columns(columns, refresh_role_permissions(db, user))
-    rows = _to_device_out(db, q.order_by(*order_clause).all())
+    rows = _to_device_out(db, q.order_by(*order_clause).all(), patch_states=patch_states)
     if export_columns is not None:
         return _export_with_columns(db, rows, export_columns,
                                     refresh_role_permissions(db, user))
@@ -505,12 +659,14 @@ def device_groups(search: str | None = None, status: str | None = None,
                   asset_class: str | None = Query(None, description="Filter by asset class (name, id or 'Unclassified')"),
                   tag: str | None = Query(None, description="Filter by tag name"),
                   archived: bool = Query(False),
-                  group_by: str = Query(..., description="subnet|type|vendor|os|status|trusted|class|tag"),
+                  drift_state: str | None = Query(None, description="1.29.0: filter by worst open config-drift severity: critical|high|medium|low|info|none"),
+                  patch_state: str | None = Query(None, description="1.30.0: filter by worst patch state: vulnerable-kev|vulnerable|ok|unknown|not-covered"),
+                  group_by: str = Query(..., description="subnet|type|vendor|os|status|trusted|class|tag|drift|patch"),
                   subgroup_by: str | None = Query(None, description="Optional second-level key (must differ from group_by); adds a `subgroups` list per group"),
                   db: Session = Depends(get_db), user: User = Depends(require_permission("inventory.view"))):
     """Group counts for the Inventory grouped view, under the same
     filters as GET /devices (search/status/os/vendor/subnet/trusted/
-    device_type/archived). Two-level grouping (A6): with
+    device_type/archived/drift_state). Two-level grouping (A6): with
     `subgroup_by`, every group carries `subgroups` [{key, label,
     count}] whose counts sum to the group's count, and the groups'
     counts sum to `total` — the reconciliation the UI displays.
@@ -520,10 +676,21 @@ def device_groups(search: str | None = None, status: str | None = None,
         raise HTTPException(status_code=400, detail=f"group_by must be one of: {', '.join(GROUP_BY_KEYS)}")
     if subgroup_by is not None and (subgroup_by not in GROUP_BY_KEYS or subgroup_by == group_by):
         raise HTTPException(status_code=400, detail="subgroup_by must be a group key different from group_by")
+    # 1.30.0 audit G1: the patch map is computed once per request
+    # when the filter or a patch grouping needs it, and reused by
+    # the filter, the group branches and the subgroup dicts below.
+    patch_states = None
+    if patch_state is not None or group_by == "patch" or subgroup_by == "patch":
+        patch_states = _patch_states_by_device(db)
     try:
         q = _apply_filters(db.query(Device).filter(Device.archived == archived),
                            search, status, os_name, trusted, vendor, subnet,
-                           device_type=device_type, asset_class=asset_class, tag=tag, db=db)
+                           device_type=device_type, asset_class=asset_class, tag=tag, db=db, user=user,
+                           patch_states=patch_states)
+        if drift_state is not None:
+            q = _apply_drift_state_filter(q, db, user, drift_state)
+        if patch_state is not None:
+            q = _apply_patch_state_filter(q, db, patch_state, patch_states)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     if subgroup_by:
@@ -535,13 +702,55 @@ def device_groups(search: str | None = None, status: str | None = None,
                                Device.asset_class_id).all()
         class_names = {c.id: c.name for c in db.query(AssetClass).all()}
         tag_map = tag_names_for_devices(db, [r[0] for r in rows])
+        worst = _drift_worst_by_device(db, user) if "drift" in (group_by, subgroup_by) else {}
+        patch = patch_states if patch_states is not None else (
+            _patch_states_by_device(db) if "patch" in (group_by, subgroup_by) else {})
         dicts = [{"ip": ip, "device_type": dt, "mac_vendor": mv, "os_name": osn,
                   "status": st, "trusted": tr, "asset_class": class_names.get(cid),
-                  "tags": tag_map.get(did, [])}
+                  "tags": tag_map.get(did, []),
+                  "drift_state": worst.get(did),
+                  "patch_state": patch.get(str(did))}
                  for did, ip, dt, mv, osn, st, tr, cid in rows]
         groups = group_devices_2level(dicts, group_by, subgroup_by)
+        if "drift" in (group_by, subgroup_by):
+            # group_devices_2level returns key == label; drift keys
+            # ("critical" / "none") need their display labels.
+            for g in groups:
+                if group_by == "drift":
+                    g["label"] = _DRIFT_STATE_LABELS.get(g["key"], g["label"])
+                for sg in g.get("subgroups", []):
+                    if subgroup_by == "drift":
+                        sg["label"] = _DRIFT_STATE_LABELS.get(sg["key"], sg["label"])
+        if "patch" in (group_by, subgroup_by):
+            # Same shape as drift above: patch keys are state values
+            # ("vulnerable" / "unknown" …) and need display labels.
+            for g in groups:
+                if group_by == "patch":
+                    g["label"] = _PATCH_STATE_LABELS.get(g["key"], g["label"])
+                for sg in g.get("subgroups", []):
+                    if subgroup_by == "patch":
+                        sg["label"] = _PATCH_STATE_LABELS.get(sg["key"], sg["label"])
         return {"group_by": group_by, "subgroup_by": subgroup_by, "groups": groups,
                 "total": len(dicts)}
+    if group_by == "patch":
+        # 1.30.0 audit G1: patch groups come from the bulk-computed
+        # state map, not a device column — same source as the list
+        # filter and the drift branch above.
+        ids = [r[0] for r in q.with_entities(Device.id).all()]
+        states = patch_states if patch_states is not None else _patch_states_by_device(db)
+        groups = group_devices([{"patch_state": states.get(str(i))} for i in ids], "patch")
+        groups = [{"key": g["key"], "label": _PATCH_STATE_LABELS[g["key"]],
+                   "count": g["count"]} for g in groups]
+        return {"group_by": group_by, "groups": groups, "total": len(ids)}
+    if group_by == "drift":
+        # 1.29.0: drift groups come from the owner-scoped worst-severity
+        # map, not a device column — same source as the list filter.
+        ids = [r[0] for r in q.with_entities(Device.id).all()]
+        worst = _drift_worst_by_device(db, user)
+        groups = group_devices([{"drift_state": worst.get(i)} for i in ids], "drift")
+        groups = [{"key": g["key"], "label": _DRIFT_STATE_LABELS[g["key"]],
+                   "count": g["count"]} for g in groups]
+        return {"group_by": group_by, "groups": groups, "total": len(ids)}
     if group_by == "subnet":
         ips = [r[0] for r in q.with_entities(Device.ip).all()]
         groups = group_devices([{"ip": ip} for ip in ips], "subnet")
@@ -746,10 +955,13 @@ _DEVICE_FILTER_KEYS = {"search", "status", "os_name", "trusted", "vendor",
                        "subnet", "group_by", "group", "archived"}
 
 
-def _filter_devices_query(db: Session, filt: dict):
+def _filter_devices_query(db: Session, filt: dict, user: User | None = None):
     """Apply a bulk filter dict to the devices query, with the same
     validation as GET /devices (bad subnet / group_by -> 400). The
-    archived flag defaults to False, matching the list endpoint."""
+    archived flag defaults to False, matching the list endpoint.
+    `user` is threaded through for the drift group filter (owner-
+    scoped); a drift group without one fails closed in
+    _apply_group_filter."""
     archived = filt.get("archived", False)
     if not isinstance(archived, bool):
         raise HTTPException(status_code=400, detail="filter.archived must be true or false")
@@ -764,7 +976,8 @@ def _filter_devices_query(db: Session, filt: dict):
     try:
         return _apply_filters(db.query(Device).filter(Device.archived == archived),
                               filt.get("search"), filt.get("status"), filt.get("os_name"),
-                              trusted, filt.get("vendor"), filt.get("subnet"), group_by, group)
+                              trusted, filt.get("vendor"), filt.get("subnet"), group_by, group,
+                              db=db, user=user)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -810,7 +1023,7 @@ def bulk_archive_devices(payload: BulkActionIn, request: Request, db: Session = 
     if mode == "noop":
         return {"archived": 0, "ids": [], "skipped": []}
     if mode == "filter":
-        q = _filter_devices_query(db, filt)
+        q = _filter_devices_query(db, filt, user)
         total = q.count()
         if total > BULK_MAX:
             raise HTTPException(status_code=400,
@@ -854,7 +1067,7 @@ def bulk_delete_devices(payload: BulkActionIn, request: Request, db: Session = D
     if mode == "noop":
         return {"deleted": 0, "ids": [], "skipped": []}
     if mode == "filter":
-        q = _filter_devices_query(db, filt)
+        q = _filter_devices_query(db, filt, user)
         total = q.count()
         if total > BULK_MAX:
             raise HTTPException(status_code=400,
@@ -1082,3 +1295,135 @@ def device_ports(device_id: uuid.UUID, db: Session = Depends(get_db),
     if not d:
         raise HTTPException(status_code=404, detail="Device not found")
     return db.query(Port).filter(Port.device_id == device_id).order_by(Port.port).all()
+
+
+def _discovery_row_dict(row) -> dict:
+    """One table row as plain JSON: datetimes ISO, UUIDs str, device_id implied."""
+    out = {}
+    for col in row.__table__.columns:
+        if col.name == "device_id":
+            continue
+        v = getattr(row, col.name)
+        if isinstance(v, datetime):
+            v = v.isoformat()
+        elif isinstance(v, uuid.UUID):
+            v = str(v)
+        out[col.name] = v
+    return out
+
+
+def _device_discovery_table_rows(db: Session, device: Device, tab: str) -> list[dict]:
+    """Table-backed Deep Discovery tabs (1.28.3 wiring): the deep walk
+    fills these tables; the endpoint used to return [] for all of them."""
+    if tab == "interfaces":
+        rows = (db.query(DeviceInterface)
+                .filter(DeviceInterface.device_id == device.id)
+                .order_by(DeviceInterface.name.asc()).all())
+        return [_discovery_row_dict(r) for r in rows]
+    if tab == "vlans":
+        rows = (db.query(DeviceVlan)
+                .filter(DeviceVlan.device_id == device.id)
+                .order_by(DeviceVlan.vlan_id.asc()).all())
+        return [_discovery_row_dict(r) for r in rows]
+    if tab == "routes":
+        rows = (db.query(DeviceRoute)
+                .filter(DeviceRoute.device_id == device.id)
+                .order_by(DeviceRoute.destination.asc()).all())
+        return [_discovery_row_dict(r) for r in rows]
+    if tab == "neighbours":
+        rows = (db.query(DeviceNeighbour)
+                .filter(DeviceNeighbour.device_id == device.id)
+                .order_by(DeviceNeighbour.discovered_at.desc()).all())
+        # Latest sighting per (protocol, neighbour) — same rule as the
+        # seed-discovery neighbours endpoint.
+        seen: dict = {}
+        for r in rows:
+            key = (r.protocol, r.neighbour_ip, r.neighbour_name, r.neighbour_port)
+            if key in seen:
+                continue
+            seen[key] = r
+        by_ip = {x.ip: x.id for x in db.query(Device).filter(Device.archived == False).all()}  # noqa: E712
+        out = []
+        for r in seen.values():
+            row = _discovery_row_dict(r)
+            row["neighbour_device_id"] = (
+                str(by_ip[r.neighbour_ip])
+                if r.neighbour_ip and r.neighbour_ip in by_ip else None)
+            out.append(row)
+        return out
+    if tab == "changes":
+        rows = (db.query(DiscoveryChange)
+                .filter(DiscoveryChange.device_id == device.id)
+                .order_by(DiscoveryChange.created_at.desc()).all())
+        return [_discovery_row_dict(r) for r in rows]
+    return []
+
+
+@router.get("/devices/{device_id}/discovery/{tab}")
+def device_discovery(device_id: uuid.UUID, tab: str,
+                     db: Session = Depends(get_db),
+                     user: User = Depends(require_permission("inventory.view"))):
+    """Deep Discovery rows for one device, one tab (HostDetail).
+
+    The interfaces / vlans / routes / neighbours / changes tabs read
+    the device_interfaces / device_vlans / device_routes /
+    device_neighbours / discovery_changes tables the deep walk fills
+    (1.28.3 wiring — before that they returned []); an empty tab
+    still means \"nothing collected\", never an error. The wmi and ssh tabs return the
+    latest completed run's result rows for this device, same shape
+    ({kind, value, source, extra, created_at}); a row's extra
+    carries only the host and a credential NAME, never a secret.
+    A device matches a run by the row's extra.host, else by the
+    run's target (bare host, port stripped), against the device IP
+    or hostname.
+    """
+    d = db.query(Device).filter(Device.id == device_id).first()
+    if not d:
+        raise HTTPException(status_code=404, detail="Device not found")
+    if tab in ("interfaces", "vlans", "routes", "neighbours", "changes"):
+        return _device_discovery_table_rows(db, d, tab)
+    if tab not in ("wmi", "ssh"):
+        return []
+    try:
+        from sqlalchemy import inspect as _sa_inspect
+        from ...models import engine_result_model, engine_run_model
+        run_model = engine_run_model(tab)
+        result_model = engine_result_model(tab)
+        if not _sa_inspect(db.bind).has_table(result_model.__tablename__):
+            return []
+    except Exception:
+        return []
+    hosts = {str(d.ip or "").strip().lower(),
+             str(getattr(d, "hostname", None) or "").strip().lower()} - {""}
+
+    def _bare(target) -> str:
+        return (str(target or "").strip().split(":")[0].split("/")[0]
+                .strip().lower())
+
+    try:
+        runs = (db.query(run_model)
+                .filter(run_model.status == "completed")
+                .order_by(run_model.created_at.desc()).all())
+    except Exception:
+        return []
+    run = None
+    for cand in runs:
+        if _bare(cand.target) in hosts:
+            run = cand
+            break
+    if run is None:
+        return []
+    rows = (db.query(result_model)
+            .filter(result_model.run_id == run.id)
+            .order_by(result_model.created_at.asc()).all())
+    out = []
+    for r in rows:
+        extra = dict(r.extra or {})
+        row_host = _bare(extra.get("host"))
+        if row_host and row_host not in hosts:
+            continue
+        out.append({"kind": r.kind, "value": r.value, "source": r.source,
+                    "extra": extra,
+                    "created_at": r.created_at.isoformat()
+                    if r.created_at else None})
+    return out

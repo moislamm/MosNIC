@@ -22,7 +22,7 @@ empty secret.
 Rules (ARP-sync brief §3, Deep Discovery vault §3):
 - secrets are masked on read ("********", the UserSetting pattern);
 - never appear in Celery logs, runner output, run rows, audit
-  descriptions, reports, error messages;
+  descriptions, reports, error messages, or the project notes;
 - passed to workers only as transient Celery task args, never
   persisted on a run row.
 """

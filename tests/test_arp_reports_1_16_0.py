@@ -30,7 +30,7 @@ import pytest
 from backend.app.database import SessionLocal
 from backend.app.models import (
     ArpEntry, ArpSource, ArpSyncRun, AuditLog, Device, Report,
-    ScheduledReport,
+    ScheduledReport, User,
 )
 from backend.app.services.reports import (
     ALL_SECTIONS, ARP_EMPTY_ALL_MAC, ARP_EMPTY_NEVER_SYNCED,
@@ -427,11 +427,13 @@ def test_executive_tier_drops_detail_sections(db):
     # executive chart, so their lists are unchanged.
     want = {
         "arp-inventory": ["summary", "risks", "changes", "recommendations",
-                          "chart_vendors"],
+                          "log_ingest", "chart_vendors"],
         "arp-changes": ["summary", "risks", "changes", "recommendations",
-                        "chart_arp_changes"],
-        "arp-conflicts": ["summary", "risks", "changes", "recommendations"],
-        "arp-sources": ["summary", "risks", "changes", "recommendations"],
+                        "log_ingest", "chart_arp_changes"],
+        "arp-conflicts": ["summary", "risks", "changes", "recommendations",
+                          "log_ingest"],
+        "arp-sources": ["summary", "risks", "changes", "recommendations",
+                        "log_ingest"],
     }
     for rt in ("arp-inventory", "arp-changes", "arp-conflicts", "arp-sources"):
         ctx = _ctx(rt, tier="executive")
@@ -591,6 +593,24 @@ def _make_role_user(client, admin_headers, username, permissions):
     return {"Authorization": f"Bearer {r.json()['access_token']}"}
 
 
+def _transfer_report(report_id, username):
+    """1.21.0: give an admin-created report to the named user, so a
+    dual-gate test exercises the permission gate (403) instead of
+    the ownership guard (404 for another user's row)."""
+    import uuid
+
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.username == username).first()
+        assert user is not None, f"user {username} not found"
+        rep = db.query(Report).filter(Report.id == uuid.UUID(report_id)).first()
+        assert rep is not None, f"report {report_id} not found"
+        rep.created_by = user.id
+        db.commit()
+    finally:
+        db.close()
+
+
 def _make_user(client, admin_headers, username, role):
     r = client.post("/api/v1/users", json={
         "username": username, "email": f"{username}@example.com",
@@ -631,6 +651,9 @@ def test_rbac_dual_gate_download_without_arpsync_view_is_403(
     headers = _make_role_user(
         client, auth_headers, "arp_noview2",
         ["reports.view", "reports.generate", "dashboard.view"])
+    # 1.21.0: the report must be owned by the acting user — otherwise
+    # the ownership guard 404s before the arpsync dual gate is reached.
+    _transfer_report(report_id, "arp_noview2")
     dl = client.get(f"/api/v1/reports/{report_id}/download", headers=headers)
     assert dl.status_code == 403, dl.text
     assert "arpsync.view" in dl.json()["detail"]
@@ -714,6 +737,48 @@ def test_scheduled_arp_report_sends_with_data_as_of(client, auth_headers):
     attached = sent["attachments"][0][1].decode()
     assert "ARP entries" in attached
     assert "192.168.4.15" in attached
+
+
+def test_scheduled_patch_report_sends_with_data_as_of(
+        client, auth_headers, monkeypatch, tmp_path):
+    # 1.28.0 reconciliation (item 7): a scheduled patch report's
+    # email carries the same "data as of" line as the ARP one — the
+    # advisory freshness, or the plain "no advisories fetched yet"
+    # line when the cache is empty (never a bare date, never a crash).
+    # The "no advisories" line only holds against a scratch
+    # cache: patch_cache.json lives in the shared REPORTS_DIR, and
+    # other patch tests in the same run populate it — without this
+    # the test passes in isolation and fails in the full suite.
+    monkeypatch.setenv("PATCH_CACHE_PATH",
+                       str(tmp_path / "patch_cache.json"))
+    headers = _make_user(client, auth_headers, "patch_senior", "senior")
+    r = client.post("/api/v1/scheduled-reports", json={
+        "name": "weekly patch", "report_type": "patch",
+        "tier": "senior", "schedule_type": "weekly", "day_of_week": 0,
+        "recipients": ["owner@example.com"], "format": "csv"},
+        headers=headers)
+    assert r.status_code == 201, r.text
+    sched_id = r.json()["id"]
+    from backend.app.services.scheduled_reports import run_scheduled_report
+    sent = {}
+
+    def fake_mail(*, to, subject, body_text, db=None, attachments=None, **kw):
+        sent["to"] = to
+        sent["body"] = body_text
+        sent["attachments"] = attachments or []
+
+    sdb = SessionLocal()
+    try:
+        sched = sdb.query(ScheduledReport).filter(
+            ScheduledReport.id == uuid.UUID(sched_id)).first()
+        assert sched is not None
+        result = run_scheduled_report(sdb, sched, mail_sender=fake_mail)
+    finally:
+        sdb.close()
+    assert result["status"] == "sent", result
+    assert sent["to"] == ["owner@example.com"]
+    assert "Data as of \u2014 no advisories fetched yet" in sent["body"]
+    assert len(sent["attachments"]) == 1
 
 
 def test_scheduled_arp_report_without_arpsync_view_is_403(

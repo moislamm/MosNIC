@@ -92,6 +92,12 @@ PERMISSION_GROUPS = [
         "permissions": [
             {"key": "findings.view", "label": "View vulnerability findings",
              "description": "Browse vulnerability findings from all tools."},
+            # 1.28.0 authenticated deep scan (patch tracking): view
+            # for all roles incl. junior — the data is the user's own
+            # inventory plus public CVE data. Migration 0040 backfills
+            # existing roles.
+            {"key": "patch.view", "label": "View patch and update tracking",
+             "description": "View patch status per device (versions judged against NVD advisories and distro trackers)."},
             {"key": "vuln.run", "label": "Run vulnerability scans (Nuclei and Nmap scripts)",
              "description": "Run Nuclei / NSE vulnerability scan stages."},
             {"key": "pentest.zap", "label": "Run web pen tests (OWASP ZAP)",
@@ -152,6 +158,34 @@ PERMISSION_GROUPS = [
              "description": "List syslog destinations and view delivery status and history."},
             {"key": "syslog.manage", "label": "Manage syslog destinations (create, edit, delete, test)",
              "description": "Create, edit, delete and test syslog destinations."},
+        ],
+    },
+    # 1.18.0 syslog ingest (inbound log collection — distinct from
+    # 1.12.0 outbound syslog / SIEM streaming, which owns the
+    # syslog.view / syslog.manage keys above). The slug is
+    # syslog_ingest, never syslog. Migration 0036 backfills the
+    # built-in roles (0027 pattern).
+    {
+        "group": "Syslog ingest",
+        "permissions": [
+            {"key": "syslog_ingest.view", "label": "View syslog sources, rollups, graphs, alerts, reviews",
+             "description": "View syslog sources, rollups, graphs, alerts and review items."},
+            {"key": "syslog_ingest.run", "label": "Run aggregate now / purge now / resolve top talkers",
+             "description": "Run manual aggregation, purge and top-talker resolution."},
+            {"key": "syslog_ingest.cancel", "label": "Cancel a running manual aggregation",
+             "description": "Cancel a running manual syslog aggregation."},
+            {"key": "syslog_ingest.import", "label": "Import a saved syslog file",
+             "description": "Import a saved syslog file into rollups."},
+            {"key": "syslog_ingest.export", "label": "Export rollups / alerts as CSV or JSON",
+             "description": "Export syslog rollups and alerts as CSV or JSON."},
+            {"key": "syslog_ingest.archive", "label": "Archive / acknowledge alerts and reviews",
+             "description": "Acknowledge and archive syslog alerts and review items."},
+            {"key": "syslog_ingest.delete", "label": "Delete rollups, alerts, reviews, sources",
+             "description": "Delete syslog rollups, alerts, reviews and sources."},
+            {"key": "syslog_ingest.manage", "label": "Manage syslog sources, thresholds and owned networks",
+             "description": "Add, edit and delete syslog sources; change thresholds and owned networks."},
+            {"key": "syslog_ingest.review", "label": "Decide review items (accept / dismiss)",
+             "description": "Accept or dismiss syslog classification review items."},
         ],
     },
     {
@@ -429,10 +463,277 @@ PERMISSION_GROUPS = [
              "description": "Run a manual ARP sync and resolve MAC conflicts."},
         ],
     },
+    # 1.27.0 Deep Discovery (brief §8.1): uniform 7 keys per method —
+    # view for all roles incl. junior; run/cancel/import/export/
+    # archive at senior; delete is SUPERADMIN-ONLY (the brief's §8.1
+    # table — not the standard senior-delete engine tier). Plus
+    # firewall.rules (rule/NAT/VPN detail, senior+), the four
+    # correlation keys, and discovery.credentials / discovery.polling.
+    # Migration 0038 backfills existing roles.
+    {
+        "group": "Deep Discovery — Neighbours (CDP / LLDP)",
+        "permissions": [
+            {"key": "neighbours.view", "label": "View neighbour runs and results",
+             "description": "List CDP/LLDP neighbour runs and view discovered neighbours."},
+            {"key": "neighbours.run", "label": "Run neighbour discovery",
+             "description": "Run CDP/LLDP neighbour discovery."},
+            {"key": "neighbours.cancel", "label": "Cancel a running neighbour run",
+             "description": "Cancel a pending or running neighbour run."},
+            {"key": "neighbours.import", "label": "Import neighbour result files",
+             "description": "Import neighbour result files."},
+            {"key": "neighbours.export", "label": "Export neighbour run results",
+             "description": "Export a neighbour run as CSV or JSON."},
+            {"key": "neighbours.archive", "label": "Archive neighbour runs",
+             "description": "Archive (and restore) neighbour runs."},
+            {"key": "neighbours.delete", "label": "Delete neighbour runs",
+             "description": "Permanently delete neighbour runs (superadmin only)."},
+        ],
+    },
+    {
+        "group": "Deep Discovery — WMI",
+        "permissions": [
+            {"key": "wmi.view", "label": "View WMI runs and inventory",
+             "description": "List WMI runs and view Windows inventory."},
+            {"key": "wmi.run", "label": "Run WMI inventory",
+             "description": "Run WMI/WinRM Windows inventory."},
+            {"key": "wmi.cancel", "label": "Cancel a running WMI run",
+             "description": "Cancel a pending or running WMI run."},
+            {"key": "wmi.import", "label": "Import WMI result files",
+             "description": "Import WMI CSV result files."},
+            {"key": "wmi.export", "label": "Export WMI run results",
+             "description": "Export a WMI run as CSV or JSON."},
+            {"key": "wmi.archive", "label": "Archive WMI runs",
+             "description": "Archive (and restore) WMI runs."},
+            {"key": "wmi.delete", "label": "Delete WMI runs",
+             "description": "Permanently delete WMI runs (superadmin only)."},
+        ],
+    },
+    {
+        "group": "Deep Discovery — SSH (Linux inventory)",
+        "permissions": [
+            {"key": "ssh.view", "label": "View SSH runs and inventory",
+             "description": "List SSH runs and view Linux inventory."},
+            {"key": "ssh.run", "label": "Run SSH inventory",
+             "description": "Run SSH Linux inventory."},
+            {"key": "ssh.cancel", "label": "Cancel a running SSH run",
+             "description": "Cancel a pending or running SSH run."},
+            {"key": "ssh.import", "label": "Import SSH result files",
+             "description": "Import SSH result files."},
+            {"key": "ssh.export", "label": "Export SSH run results",
+             "description": "Export an SSH run as CSV or JSON."},
+            {"key": "ssh.archive", "label": "Archive SSH runs",
+             "description": "Archive (and restore) SSH runs."},
+            {"key": "ssh.delete", "label": "Delete SSH runs",
+             "description": "Permanently delete SSH runs (superadmin only)."},
+        ],
+    },
+    {
+        "group": "Deep Discovery — LAN sweep",
+        "permissions": [
+            {"key": "sweep.view", "label": "View sweep runs and results",
+             "description": "List LAN sweep runs and view alive hosts."},
+            {"key": "sweep.run", "label": "Run LAN sweeps",
+             "description": "Run ARP/ICMP/DNS/NetBIOS/DHCP sweeps."},
+            {"key": "sweep.cancel", "label": "Cancel a running sweep",
+             "description": "Cancel a pending or running sweep."},
+            {"key": "sweep.import", "label": "Import sweep result files",
+             "description": "Import sweep result files."},
+            {"key": "sweep.export", "label": "Export sweep run results",
+             "description": "Export a sweep run as CSV or JSON."},
+            {"key": "sweep.archive", "label": "Archive sweep runs",
+             "description": "Archive (and restore) sweep runs."},
+            {"key": "sweep.delete", "label": "Delete sweep runs",
+             "description": "Permanently delete sweep runs (superadmin only)."},
+        ],
+    },
+    {
+        "group": "Deep Discovery — mDNS / SSDP",
+        "permissions": [
+            {"key": "zeroconf.view", "label": "View mDNS/SSDP runs and services",
+             "description": "List mDNS/SSDP runs and view advertised services."},
+            {"key": "zeroconf.run", "label": "Run mDNS/SSDP listens",
+             "description": "Run mDNS/Bonjour + SSDP/UPnP listens."},
+            {"key": "zeroconf.cancel", "label": "Cancel a running mDNS/SSDP run",
+             "description": "Cancel a pending or running mDNS/SSDP run."},
+            {"key": "zeroconf.import", "label": "Import mDNS/SSDP result files",
+             "description": "Import mDNS/SSDP result files."},
+            {"key": "zeroconf.export", "label": "Export mDNS/SSDP run results",
+             "description": "Export a mDNS/SSDP run as CSV or JSON."},
+            {"key": "zeroconf.archive", "label": "Archive mDNS/SSDP runs",
+             "description": "Archive (and restore) mDNS/SSDP runs."},
+            {"key": "zeroconf.delete", "label": "Delete mDNS/SSDP runs",
+             "description": "Permanently delete mDNS/SSDP runs (superadmin only)."},
+        ],
+    },
+    {
+        "group": "Deep Discovery — Banner",
+        "permissions": [
+            {"key": "banner.view", "label": "View banner runs and fingerprints",
+             "description": "List banner runs and view SSH/HTTP fingerprints."},
+            {"key": "banner.run", "label": "Run banner fingerprinting",
+             "description": "Run SSH banner + host-key / HTTP banner fingerprinting."},
+            {"key": "banner.cancel", "label": "Cancel a running banner run",
+             "description": "Cancel a pending or running banner run."},
+            {"key": "banner.import", "label": "Import banner result files",
+             "description": "Import banner result files."},
+            {"key": "banner.export", "label": "Export banner run results",
+             "description": "Export a banner run as CSV or JSON."},
+            {"key": "banner.archive", "label": "Archive banner runs",
+             "description": "Archive (and restore) banner runs."},
+            {"key": "banner.delete", "label": "Delete banner runs",
+             "description": "Permanently delete banner runs (superadmin only)."},
+        ],
+    },
+    {
+        "group": "Deep Discovery — Firewall (OPNsense)",
+        "permissions": [
+            {"key": "firewall.view", "label": "View firewalls (existence, interfaces, up/down)",
+             "description": "See that a firewall exists, its interfaces and up/down status. Rule contents need firewall.rules."},
+            {"key": "firewall.rules", "label": "View firewall rules, NAT and VPN detail",
+             "description": "View firewall rules, NAT, objects and VPN tunnels (senior/manager/superadmin only — junior never sees rule contents)."},
+            {"key": "firewall.run", "label": "Run firewall discovery",
+             "description": "Run read-only OPNsense firewall discovery."},
+            {"key": "firewall.cancel", "label": "Cancel a running firewall run",
+             "description": "Cancel a pending or running firewall run."},
+            {"key": "firewall.import", "label": "Import firewall result files",
+             "description": "Import firewall result files."},
+            {"key": "firewall.export", "label": "Export firewall run results",
+             "description": "Export a firewall run as CSV or JSON."},
+            {"key": "firewall.archive", "label": "Archive firewall runs",
+             "description": "Archive (and restore) firewall runs."},
+            {"key": "firewall.delete", "label": "Delete firewall runs",
+             "description": "Permanently delete firewall runs (superadmin only)."},
+        ],
+    },
+    {
+        "group": "Deep Discovery — Flow listener",
+        "permissions": [
+            {"key": "flow.view", "label": "View flow sessions and records",
+             "description": "List flow listener sessions and view flow records."},
+            {"key": "flow.run", "label": "Start/stop the flow listener",
+             "description": "Start and stop the NetFlow/sFlow/IPFIX listener."},
+            {"key": "flow.cancel", "label": "Stop a running flow session",
+             "description": "Stop a running flow listener session."},
+            {"key": "flow.import", "label": "Import flow records",
+             "description": "Import flow CSV records."},
+            {"key": "flow.export", "label": "Export flow records",
+             "description": "Export flow records as CSV or JSON."},
+            {"key": "flow.archive", "label": "Archive flow sessions",
+             "description": "Archive (and restore) flow sessions."},
+            {"key": "flow.delete", "label": "Delete flow sessions",
+             "description": "Permanently delete flow sessions (superadmin only)."},
+        ],
+    },
+    {
+        # 1.30.5 NetFlow traffic analysis (netflow-brief.md §6.1,
+        # D10): two keys only. traffic.view is junior like every
+        # other engine's .view key (flows show IPs and domains, and
+        # junior already sees findings). traffic.manage is
+        # superadmin-only — the brief leaves manager open pending
+        # Mo's answer, and no answer has come, so it defaults to
+        # the narrowest grant. The existing flow.* keys stay as
+        # they are: flow.view/run/cancel/... own the UDP listener
+        # (sessions, records, start/stop); traffic.* own the
+        # rollups, the Traffic pages, collectors and retention.
+        # The listener itself follows the single traffic_enabled
+        # toggle (brief §6.2, migration 0046 copies flow_enabled
+        # onto it) — the two key families gate different surfaces,
+        # they do not duplicate each other.
+        "group": "Traffic (NetFlow)",
+        "permissions": [
+            {"key": "traffic.view", "label": "View traffic (NetFlow) analysis",
+             "description": "Traffic overview, Flow Explorer, Applications, Domains, per-host traffic and the Traffic report type."},
+            {"key": "traffic.manage", "label": "Manage traffic collectors and retention",
+             "description": "Add/remove collectors, rotate collector tokens, retention settings, raw-record purge and bulk delete (superadmin only)."},
+        ],
+    },
+    {
+        "group": "Deep Discovery — Correlation",
+        "permissions": [
+            {"key": "correlation.view", "label": "View the correlation review queue",
+             "description": "List open correlation conflicts and see which device they are on."},
+            {"key": "correlation.review", "label": "Resolve correlation conflicts",
+             "description": "Accept new / keep old / dismiss a conflict (senior/manager/superadmin)."},
+            {"key": "correlation.merge", "label": "Merge duplicate devices",
+             "description": "Merge two device rows that are one device (manager/superadmin only)."},
+            {"key": "correlation.export", "label": "Export correlation conflicts",
+             "description": "Export the conflict queue as CSV or JSON."},
+        ],
+    },
+    {
+        "group": "Deep Discovery — Credentials & polling",
+        "permissions": [
+            {"key": "discovery.credentials", "label": "Manage discovery credentials",
+             "description": "Create, edit, test and delete vault credentials for SNMP/WMI/SSH/firewall (senior/manager/superadmin — junior never sees the vault)."},
+            {"key": "discovery.polling", "label": "Manage discovery polling",
+             "description": "Manage discovery polling schedules (manager/superadmin)."},
+        ],
+    },
+    {
+        # 1.29.0 Config drift (config-drift-brief.md Rev. 4 point 3 /
+        # Mo's Q12 answer): the per-engine pattern — the same 7 keys
+        # every engine gets (view/run/cancel/import/export/archive/
+        # delete) plus config.approve for baseline approval (manager+
+        # only, brief §8.2). Total 201 -> 209. There is NO restore in
+        # v1 (Mo's Q15 answer, 2026-12-04: read-only only) — approving
+        # a baseline is a database-only action, not a device write.
+        "group": "Config drift",
+        "permissions": [
+            {"key": "config_drift.view", "label": "View config drift findings and history",
+             "description": "List drift findings, view config history, baselines and golden templates."},
+            {"key": "config_drift.run", "label": "Run config collection",
+             "description": "Run a manual config collection for one device."},
+            {"key": "config_drift.cancel", "label": "Cancel a running config collection",
+             "description": "Cancel a pending or running config collection run."},
+            {"key": "config_drift.import", "label": "Import config drift results",
+             "description": "Import config drift result files."},
+            {"key": "config_drift.export", "label": "Export config drift results",
+             "description": "Export config drift findings as CSV or JSON."},
+            {"key": "config_drift.archive", "label": "Archive config drift findings",
+             "description": "Archive (and restore) config drift findings."},
+            {"key": "config_drift.delete", "label": "Delete config drift findings",
+             "description": "Permanently delete config drift findings (superadmin only)."},
+            {"key": "config.approve", "label": "Approve baselines and manage config credentials",
+             "description": "Approve a drift change as the new baseline, dismiss a finding, edit a golden template, and manage config credentials (manager/superadmin only)."},
+        ],
+    },
+    {
+        # 1.30.0 audit G11: updates.manage lived only in the frontend
+        # fallback catalogue + search registry — the Roles editor
+        # (GET /roles/permissions reads this catalogue) could never
+        # grant it, so /updates rested on ad-hoc adminOnly checks.
+        # Superadmin-only (the nav's adminOnly gate said so).
+        "group": "Updates",
+        "permissions": [
+            {"key": "updates.manage", "label": "Manage updates",
+             "description": "Check for updates, upgrade, roll back and manage snapshots on the Updates page (superadmin only)."},
+        ],
+    },
+    {
+        # 1.30.0 audit G11: masterscan.view is catalogued so the
+        # Roles editor and search can reference it, but UNGRANTED —
+        # Master Scan has not landed, and no role (not even
+        # superadmin) holds the key until it does. It is deliberately
+        # kept out of ALL_PERMISSIONS below, so "superadmin holds
+        # every permission" and the /features master_scan flag (any
+        # masterscan.* key in ALL_PERMISSIONS) both stay honest.
+        "group": "Master Scan",
+        "permissions": [
+            {"key": "masterscan.view", "label": "View Master Scan progress",
+             "description": "See Master Scan progress (ungranted — Master Scan has not landed yet)."},
+        ],
+    },
 ]
+
+# 1.30.0 audit G11: masterscan.view is catalogued but ungranted —
+# see the "Master Scan" group above. It stays out of ALL_PERMISSIONS
+# (and therefore out of every BASE_ROLES set and out of the roles
+# API's grantable set) until Master Scan lands.
+_UNGRANTED_KEYS = frozenset({"masterscan.view"})
 
 ALL_PERMISSIONS: list[str] = [
     p["key"] for g in PERMISSION_GROUPS for p in g["permissions"]
+    if p["key"] not in _UNGRANTED_KEYS
 ]
 
 PERMISSION_LABELS: dict[str, str] = {
@@ -447,6 +748,9 @@ _JUNIOR = [
     "system.view", "scans.view", "scans.create",
     "scans.cancel", "findings.view", "reports.view", "reports.generate",
     "inventory.view",
+    # 1.28.0 authenticated deep scan: patch.view for all roles incl.
+    # junior (brief §6).
+    "patch.view",
     # 1.17.12 inventory columns: customise your own columns, all roles
     # incl. junior (mirrors dashboard.customise).
     "inventory.customise",
@@ -459,6 +763,21 @@ _JUNIOR = [
     "arpsync.view",
     # 1.12.0 syslog / SIEM: view for all roles incl. junior.
     "syslog.view",
+    # 1.18.0 syslog ingest: view for all roles incl. junior (the
+    # other 8 keys are senior — §8.1 of the brief).
+    "syslog_ingest.view",
+    # 1.27.0 Deep Discovery: view for all roles incl. junior.
+    "neighbours.view", "wmi.view", "sweep.view", "zeroconf.view",
+    "banner.view", "firewall.view", "flow.view", "correlation.view",
+    # 1.28.0 authenticated deep scan: ssh.view for all roles incl. junior.
+    "ssh.view",
+    # 1.29.0 Config drift: config_drift.view for all roles incl. junior
+    # (the per-engine pattern — view keys are junior in this app).
+    "config_drift.view",
+    # 1.30.5 NetFlow traffic analysis: traffic.view for all roles
+    # incl. junior (the same per-engine pattern; traffic.manage is
+    # superadmin-only, so it is NOT here).
+    "traffic.view",
 ]
 _SENIOR_EXTRA = [
     "scans.restart", "scans.archive", "scans.delete", "inventory.edit",
@@ -495,11 +814,48 @@ _SENIOR_EXTRA = [
     "arpsync.manage", "arpsync.sync",
     # 1.12.0 syslog / SIEM: manage at senior.
     "syslog.manage",
+    # 1.18.0 syslog ingest: the other 8 keys at senior (§8.1).
+    "syslog_ingest.run", "syslog_ingest.cancel", "syslog_ingest.import",
+    "syslog_ingest.export", "syslog_ingest.archive", "syslog_ingest.delete",
+    "syslog_ingest.manage", "syslog_ingest.review",
+    # 1.27.0 Deep Discovery: run/cancel/import/export/archive at
+    # senior (delete is superadmin-only, brief §8.1) + firewall.rules,
+    # correlation.review/export, discovery.credentials.
+    "neighbours.run", "neighbours.cancel", "neighbours.import",
+    "neighbours.export", "neighbours.archive",
+    "wmi.run", "wmi.cancel", "wmi.import",
+    "wmi.export", "wmi.archive",
+    "sweep.run", "sweep.cancel", "sweep.import",
+    "sweep.export", "sweep.archive",
+    "zeroconf.run", "zeroconf.cancel", "zeroconf.import",
+    "zeroconf.export", "zeroconf.archive",
+    "banner.run", "banner.cancel", "banner.import",
+    "banner.export", "banner.archive",
+    "firewall.run", "firewall.cancel", "firewall.import",
+    "firewall.export", "firewall.archive", "firewall.rules",
+    "flow.run", "flow.cancel", "flow.import",
+    "flow.export", "flow.archive",
+    "correlation.review", "correlation.export", "discovery.credentials",
+    # 1.28.0 authenticated deep scan: run/cancel/import/export/archive
+    # at senior (delete is superadmin-only, the 0038 precedent).
+    "ssh.run", "ssh.cancel", "ssh.import",
+    "ssh.export", "ssh.archive",
+    # 1.29.0 Config drift: run/cancel/import/export/archive at senior
+    # (delete is superadmin-only, same precedent). config.approve is
+    # manager-only (brief §8.2), so it is NOT here.
+    "config_drift.run", "config_drift.cancel", "config_drift.import",
+    "config_drift.export", "config_drift.archive",
 ]
 _MANAGER_EXTRA = [
     "reports.delete", "inventory.delete", "notifications.manage",
     "users.view", "users.manage", "purge.run", "scans.purge",
     "pentest.metasploit.prove", "pentest.metasploit.full", "settings.view",
+    # 1.27.0 Deep Discovery: merge + polling at manager.
+    "correlation.merge", "discovery.polling",
+    # 1.29.0 Config drift: baseline/restore approval + credential
+    # management at manager (brief §8.2 — approving a baseline is
+    # accepting a config as correct, a manager decision).
+    "config.approve",
 ]
 
 BASE_ROLES: dict[str, dict] = {

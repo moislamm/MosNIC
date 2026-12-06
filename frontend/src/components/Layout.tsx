@@ -3,8 +3,10 @@ import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-do
 import { useAuth } from '../context/AuthContext'
 import { api, listEngines, type EngineInfo } from '../api/client'
 import { fetchMyAvatarUrl } from '../api/dashboard'
+import { applyTheme } from '../theme'
 import type { AppVersionInfo } from '../api/types'
 import GlobalSearch from './GlobalSearch'
+import { HelpGuideProvider } from './HelpGuide'
 
 const iconPaths: Record<string, string> = {
   dashboard: 'M3 12l9-9 9 9M5 10v10h5v-6h4v6h5V10',
@@ -26,6 +28,7 @@ const iconPaths: Record<string, string> = {
   update: 'M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M7 10l5 5 5-5M12 15V3',
   topology: 'M12 3a2 2 0 100 4 2 2 0 000-4zM5 21a2 2 0 100-4 2 2 0 000 4zM19 21a2 2 0 100-4 2 2 0 000 4zM12 7v3M12 10l-5.5 6M12 10l5.5 6',
   tags: 'M20.59 13.41l-7.17 7.17a2 2 0 01-2.83 0L2 12V2h10l8.59 8.59a2 2 0 010 2.82zM7 7h.01',
+  help: 'M9.09 9a3 3 0 015.83 1c0 2-3 3-3 3M12 17h.01M12 22a10 10 0 100-20 10 10 0 000 20z',
 }
 
 function Icon({ name, className = 'h-5 w-5' }: { name: string; className?: string }) {
@@ -36,7 +39,7 @@ function Icon({ name, className = 'h-5 w-5' }: { name: string; className?: strin
   )
 }
 
-export const NAV_ITEMS: { to: string; label: string; icon: string; perm: string; adminOnly?: boolean; hideWhenOff?: string; desc?: string; subgroup?: string }[] = [
+export const NAV_ITEMS: { to: string; label: string; icon: string; perm: string; adminOnly?: boolean; disabledWhenOff?: string; disabledWhenSettingOff?: string; desc?: string; subgroup?: string }[] = [
   { to: '/', label: 'Dashboard', icon: 'dashboard', perm: 'dashboard.view' },
   { to: '/scans/new', label: 'New Scan', icon: 'scan', perm: 'scans.create' },
   { to: '/scans', label: 'Live Scans', icon: 'live', perm: 'scans.view' },
@@ -48,45 +51,86 @@ export const NAV_ITEMS: { to: string; label: string; icon: string; perm: string;
   { to: '/timeline', label: 'Timeline', icon: 'history', perm: 'inventory.view' },
   { to: '/topology', label: 'Topology', icon: 'topology', perm: 'inventory.view' },
   { to: '/vulnerabilities', label: 'Vulnerabilities', icon: 'shield', perm: 'findings.view' },
+  // 1.28.0 patch tracking: core inventory data, not an engine — no
+  // engine toggle. The item greys out when the patch_tracking_enabled
+  // setting is off instead (disabledWhenSettingOff reads GET /settings,
+  // the patch-tracking brief §7 precedent). 1.30.1 D1: one rule for
+  // every off engine — greyed out, never hidden.
+  { to: '/patches', label: 'Patch tracking', icon: 'update', perm: 'patch.view', disabledWhenSettingOff: 'patch_tracking_enabled', desc: 'Which devices are behind on updates, and the CVE that makes it urgent' },
   { to: '/exposure', label: 'External Exposure', icon: 'shield', perm: 'findings.view' },
   // 1.10.0 engines (Discovery group): one page per engine, each
-  // guarded by its own <engine>.view permission.
+  // guarded by its own <engine>.view permission. 1.30.1 D1: every
+  // engine row carries disabledWhenOff, so an off engine greys out
+  // in the nav (its page shows the disabled banner) instead of
+  // vanishing — the single rule for all engines.
   // 1.17.3: Nmap has no engine page of its own — it IS the New Scan
   // flow, so /nmap renders the same NewScan component (see App.tsx).
   // The thirteen engine rows carry a one-line desc + a subgroup
   // heading (five subgroups, brief §3.5); desc/subgroup sit AFTER
-  // perm/hideWhenOff on the same line so the parity test's
+  // perm/disabledWhenOff on the same line so the parity test's
   // to/label regex keeps parsing the row.
   { to: '/nmap', label: 'Nmap', icon: 'scan', perm: 'scans.create', desc: 'Port and service scan — the thorough one, host by host', subgroup: 'Port scanning' },
-  { to: '/harvester', label: 'theHarvester', icon: 'scan', perm: 'harvester.view', desc: 'Gathers emails, names and hosts about a domain from public sources', subgroup: 'DNS & domains' },
-  { to: '/masscan', label: 'Masscan', icon: 'ports', perm: 'masscan.view', desc: 'Very fast port scan — whole subnets in seconds', subgroup: 'Port scanning' },
-  { to: '/amass', label: 'Amass', icon: 'topology', perm: 'amass.view', desc: 'Finds subdomains and maps the attack surface of an organisation', subgroup: 'DNS & domains' },
-  { to: '/whatweb', label: 'WhatWeb', icon: 'services', perm: 'whatweb.view', desc: 'Identifies what a website is built with', subgroup: 'Web' },
-  { to: '/nikto', label: 'Nikto', icon: 'shield', perm: 'nikto.view', desc: 'Checks a web server for known problems', subgroup: 'Web' },
-  { to: '/gobuster', label: 'Gobuster', icon: 'scan', perm: 'gobuster.view', desc: 'Finds hidden files, folders and subdomains on a website', subgroup: 'Web' },
-  { to: '/ffuf', label: 'ffuf', icon: 'scan', perm: 'ffuf.view', desc: 'Fast web fuzzer — finds hidden pages and parameters', subgroup: 'Web' },
-  { to: '/snmp', label: 'SNMP', icon: 'health', perm: 'snmp.view', desc: 'Reads device details over SNMP', subgroup: 'Network' },
-  { to: '/zmap', label: 'ZMap', icon: 'ports', perm: 'zmap.view', desc: 'One port across whole networks, very fast', subgroup: 'Port scanning' },
-  // 1.14.0 engine pack: the nav entry HIDES when the engine is off
-  // (the Master Scan pattern, brief §1) — deliberately different
-  // from the nine 1.10.0 engines above, whose entries stay visible
-  // with a disabled banner (the user has not decided those yet).
-  // `hideWhenOff` names the engine slug; Layout reads GET /engines.
-  { to: '/prowler', label: 'Prowler', icon: 'shield', perm: 'prowler.view', hideWhenOff: 'prowler', desc: 'Checks cloud accounts for misconfiguration — AWS, Azure and GCP, read-only', subgroup: 'Cloud' },
-  { to: '/massdns', label: 'massdns', icon: 'services', perm: 'massdns.view', hideWhenOff: 'massdns', desc: 'Resolves thousands of names to IP addresses at once', subgroup: 'DNS & domains' },
-  { to: '/subfinder', label: 'subfinder', icon: 'topology', perm: 'subfinder.view', hideWhenOff: 'subfinder', desc: 'Finds subdomains from public sources, without touching the target', subgroup: 'DNS & domains' },
+  { to: '/harvester', label: 'theHarvester', icon: 'scan', perm: 'harvester.view', disabledWhenOff: 'harvester', desc: 'Gathers emails, names and hosts about a domain from public sources', subgroup: 'DNS & domains' },
+  { to: '/masscan', label: 'Masscan', icon: 'ports', perm: 'masscan.view', disabledWhenOff: 'masscan', desc: 'Very fast port scan — whole subnets in seconds', subgroup: 'Port scanning' },
+  { to: '/amass', label: 'Amass', icon: 'topology', perm: 'amass.view', disabledWhenOff: 'amass', desc: 'Finds subdomains and maps the attack surface of an organisation', subgroup: 'DNS & domains' },
+  { to: '/whatweb', label: 'WhatWeb', icon: 'services', perm: 'whatweb.view', disabledWhenOff: 'whatweb', desc: 'Identifies what a website is built with', subgroup: 'Web' },
+  { to: '/nikto', label: 'Nikto', icon: 'shield', perm: 'nikto.view', disabledWhenOff: 'nikto', desc: 'Checks a web server for known problems', subgroup: 'Web' },
+  { to: '/gobuster', label: 'Gobuster', icon: 'scan', perm: 'gobuster.view', disabledWhenOff: 'gobuster', desc: 'Finds hidden files, folders and subdomains on a website', subgroup: 'Web' },
+  { to: '/ffuf', label: 'ffuf', icon: 'scan', perm: 'ffuf.view', disabledWhenOff: 'ffuf', desc: 'Fast web fuzzer — finds hidden pages and parameters', subgroup: 'Web' },
+  { to: '/snmp', label: 'SNMP', icon: 'health', perm: 'snmp.view', disabledWhenOff: 'snmp', desc: 'Reads device details over SNMP', subgroup: 'Network' },
+  { to: '/zmap', label: 'ZMap', icon: 'ports', perm: 'zmap.view', disabledWhenOff: 'zmap', desc: 'One port across whole networks, very fast', subgroup: 'Port scanning' },
+  // 1.27.0 Deep Discovery: one item per method, each gated by its
+  // <slug>.view permission. 1.30.1 D1: the hide-when-off rule is
+  // gone — an off method greys out in the nav (disabledWhenOff reads
+  // GET /engines) and its page shows the disabled banner, like the
+  // 1.10.0 engines. Correlation has no engine toggle; it follows
+  // correlation_enabled via disabledWhenSettingOff instead.
+  { to: '/neighbours', label: 'Neighbours', icon: 'topology', perm: 'neighbours.view', disabledWhenOff: 'neighbours', desc: 'CDP / LLDP neighbours — confirmed links in the topology', subgroup: 'Deep Discovery' },
+  { to: '/wmi', label: 'WMI', icon: 'services', perm: 'wmi.view', disabledWhenOff: 'wmi', desc: 'Windows inventory over WMI / WinRM / CIM', subgroup: 'Deep Discovery' },
+  // 1.28.0 SSH collector: Linux inventory over SSH — the Linux
+  // equivalent of WMI. Same disabledWhenOff pattern as the other Deep
+  // Discovery engines: greyed out while the engine is toggled off.
+  { to: '/ssh', label: 'SSH', icon: 'services', perm: 'ssh.view', disabledWhenOff: 'ssh', desc: 'Linux inventory over SSH — packages, services and configs, read-only', subgroup: 'Deep Discovery' },
+  { to: '/sweep', label: 'LAN sweep', icon: 'scan', perm: 'sweep.view', disabledWhenOff: 'sweep', desc: 'ARP + ICMP + DNS + NetBIOS + DHCP census of the LAN', subgroup: 'Deep Discovery' },
+  { to: '/zeroconf', label: 'mDNS / SSDP', icon: 'services', perm: 'zeroconf.view', disabledWhenOff: 'zeroconf', desc: 'Advertised services — mDNS / Bonjour and SSDP / UPnP', subgroup: 'Deep Discovery' },
+  { to: '/banner', label: 'Banner', icon: 'logs', perm: 'banner.view', disabledWhenOff: 'banner', desc: 'SSH and HTTP(S) banners and host-key fingerprints, no login', subgroup: 'Deep Discovery' },
+  { to: '/flow', label: 'Flow', icon: 'health', perm: 'flow.view', disabledWhenOff: 'flow', desc: 'NetFlow / sFlow / IPFIX listener — observed traffic only', subgroup: 'Deep Discovery' },
+  { to: '/correlation', label: 'Correlation', icon: 'shield', perm: 'correlation.view', disabledWhenSettingOff: 'correlation_enabled', desc: 'Cross-checked devices — conflicts waiting for your decision', subgroup: 'Deep Discovery' },
+  { to: '/firewall', label: 'Firewall', icon: 'shield', perm: 'firewall.view', disabledWhenOff: 'firewall', desc: 'OPNsense firewall discovery — rules, NAT, objects, VPN (read-only)', subgroup: 'Deep Discovery' },
+  // 1.14.0 engine pack. 1.30.1 D1: the old hide-when-off rule
+  // (the Master Scan pattern, brief §1) is gone — these rows grey
+  // out like every other engine now. `disabledWhenOff` names the
+  // engine slug; Layout reads GET /engines.
+  { to: '/prowler', label: 'Prowler', icon: 'shield', perm: 'prowler.view', disabledWhenOff: 'prowler', desc: 'Checks cloud accounts for misconfiguration — AWS, Azure and GCP, read-only', subgroup: 'Cloud' },
+  { to: '/massdns', label: 'massdns', icon: 'services', perm: 'massdns.view', disabledWhenOff: 'massdns', desc: 'Resolves thousands of names to IP addresses at once', subgroup: 'DNS & domains' },
+  { to: '/subfinder', label: 'subfinder', icon: 'topology', perm: 'subfinder.view', disabledWhenOff: 'subfinder', desc: 'Finds subdomains from public sources, without touching the target', subgroup: 'DNS & domains' },
   { to: '/reports', label: 'Reports', icon: 'reports', perm: 'reports.view' },
   { to: '/reports/branding', label: 'Report Branding', icon: 'reports', perm: 'reports.view' },
   { to: '/reports/scheduled', label: 'Scheduled Reports', icon: 'reports', perm: 'reports.view' },
   { to: '/integrations', label: 'API', icon: 'settings', perm: 'dashboard.view' },
   { to: '/netbox', label: 'NetBox', icon: 'inventory', perm: 'inventory.view' },
   // 1.10.7 ARP sync: hidden when the user lacks arpsync.view (the
-  // nav follows the permission, unlike the 1.10.0 engine toggle
-  // deviation — the toggle-off question is still open for engines
-  // and is not decided here).
+  // nav follows the permission; ARP sync has no engine toggle, so
+  // the 1.30.1 D1 greyed-out rule does not apply to it).
   { to: '/arp-sync', label: 'ARP sync', icon: 'health', perm: 'arpsync.view' },
+  // 1.29.0 Config drift: greys out when the engine is off
+  // (disabledWhenOff reads GET /engines, which lists the
+  // config_drift spec — 1.30.1 D1) and without config_drift.view.
+  // Discovery group, next to ARP sync.
+  { to: '/config-drift', label: 'Config drift', icon: 'health', perm: 'config_drift.view', disabledWhenOff: 'config_drift', desc: 'What changed on your network gear since the approved baseline' },
   // 1.12.0 syslog / SIEM: same pattern — hidden without syslog.view.
   { to: '/syslog', label: 'Syslog / SIEM', icon: 'logs', perm: 'syslog.view' },
+  // 1.18.0 syslog ingest (INBOUND log collection — the receiver).
+  // Greys out when the engine is off (disabledWhenOff reads
+  // GET /engines, which lists the syslog_ingest spec — 1.30.1 D1)
+  // and without syslog_ingest.view.
+  { to: '/syslog-ingest', label: 'Syslog ingest', icon: 'logs', perm: 'syslog_ingest.view', disabledWhenOff: 'syslog_ingest', desc: 'Collects syslog from your own devices into per-minute rollups' },
+  // 1.30.5 NetFlow traffic analysis: the Traffic page, in the Logs
+  // group next to Syslog ingest. Greys out while traffic_enabled is
+  // off (disabledWhenSettingOff reads GET /settings directly —
+  // there is no "traffic" ENGINE_SPECS slug, by design: only
+  // traffic.view/traffic.manage keys exist).
+  { to: '/traffic', label: 'Traffic', icon: 'logs', perm: 'traffic.view', disabledWhenSettingOff: 'traffic_enabled', desc: 'NetFlow / sFlow / IPFIX traffic analysis — top talkers, apps, domains' },
   { to: '/schedules', label: 'Scheduled Scans', icon: 'schedules', perm: 'schedules.manage' },
   { to: '/profiles', label: 'Scan Profiles', icon: 'profiles', perm: 'profiles.manage' },
   { to: '/notifications', label: 'Notifications', icon: 'bell', perm: 'notifications.manage' },
@@ -95,14 +139,20 @@ export const NAV_ITEMS: { to: string; label: string; icon: string; perm: string;
   { to: '/logs', label: 'System Logs', icon: 'logs', perm: 'audit.view' },
   { to: '/settings', label: 'System settings', icon: 'settings', perm: 'settings.view' },
   { to: '/my-settings', label: 'My settings', icon: 'settings', perm: 'dashboard.view' },
+  // 1.30.4 Help index: top-level with Dashboard and My settings (not
+  // in any group) — every user can see it (dashboard.view), and the
+  // parity test allows it as a top-level item alongside the other two.
+  { to: '/help', label: 'Help index', icon: 'help', perm: 'dashboard.view' },
   { to: '/health', label: 'System Health', icon: 'health', perm: 'system.view' },
   { to: '/updates', label: 'Updates', icon: 'update', perm: 'updates.manage', adminOnly: true },
 ]
 
 // Sidebar groups. Dashboard stays top-level and ungrouped; every other
-// NAV_ITEMS entry belongs to exactly one group, except "My settings",
-// which is top-level with the Dashboard (42 items total: 2 top-level +
-// 5 + 23 + 3 + 7 + 2 — the groups below cover 40 of them). Routes,
+// NAV_ITEMS entry belongs to exactly one group, except "My settings"
+// and "Help index", which are top-level with the Dashboard (55 items
+// total: 3 top-level + 52 grouped).
+// 1.18.0: the new "Logs" group holds the one syslog ingest page;
+// Syslog / SIEM (outbound, 1.12.0) stays in Administration. Routes,
 // labels, icons and permissions all come from NAV_ITEMS — groups only
 // decide ordering and grouping, so no page can be orphaned by a
 // grouping change. Judgement calls:
@@ -124,8 +174,13 @@ export const NAV_ITEMS: { to: string; label: string; icon: string; perm: string;
 //   Administration (settings.view, superadmin-only in practice).
 const NAV_GROUP_DEFS: { id: string; label: string; icon: string; paths: string[] }[] = [
   { id: 'scans', label: 'Scans', icon: 'scan', paths: ['/scans/new', '/scans', '/history', '/profiles', '/schedules'] },
-  { id: 'discovery', label: 'Discovery', icon: 'inventory', paths: ['/inventory', '/tags', '/topology', '/timeline', '/ports', '/services', '/vulnerabilities', '/exposure', '/netbox', '/arp-sync', '/nmap', '/masscan', '/zmap', '/amass', '/subfinder', '/massdns', '/harvester', '/whatweb', '/nikto', '/gobuster', '/ffuf', '/snmp', '/prowler'] },
+  { id: 'discovery', label: 'Discovery', icon: 'inventory', paths: ['/inventory', '/tags', '/topology', '/timeline', '/ports', '/services', '/vulnerabilities', '/patches', '/config-drift', '/exposure', '/netbox', '/arp-sync', '/nmap', '/masscan', '/zmap', '/amass', '/subfinder', '/massdns', '/harvester', '/whatweb', '/nikto', '/gobuster', '/ffuf', '/prowler'] },
+  // 1.27.0 Deep Discovery: its own group (SNMP lives here too — the
+  // deep-discovery SNMP engine is the same entry, extended in place).
+  // 1.28.0: SSH joins it, next to WMI (its Windows equivalent).
+  { id: 'deep-discovery', label: 'Deep Discovery', icon: 'topology', paths: ['/snmp', '/neighbours', '/wmi', '/ssh', '/sweep', '/zeroconf', '/banner', '/flow', '/correlation', '/firewall'] },
   { id: 'reports', label: 'Reports', icon: 'reports', paths: ['/reports', '/reports/branding', '/reports/scheduled'] },
+  { id: 'logs', label: 'Logs', icon: 'logs', paths: ['/syslog-ingest', '/traffic'] },
   { id: 'admin', label: 'Administration', icon: 'settings', paths: ['/updates', '/notifications', '/users', '/roles', '/settings', '/integrations', '/syslog'] },
   { id: 'system', label: 'System', icon: 'health', paths: ['/logs', '/health'] },
 ]
@@ -171,16 +226,36 @@ function itemMatchesRoute(item: { to: string }, pathname: string): boolean {
 }
 
 function useTheme() {
+  // 1.27.0: a named theme owns the dark class (midnight-teal and
+  // graphite-violet are dark, daylight and mosnic-current are light).
+  // The old light/dark toggle only applies to mosnic-current; using
+  // it while a named theme is active returns to mosnic-current
+  // first, so the toggle never fights the theme picker.
   const [dark, setDark] = useState<boolean>(() => {
+    const named = document.documentElement.dataset.theme
+    if (named === 'midnight-teal' || named === 'graphite-violet') return true
+    if (named === 'daylight' || named === 'mosnic-current') return false
     const saved = localStorage.getItem('mosnic_theme')
     if (saved) return saved === 'dark'
     return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false
   })
   useEffect(() => {
+    const named = document.documentElement.dataset.theme
+    if (named && named !== 'mosnic-current') return
     document.documentElement.classList.toggle('dark', dark)
     localStorage.setItem('mosnic_theme', dark ? 'dark' : 'light')
   }, [dark])
-  return { dark, toggle: () => setDark((d) => !d) }
+  return {
+    dark,
+    toggle: () => {
+      const named = document.documentElement.dataset.theme
+      if (named && named !== 'mosnic-current') {
+        // Return to the current theme, then flip light/dark.
+        applyTheme('mosnic-current')
+      }
+      setDark((d) => !d)
+    },
+  }
 }
 
 export default function Layout() {
@@ -275,9 +350,11 @@ export default function Layout() {
   // /auth/me is still loading, show the full nav rather than flashing
   // entries in and out (the route guards still enforce access). A group
   // is hidden entirely when all of its items are hidden.
-  // 1.14.0: entries with hideWhenOff also hide while their engine is
-  // toggled off (GET /engines, loaded once at login). While that
-  // fetch is pending (null), show them — same no-flash principle.
+  // 1.30.1 D1 — ONE nav rule for off engines: an off engine greys
+  // out, it never hides. isVisible() is permission-only; isDisabled()
+  // below decides the greyed-out state from GET /engines (loaded once
+  // at login) and GET /settings. While a fetch is pending (null), the
+  // item shows enabled — same no-flash principle.
   const [engineStates, setEngineStates] = useState<EngineInfo[] | null>(null)
   useEffect(() => {
     let alive = true
@@ -286,17 +363,43 @@ export default function Layout() {
       .catch(() => { if (alive) setEngineStates([]) })
     return () => { alive = false }
   }, [])
+  // 1.28.0: settings payload for disabledWhenSettingOff nav items
+  // (patch tracking greys out when patch_tracking_enabled is off;
+  // correlation when correlation_enabled is off). Loaded once at
+  // login, like the engine states; while pending (null) the items
+  // show enabled — same no-flash principle.
+  const [settings, setSettings] = useState<Record<string, string> | null>(null)
+  useEffect(() => {
+    let alive = true
+    api
+      .get<Record<string, string>>('/settings')
+      .then((s) => { if (alive) setSettings(s) })
+      .catch(() => { if (alive) setSettings({}) })
+    return () => { alive = false }
+  }, [])
   const isVisible = (i: (typeof NAV_ITEMS)[number]) => {
-    if (i.hideWhenOff && engineStates !== null) {
-      const row = engineStates.find((e) => e.slug === i.hideWhenOff)
-      if (row && !row.enabled) return false
-    }
+    // 1.30.1 D1: permission only — an off engine stays visible (greyed
+    // out via isDisabled below); it is never hidden for being off.
     return !meLoaded || hasPermission(i.perm) || (i.adminOnly === true && isAdmin)
+  }
+  // 1.30.1 D1: the single off-engine rule. An item is disabled when
+  // its engine toggle is off (GET /engines) or its settings kill-switch
+  // reads 'false' (GET /settings). A disabled item still navigates —
+  // its page shows the disabled banner with the way to turn it on.
+  const isDisabled = (i: (typeof NAV_ITEMS)[number]) => {
+    if (i.disabledWhenOff && engineStates !== null) {
+      const row = engineStates.find((e) => e.slug === i.disabledWhenOff)
+      if (row && !row.enabled) return true
+    }
+    if (i.disabledWhenSettingOff && settings !== null) {
+      if (String(settings[i.disabledWhenSettingOff]) === 'false') return true
+    }
+    return false
   }
   const dashboardItem = NAV_ITEMS.find((i) => i.to === '/')!
   const visibleGroups = NAV_GROUPS.map((g) => ({ ...g, items: g.items.filter(isVisible) })).filter((g) => g.items.length > 0)
-  // Top-level items that belong to no group (currently just "My
-  // settings"): rendered right after the Dashboard, before the
+  // Top-level items that belong to no group (currently "My settings"
+  // and "Help index"): rendered right after the Dashboard, before the
   // groups, so a page is never orphaned by being left out of every
   // group definition.
   const groupedPaths = new Set(NAV_GROUPS.flatMap((g) => g.items.map((i) => i.to)))
@@ -309,7 +412,12 @@ export default function Layout() {
   function renderNavItem(item: (typeof NAV_ITEMS)[number], indented: boolean, collapsed: boolean) {
     // 1.17.3: an engine's one-line desc rides in the collapsed
     // tooltip so the item stays identifiable with icons only.
+    // 1.30.1 D1: an off engine renders greyed out with an "Off" badge
+    // (opacity-50 + aria-disabled) but still navigates — its page
+    // shows the disabled banner with the way to turn it on.
+    const off = isDisabled(item)
     const fullLabel = item.desc ? `${item.label} — ${item.desc}` : item.label
+    const offLabel = off ? `${fullLabel} (off — enable in Settings)` : fullLabel
     if (collapsed) {
       // Icons only: the label survives as a hover tooltip (title) and
       // as the accessible name (aria-label), so the item stays
@@ -321,10 +429,11 @@ export default function Layout() {
           to={item.to}
           end={item.to === '/'}
           onClick={() => setMobileOpen(false)}
-          title={fullLabel}
-          aria-label={fullLabel}
+          title={offLabel}
+          aria-label={offLabel}
+          aria-disabled={off || undefined}
           className={({ isActive }) =>
-            `flex items-center justify-center rounded-lg p-2 transition-colors ${
+            `flex items-center justify-center rounded-lg p-2 transition-colors ${off ? 'opacity-50' : ''} ${
               isActive
                 ? 'bg-teal-600/15 text-teal-700 dark:bg-teal-500/15 dark:text-teal-300'
                 : 'text-slate-600 hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white'
@@ -341,8 +450,9 @@ export default function Layout() {
         to={item.to}
         end={item.to === '/'}
         onClick={() => setMobileOpen(false)}
+        aria-disabled={off || undefined}
         className={({ isActive }) =>
-          `flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${indented ? 'ml-4' : ''} ${
+          `flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${indented ? 'ml-4' : ''} ${off ? 'opacity-50' : ''} ${
             isActive
               ? 'bg-teal-600/15 text-teal-700 dark:bg-teal-500/15 dark:text-teal-300'
               : 'text-slate-600 hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white'
@@ -356,6 +466,11 @@ export default function Layout() {
             <span className="block truncate text-xs font-normal text-slate-500 dark:text-slate-400">{item.desc}</span>
           )}
         </span>
+        {off && (
+          <span className="ml-auto shrink-0 rounded-full bg-slate-200 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:bg-slate-700 dark:text-slate-400">
+            Off
+          </span>
+        )}
       </NavLink>
     )
   }
@@ -576,7 +691,9 @@ export default function Layout() {
           </button>
         </header>
         <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6">
-          <Outlet />
+          <HelpGuideProvider>
+            <Outlet />
+          </HelpGuideProvider>
         </main>
       </div>
     </div>
