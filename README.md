@@ -20,7 +20,7 @@ pretending otherwise.
 > MosNIC is a defensive tool for your own infrastructure. See
 > [Security](#security) and [docs/SECURITY.md](docs/SECURITY.md).
 
-> Current version: **1.30.9**.
+> Current version: **1.30.10**.
 
 ## What's new — update since 1.17.17
 
@@ -119,6 +119,12 @@ The headline changes, in the order they arrived:
   superadmin-only process-metrics endpoint reports the backend's
   memory shape. Large feeds and busy receivers no longer need a
   bigger memory cap to stay up.
+- **Diagnostics fix (1.30.10)** — process-metrics now estimates
+  the threat-feed cache size structurally instead of traversing
+  roughly 130,000 records on every call, so checking backend
+  memory no longer inflates the process being measured. Snapshot
+  and release artefacts are also excluded from Docker build
+  contexts.
 
 Everything from 1.17.17 and earlier — inventory, vulnerability
 scanning, posture scoring, reports, roles, scheduled scans and

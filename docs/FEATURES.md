@@ -1,6 +1,6 @@
 # MosNIC — Features beyond scanning
 
-MosNIC 1.30.9 is more than a scanner. This page covers the
+MosNIC 1.30.10 is more than a scanner. This page covers the
 ingest and monitoring features that need a sender or exporter
 pointed at MosNIC, plus the in-app help. For Deep Discovery
 (SNMP/WMI/SSH/neighbours/firewall discovery) see

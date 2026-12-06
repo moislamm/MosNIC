@@ -1,7 +1,7 @@
 # MosNIC — Deployment Guide
 
 How to install, run, back up and upgrade MosNIC (version
-1.30.9) with Docker Compose. Ubuntu 24.04 is the tested
+1.30.10) with Docker Compose. Ubuntu 24.04 is the tested
 platform.
 
 Once installed, the web UI is at **http://<host>:8080/** (and

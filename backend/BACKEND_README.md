@@ -1,7 +1,7 @@
 # MosNIC Backend
 
 FastAPI + SQLAlchemy 2.x + Celery + Redis. Python 3.12.
-MosNIC version 1.30.9; Alembic head is revision `0047`.
+MosNIC version 1.30.10; Alembic head is revision `0047`.
 
 The API surface is documented in
 [../docs/API.md](../docs/API.md), and the live OpenAPI schema

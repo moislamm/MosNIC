@@ -17,7 +17,7 @@ class Settings(BaseSettings):
     # scripts/make-bundle.sh greps the version out of this file.
     # The VERSION file at the repo root is the authority — keep this
     # default in sync with it (backend/app/version.py reads it).
-    APP_VERSION: str = "1.30.9"
+    APP_VERSION: str = "1.30.10"
     DEBUG: bool = False
 
     DATABASE_URL: str = "postgresql+psycopg2://nnic:nnic@localhost:5432/nnic"

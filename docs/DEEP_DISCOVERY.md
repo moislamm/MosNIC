@@ -1,4 +1,4 @@
-# Deep Discovery — operator guide (MosNIC 1.30.9)
+# Deep Discovery — operator guide (MosNIC 1.30.10)
 
 Deep Discovery finds what is really on the network — switches, routers, access points, printers,
 Windows hosts, firewalls — and cross-checks every engine's evidence into one device record.

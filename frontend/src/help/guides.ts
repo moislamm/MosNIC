@@ -70,7 +70,7 @@ export const GUIDE_SECTION_HEADINGS = [
 const UPDATED = '6 December 2026'
 
 function appVersionLine(): string {
-  return `Guide covers MosNIC 1.30.9 · Updated ${UPDATED}`
+  return `Guide covers MosNIC 1.30.10 · Updated ${UPDATED}`
 }
 
 /** Build an engine guide: section 1 is the config description,

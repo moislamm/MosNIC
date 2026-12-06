@@ -68,7 +68,7 @@ describe('guide shape', () => {
   it('non-engine guides carry the app version line', () => {
     for (const g of GUIDES) {
       if (g.id in ENGINE_CONFIGS) continue
-      expect(g.versionLine).toContain('Guide covers MosNIC 1.30.9')
+      expect(g.versionLine).toContain('Guide covers MosNIC 1.30.10')
     }
   })
 })

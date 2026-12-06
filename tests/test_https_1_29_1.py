@@ -121,15 +121,15 @@ def test_upgrade_script_root_cause_fix():
     assert 'health through nginx: ok' in rollback
 
 
-def test_version_is_1_30_9_and_migration_0047():
+def test_version_is_1_30_10_and_migration_0047():
     from backend.app.version import get_app_version
 
-    assert _read("VERSION").strip() == "1.30.9"
-    assert get_app_version() == "1.30.9"
+    assert _read("VERSION").strip() == "1.30.10"
+    assert get_app_version() == "1.30.10"
     migrations = sorted(p.name for p in (ROOT / "backend/alembic/versions").glob("*.py"))
     assert migrations, "no migration files found"
     assert migrations[-1].startswith("0047_"), f"newest migration is {migrations[-1]}, want 0047"
-    assert re.search(r'APP_VERSION: str = "1\.30\.9"', _read("backend/app/config.py"))
+    assert re.search(r'APP_VERSION: str = "1\.30\.10"', _read("backend/app/config.py"))
 
 
 def test_reports_grid_items_can_shrink():

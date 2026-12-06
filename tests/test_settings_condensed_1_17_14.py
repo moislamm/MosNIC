@@ -172,14 +172,17 @@ def test_rbac_catalogue_210_after_config_drift():
     migration and no RBAC change (backend memory fix: compact IOC
     cache, chunked aggregators, Celery-dispatched manual
     aggregates, streaming import, superadmin diagnostics endpoint;
-    RBAC stays at 212 grantable). The
+    RBAC stays at 212 grantable). 1.30.10 adds no migration and
+    no RBAC change (diagnostics fix: /process-metrics no longer
+    traverses the 130k IOC store on every call — structural size
+    estimate instead; RBAC stays at 212 grantable). The
     version pin tracks
-    the CURRENT version (1.30.9 now) — the file name keeps the
+    the CURRENT version (1.30.10 now) — the file name keeps the
     build that introduced the feature."""
     from backend.app.permissions import ALL_PERMISSIONS
     from backend.app.version import get_app_version
 
-    assert get_app_version() == "1.30.9"
+    assert get_app_version() == "1.30.10"
     assert len(ALL_PERMISSIONS) == 212
     assert "inventory.customise" in ALL_PERMISSIONS
     assert "patch.view" in ALL_PERMISSIONS
@@ -190,9 +193,9 @@ def test_rbac_catalogue_210_after_config_drift():
 def test_version_is_current():
     from backend.app.version import get_app_version
 
-    assert get_app_version() == "1.30.9"
+    assert get_app_version() == "1.30.10"
     version_file = ROOT / "VERSION"
-    assert version_file.read_text(encoding="utf-8").strip() == "1.30.9"
+    assert version_file.read_text(encoding="utf-8").strip() == "1.30.10"
 
 
 # ----------------------------------------------------------------------

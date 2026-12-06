@@ -492,15 +492,73 @@ def _deep_size(obj, _seen=None) -> int:
     return size
 
 
+def _records_size(records) -> int:
+    """Structural size of the compact `records` dict — no traversal
+    of the 130k entries' object graph (1.30.10 fix for the
+    /process-metrics inflation: the old _deep_size walk built a
+    ~1M-entry id-set on every call and pushed the backend's HWM up
+    ~90 MiB per call).
+
+    The compact store shape is fixed: `records` is a dict
+    `str indicator value -> 9-tuple of small ints`. So the size is:
+      * sys.getsizeof(records) — the dict object itself (its table).
+      * each key string, counted once (keys are distinct objects).
+      * each 9-tuple, counted once (distinct objects).
+      * tuple elements (ints): CPython interns ints in [-5, 256] as
+        singletons, so each DISTINCT value in that range is counted
+        once; ints outside it (date ordinals ~739k) are fresh objects
+        per occurrence, so they are counted per occurrence. This
+        mirrors exactly what _deep_size's seen-set counted, without
+        building the set.
+    The only deliberate divergence from the old figure: key strings
+    shared between `records` and `cidr_index` are counted twice
+    (~53 KB on the live cache) — negligible, and the small-attribute
+    walk in cache_stats() still uses _deep_size with its own shared
+    seen set.
+
+    Any shape other than a dict of tuples-of-ints falls back to
+    _deep_size (defensive — _compact_from_dict always builds the
+    compact shape, so this path should never fire in production)."""
+    if not isinstance(records, dict):
+        return _deep_size(records)
+    total = sys.getsizeof(records)
+    small_ints: set = set()
+    for key, rec in records.items():
+        total += sys.getsizeof(key)
+        if not isinstance(rec, tuple):
+            return _deep_size(records)
+        total += sys.getsizeof(rec)
+        for value in rec:
+            if not isinstance(value, int):
+                return _deep_size(records)
+            if -5 <= value <= 256:
+                small_ints.add(value)
+            else:
+                total += sys.getsizeof(value)
+    for value in small_ints:
+        total += sys.getsizeof(value)
+    return total
+
+
 def cache_stats(cache=None) -> dict:
     """Size / shape of the live compact store (for the superadmin
-    diagnostics endpoint). The estimate is a full traversal of the
-    store (~50-100 ms at 130k records) — a diagnostic cost, never
-    on a hot path."""
+    diagnostics endpoint). 1.30.10: the estimate is structural —
+    _records_size counts the 130k-record dict from its fixed shape
+    (dict table + key strings + 9-tuples + ints, small ints once,
+    date ordinals per occurrence) with no object-graph traversal
+    and no id-set, so calling it is ~free. The 1.30.9 traversal
+    built a ~1M-entry seen-set per call and pushed the backend's
+    high-water mark up ~90 MiB per call — the old docstring's claim
+    ("a diagnostic cost, never on a hot path") was wrong: the
+    endpoint IS the diagnostic path, and every call inflated the
+    process it measured. Only the small attributes (cidr_index,
+    pools, feeds, warning_lists) still go through _deep_size, with
+    one shared seen set; their combined size is tiny."""
     store = _coerce_store(load_cache() if cache is None else cache)
     seen: set = set()
     total = sys.getsizeof(store)
-    for attr in ("records", "cidr_index", "feed_counts",
+    total += _records_size(store.records)
+    for attr in ("cidr_index", "feed_counts",
                  "family_pool", "campaign_pool", "event_pool",
                  "feeds", "warning_lists"):
         total += _deep_size(getattr(store, attr), seen)
