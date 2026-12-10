@@ -4,6 +4,7 @@ import type { DockerContainer, DockerStatsResponse, HealthStatus, ServiceHealthV
 import { Badge, Button, Card, CardHeader, EmptyState, ErrorBox, Skeleton, formatDuration, statusColor } from '../components/ui'
 import { PageHeader } from '../components/Layout'
 import { HelpGuideLink } from '../components/HelpGuide'
+import { usePoll } from '../components/usePoll'
 
 /** Normalise any service health value to a display label.
  *  Backend may return strings ('up'/'down') or objects ({ok: true},
@@ -64,7 +65,7 @@ export default function SystemHealth() {
 
   const load = useCallback(() => {
     setLoading(true)
-    api
+    return api
       .get<HealthStatus>('/system/health')
       .then(setHealth)
       .catch((e) => setError(getErrorMessage(e)))
@@ -72,7 +73,7 @@ export default function SystemHealth() {
   }, [])
 
   const loadDocker = useCallback(() => {
-    getDockerStats()
+    return getDockerStats()
       .then((d) => {
         setDocker(d)
         setDockerError('')
@@ -81,14 +82,10 @@ export default function SystemHealth() {
   }, [])
 
   useEffect(() => {
-    load()
-    loadDocker()
-    const t = setInterval(() => {
-      load()
-      loadDocker()
-    }, 15000)
-    return () => clearInterval(t)
+    void load()
+    void loadDocker()
   }, [load, loadDocker])
+  usePoll(() => Promise.all([load(), loadDocker()]), 15000)
 
   if (loading) {
     return (

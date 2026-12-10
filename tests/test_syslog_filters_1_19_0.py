@@ -243,7 +243,7 @@ def test_q_does_not_search_raw_lines(client, auth_headers, db):
 
 def test_src_ip_contains_is_substring(client, auth_headers, db):
     seed = _seed(db)
-    rows = _list(client, auth_headers, "?src_ip_contains=192.168.1.")
+    rows = _list(client, auth_headers, "?src_ip_contains=192.168.1")
     assert _ids(rows) == {seed["ids"]["A"], seed["ids"]["D"]}
     rows = _list(client, auth_headers, "?src_ip_contains=1.5")
     assert _ids(rows) == {seed["ids"]["A"]}

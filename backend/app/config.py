@@ -17,7 +17,7 @@ class Settings(BaseSettings):
     # scripts/make-bundle.sh greps the version out of this file.
     # The VERSION file at the repo root is the authority — keep this
     # default in sync with it (backend/app/version.py reads it).
-    APP_VERSION: str = "1.30.10"
+    APP_VERSION: str = "1.38.0"
     DEBUG: bool = False
 
     DATABASE_URL: str = "postgresql+psycopg2://nnic:nnic@localhost:5432/nnic"
@@ -92,6 +92,28 @@ class Settings(BaseSettings):
     RADIUS_TIMEOUT: int = 5
     RADIUS_RETRIES: int = 2
     RADIUS_ROLE_MAP: str = "{}"
+
+    # TACACS+ authentication (backend/app/services/tacacs.py) and
+    # Entra ID SSO (backend/app/services/entra.py): env fallbacks,
+    # settings-table rows override. ENTRA_AUTHORITY_BASE_URL is an
+    # env-only override (fake-IdP harness); it is not a setting.
+    TACACS_ENABLED: bool = False
+    TACACS_HOST: str = ""
+    TACACS_PORT: int = 49
+    TACACS_SECRET: str = ""
+    TACACS_AUTH_TYPE: str = "pap"
+    TACACS_TIMEOUT: int = 5
+    TACACS_RETRIES: int = 2
+    TACACS_ROLE_MAP: str = "{}"
+    TACACS_ROLE_ATTR: str = "mosnic-role"
+    TACACS_PRIV_MAP: str = "{}"
+    ENTRA_ENABLED: bool = False
+    ENTRA_TENANT_ID: str = ""
+    ENTRA_CLIENT_ID: str = ""
+    ENTRA_CLIENT_SECRET: str = ""
+    ENTRA_PUBLIC_BASE_URL: str = "https://192.168.1.23:8443"
+    ENTRA_ROLE_MAP: str = "{}"
+    ENTRA_AUTHORITY_BASE_URL: str = ""
 
     @field_validator("DATABASE_URL", mode="before")
     @classmethod

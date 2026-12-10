@@ -78,6 +78,36 @@ async def lifespan(app: FastAPI):
             logger.exception("legacy credential backfill at startup failed")
     finally:
         db.close()
+    # 1.30.14 geo location data: auto-download the DB-IP Lite files
+    # when they are missing (fresh install / first upgrade). Best
+    # effort only — enqueueing must never block or fail startup, and
+    # the helper itself skips under pytest / MOSNIC_GEO_AUTODOWNLOAD=0
+    # and when the files are already present or a download is running.
+    try:
+        from .services.geo import ensure_geo_databases_async
+        if ensure_geo_databases_async(trigger="startup"):
+            logger.info("Geo location data missing — download queued")
+    except Exception:
+        logger.exception("geo auto-download enqueue at startup failed")
+    # 1.30.19: pre-warm the IOC store in a background thread. The
+    # first wide-range topology-map load otherwise parses the
+    # ~130k-indicator cache inline (~10 s CPU), starving the
+    # health check until the watchdog restarts the backend
+    # (seen live 2026-12-07). Best effort, never blocks startup.
+    try:
+        import os
+        import threading
+        if "PYTEST_CURRENT_TEST" not in os.environ:
+            def _warm_ioc():
+                try:
+                    from .services.ioc import load_cache
+                    load_cache()
+                except Exception:
+                    logger.exception("IOC cache pre-warm failed")
+            threading.Thread(target=_warm_ioc, daemon=True,
+                             name="ioc-prewarm").start()
+    except Exception:
+        logger.exception("IOC pre-warm enqueue at startup failed")
     yield
 
 
@@ -119,8 +149,8 @@ async def _rate_limit_handler(request: Request, exc: RateLimitExceeded):
 
 
 from .api.v1 import (  # noqa: E402
-    amass, api_keys, arp_sources, auth, banner, branding, classification, config_drift, dashboard, dashboard_widgets, devices, engine_credentials, engines, exposure, ffuf, findings, firewall, firewall_detail, flow, gobuster, harvester, health, intel, inventory_columns, inventory_views, ioc, logs, masscan, massdns, my_settings, neighbours, neighbour_capture, netbox, nikto, notifications, patch, ports, posture,
-    profile, profiles, prowler, reports, roles, scheduled_reports, schedules, scans, search, seed_discovery, settings as settings_router, setup, snmp, ssh, subfinder, sweep, syslog, syslog_ingest, system,
+    amass, api_keys, arp_sources, auth, banner, bloodhound, branding, classification, config_drift, dashboard, dashboard_widgets, devices, engine_credentials, engines, exposure, ffuf, findings, firewall, firewall_detail, flow, gobuster, harvester, health, intel, inventory_columns, inventory_views, ioc, logs, masscan, massdns, master_scans, my_settings, neighbours, neighbour_capture, netbox, netbox_writeback, netexec, nikto, notifications, patch, ports, posture,
+    profile, profiles, prowler, radius_server, reports, roles, scheduled_reports, schedules, scans, search, seed_discovery, settings as settings_router, setup, snmp, ssh, subfinder, sweep, syslog, syslog_ingest, system, tacacs_server, traceroute,
     target_presets, timeline, topology, traffic, upgrades, users, vuln_updates, watchlist, webhooks, whatweb, wmi, zeroconf, zmap,
 )
 from .api.v1 import correlation as correlation_router  # noqa: E402
@@ -164,6 +194,7 @@ app.include_router(vuln_updates.router, prefix="/api/v1", tags=["vuln_updates"])
 app.include_router(patch.router, prefix="/api/v1", tags=["patch"])
 app.include_router(notifications.router, prefix="/api/v1", tags=["notifications"])
 app.include_router(netbox.router, prefix="/api/v1", tags=["netbox"])
+app.include_router(netbox_writeback.router, prefix="/api/v1", tags=["netbox"])
 app.include_router(my_settings.router, prefix="/api/v1", tags=["my_settings"])
 app.include_router(timeline.router, prefix="/api/v1", tags=["timeline"])
 # 1.10.0 engines: seven table-engines + two scan-table engines.
@@ -186,6 +217,16 @@ app.include_router(neighbours.router, prefix="/api/v1", tags=["neighbours"])
 app.include_router(wmi.router, prefix="/api/v1", tags=["wmi"])
 # 1.28.0 authenticated deep scan: the SSH collector (generic factory).
 app.include_router(ssh.router, prefix="/api/v1", tags=["ssh"])
+# 1.32.0 NetExec (generic factory, tier-gated).
+app.include_router(netexec.router, prefix="/api/v1", tags=["netexec"])
+# 1.33.0 BloodHound CE (generic factory + domains CRUD).
+app.include_router(bloodhound.router, prefix="/api/v1", tags=["bloodhound"])
+app.include_router(traceroute.router, prefix="/api/v1", tags=["traceroute"])
+# RADIUS server (managed FreeRADIUS, 1.37.0): default
+# OFF, no ports published until explicitly enabled via compose profile.
+app.include_router(radius_server.router, prefix="/api/v1", tags=["radius-server"])
+# TACACS+ server (managed tac_plus-ng, placeholder): default OFF.
+app.include_router(tacacs_server.router, prefix="/api/v1", tags=["tacacs-server"])
 app.include_router(sweep.router, prefix="/api/v1", tags=["sweep"])
 app.include_router(zeroconf.router, prefix="/api/v1", tags=["zeroconf"])
 app.include_router(banner.router, prefix="/api/v1", tags=["banner"])
@@ -198,6 +239,8 @@ app.include_router(correlation_router.router, prefix="/api/v1", tags=["correlati
 app.include_router(neighbour_capture.router, prefix="/api/v1", tags=["neighbours"])
 app.include_router(masscan.router, prefix="/api/v1", tags=["masscan"])
 app.include_router(zmap.router, prefix="/api/v1", tags=["zmap"])
+# 1.30.11 Master Scan (brief §3/§6/§8): the orchestrated multi-engine run.
+app.include_router(master_scans.router, prefix="/api/v1", tags=["master-scans"])
 # 1.10.7 ARP sync.
 app.include_router(arp_sources.router, prefix="/api/v1", tags=["arp-sources"])
 # 1.29.0 Config drift.
@@ -216,5 +259,5 @@ def root():
 
 
 @app.get("/health")
-def health_root():
+async def health_root():
     return {"status": "ok"}

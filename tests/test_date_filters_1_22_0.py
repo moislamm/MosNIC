@@ -536,7 +536,7 @@ def test_findings_owner_scope_composes_with_date(client, auth_headers):
 
 # --- RBAC count / migration pins (D7: no new key, no migration) --------
 
-def test_rbac_key_count_210(client, auth_headers):
+def test_rbac_key_count_219(client, auth_headers):
     r = client.get("/api/v1/roles/permissions", headers=auth_headers)
     assert r.status_code == 200, r.text
-    assert len(r.json()["all_permissions"]) == 212
+    assert len(r.json()["all_permissions"]) == 263

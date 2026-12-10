@@ -85,6 +85,9 @@ BRANDING_ALL_SECTIONS = (
     # roll-up even though the code computes it. With these in the
     # allowlist, the template's executive list can include them.
     "config_drift_summary", "patch_summary", "flow_summary",
+    "netexec_summary", "bloodhound_summary", "traceroute_summary",
+    "netbox_writeback_summary", "radius_server_summary",
+    "tacacs_server_summary",
     # Report charts (1.17.16): chart sections are sections, so a
     # branded per-type default can include one without the branding
     # validation rejecting it.

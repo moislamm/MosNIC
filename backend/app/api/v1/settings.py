@@ -183,7 +183,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ...database import get_db
-from ...engines import ENGINE_SETTINGS
+from ...engines import ENGINE_SETTINGS, MASTER_SCAN_SETTINGS
 from ...models import Role, Setting, User
 from ...permissions import (
     BASE_ROLES, LEGACY_ROLE_MAP, canonical_role_name, require_permission,
@@ -195,9 +195,16 @@ from ...services.mail import PROVIDERS as SMTP_PROVIDERS
 from ...services.mail import load_smtp_config
 from ...services.netbox import MASKED_SECRET as NETBOX_MASKED_SECRET
 from ...services.netbox import load_netbox_config
+from ...services.netbox_writeback import WRITEBACK_DEFAULTS, validate_writeback_value
+from ...ratelimit import limiter
+from ...services.entra import EntraError, discovery, jwks, load_entra_config
 from ...services.radius import (
     MASKED_SECRET, authenticate_radius, load_radius_config,
 )
+from ...services.radius import resolve_role as resolve_radius_role
+from ...services.secrets import encrypt_secret, looks_like_fernet_token
+from ...services.tacacs import authenticate_tacacs, load_tacacs_config
+from ...services.tacacs import resolve_role as resolve_tacacs_role
 
 router = APIRouter()
 
@@ -255,6 +262,26 @@ DEFAULT_SETTINGS = {
     "radius_timeout": "5",
     "radius_retries": "2",
     "radius_role_map": "{}",
+    # Unified authentication (1.36.0): password method order (local
+    # always last, cannot be removed), TACACS+ and Entra SSO — all
+    # OFF by default. Secrets are Fernet-encrypted at rest.
+    "auth_method_order": '["radius", "tacacs", "local"]',
+    "tacacs_enabled": "false",
+    "tacacs_host": "",
+    "tacacs_port": "49",
+    "tacacs_secret": "",
+    "tacacs_auth_type": "pap",
+    "tacacs_timeout": "5",
+    "tacacs_retries": "2",
+    "tacacs_role_map": "{}",
+    "tacacs_role_attr": "mosnic-role",
+    "tacacs_priv_map": "{}",
+    "entra_enabled": "false",
+    "entra_tenant_id": "",
+    "entra_client_id": "",
+    "entra_client_secret": "",
+    "entra_public_base_url": "https://mosnic.local:8443",
+    "entra_role_map": "{}",
     # TOTP two-factor (WS-E): roles that must have TOTP enabled, as a
     # JSON list of role names, e.g. '["superadmin"]'. Default [] — nobody is
     # forced into TOTP; setup is opt-in. Enforced at login (see
@@ -282,6 +309,9 @@ DEFAULT_SETTINGS = {
     # global, not per-user, because it is an off-switch for the
     # feature, not a connection setting.
     "netbox_lookup_enabled": "true",
+    # NetBox write-back (1.35.0): separately gated, OFF by default,
+    # review mode, separate write token (masked, never returned).
+    **WRITEBACK_DEFAULTS,
     # Patch tracking (1.28.0 authenticated deep scan, registered
     # 1.28.1 — Bug 2: the readers in services/patch.py defaulted to
     # "true" but the keys were never in this registry, so every
@@ -309,6 +339,27 @@ DEFAULT_SETTINGS = {
     "config_drift_hour": "3",
     "config_drift_minute": "30",
     "config_drift_retention_days": "90",
+    # BloodHound CE (1.33.0, brief §2.9): off by default, dc_only
+    # scope, schedule off, Neo4j heap 512m. Also in
+    # engines.ENGINE_SETTINGS["bloodhound"] — listed literally too
+    # (the 1.28.0 Bug 2 lesson, same as config drift above).
+    "bloodhound_enabled": "false",
+    "bloodhound_default_scope": "dc_only",
+    "bloodhound_schedule": "off",
+    "bloodhound_neo4j_heap": "512m",
+    "bloodhound_timeout_seconds": "0",
+    "bloodhound_collect_throttle_ms": "0",
+    # Traceroute 1.34.0 literal defaults (also ENGINE_SETTINGS).
+    "traceroute_enabled": "false",
+    "traceroute_public_enabled": "false",
+    "traceroute_default_probe_type": "https",
+    "traceroute_default_max_hops": "30",
+    "traceroute_default_probes_per_hop": "10",
+    "traceroute_default_timeout_seconds": "2",
+    "traceroute_default_interval_ms": "50",
+    "traceroute_default_packet_size": "64",
+    "traceroute_paris_mode": "true",
+    "traceroute_reverse_dns": "true",
     # Syslog / SIEM streaming (1.12.0): global off-switch (default
     # off — nothing is sent until the user turns it on), the hostname
     # the SIEM sees, an optional IANA PEN for RFC 5424 structured
@@ -397,6 +448,10 @@ DEFAULT_SETTINGS = {
     "ioc_blocklist_token": "",
     "abusech_auth_key": "",
     "cve_watch_list": "",
+    # CVE watch severity floor (1.30.13): alerts only — below-floor
+    # CVEs are still cached and shown in the feed. Default "none"
+    # alerts on everything, as before. Independent of ioc_enabled.
+    "cve_watch_min_severity": "none",
     # 1.10.0 engines (backend/app/engines.py ENGINE_SETTINGS): one
     # toggle per engine, default OFF, plus each engine's defaults.
     # NO cap settings anywhere (user instruction): masscan_default_rate
@@ -405,6 +460,10 @@ DEFAULT_SETTINGS = {
     # are 0 (no limit) by default, with no upper bound when set.
     # snmp_communities is a masked secret (never returned by GET).
     **{k: v for spec in ENGINE_SETTINGS.values() for k, v in spec.items()},
+    # 1.30.11 Master Scan (backend/app/engines.py MASTER_SCAN_SETTINGS):
+    # the toggle + defaults. Merged beside ENGINE_SETTINGS (Master
+    # Scan is not an engine slug, so it has no ENGINE_SETTINGS entry).
+    **dict(MASTER_SCAN_SETTINGS),
 }
 
 
@@ -916,6 +975,131 @@ def _validate(key: str, value, db: Session | None = None,
 
         canonical = {str(k): _canon(str(v)) for k, v in mapping.items()}
         return json.dumps(canonical, sort_keys=True)
+    if key == "auth_method_order":
+        if isinstance(value, (list, tuple)):
+            order = [str(m) for m in value]
+        elif isinstance(value, str):
+            try:
+                parsed = json.loads(value) if value.strip() else []
+            except ValueError:
+                raise HTTPException(status_code=400, detail="auth_method_order must be a JSON list")
+            if not isinstance(parsed, list):
+                raise HTTPException(status_code=400, detail="auth_method_order must be a JSON list")
+            order = [str(m) for m in parsed]
+        else:
+            raise HTTPException(status_code=400, detail="auth_method_order must be a JSON list")
+        if (not order or "local" not in order or order[-1] != "local"
+                or len(set(order)) != len(order)
+                or set(order) - {"radius", "tacacs", "local"}):
+            raise HTTPException(
+                status_code=400,
+                detail="auth_method_order must list radius/tacacs in order with "
+                       "local last (local cannot be removed)")
+        return json.dumps(order)
+    if key in ("tacacs_enabled", "entra_enabled"):
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if str(value).lower() in ("true", "false"):
+            return str(value).lower()
+        raise HTTPException(status_code=400, detail=f"{key} must be true or false")
+    if key == "tacacs_host":
+        host = str(value or "").strip()
+        if len(host) > 253:
+            raise HTTPException(status_code=400, detail="tacacs_host is too long")
+        return host
+    if key == "tacacs_port":
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="tacacs_port must be an integer")
+        if not 1 <= n <= 65535:
+            raise HTTPException(status_code=400, detail="tacacs_port must be between 1 and 65535")
+        return str(n)
+    if key in ("tacacs_secret", "entra_client_secret"):
+        return str(value or "")
+    if key == "tacacs_auth_type":
+        v = str(value or "").strip().lower()
+        if v not in ("pap", "ascii"):
+            raise HTTPException(status_code=400,
+                                detail="tacacs_auth_type must be pap or ascii (CHAP is not implemented)")
+        return v
+    if key == "tacacs_timeout":
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="tacacs_timeout must be an integer")
+        if not 1 <= n <= 120:
+            raise HTTPException(status_code=400, detail="tacacs_timeout must be between 1 and 120")
+        return str(n)
+    if key == "tacacs_retries":
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="tacacs_retries must be an integer")
+        if not 1 <= n <= 10:
+            raise HTTPException(status_code=400, detail="tacacs_retries must be between 1 and 10")
+        return str(n)
+    if key == "tacacs_role_attr":
+        v = str(value or "").strip()
+        if not v or len(v) > 64:
+            raise HTTPException(status_code=400, detail="tacacs_role_attr must be 1-64 characters")
+        return v
+    if key in ("tacacs_role_map", "entra_role_map", "tacacs_priv_map"):
+        if isinstance(value, dict):
+            mapping = value
+        elif isinstance(value, str):
+            try:
+                mapping = json.loads(value) if value.strip() else {}
+            except ValueError:
+                raise HTTPException(status_code=400, detail=f"{key} must be a JSON object")
+        else:
+            raise HTTPException(status_code=400, detail=f"{key} must be a JSON object")
+        if not isinstance(mapping, dict):
+            raise HTTPException(status_code=400, detail=f"{key} must be a JSON object")
+        valid_roles = set(BASE_ROLES) | set(LEGACY_ROLE_MAP)
+        if db is not None:
+            valid_roles |= {r.name for r in db.query(Role).all()}
+        for group, role in mapping.items():
+            if key == "tacacs_priv_map":
+                try:
+                    priv = int(group)
+                except (TypeError, ValueError):
+                    raise HTTPException(status_code=400,
+                                        detail="tacacs_priv_map keys must be priv-lvl integers 0-15")
+                if not 0 <= priv <= 15:
+                    raise HTTPException(status_code=400,
+                                        detail="tacacs_priv_map keys must be priv-lvl integers 0-15")
+            elif not isinstance(group, str) or not group.strip():
+                raise HTTPException(status_code=400, detail=f"{key} keys must be non-empty")
+            if role not in valid_roles:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{key}: role {role!r} for {group!r} is not a valid role "
+                           f"({', '.join(sorted(valid_roles))})")
+        def _canon2(v: str) -> str:
+            c = canonical_role_name(v)
+            return c if c is not None else v
+        return json.dumps({str(k): _canon2(str(v)) for k, v in mapping.items()},
+                          sort_keys=True)
+    if key in ("entra_tenant_id", "entra_client_id"):
+        v = str(value or "").strip()
+        if v and not re.fullmatch(
+                r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", v):
+            raise HTTPException(status_code=400, detail=f"{key} must be a GUID")
+        return v
+    if key == "entra_public_base_url":
+        v = str(value or "").strip().rstrip("/")
+        if not (v.startswith("https://") and len(v) > 8) and not (
+                v.startswith("http://localhost")):
+            raise HTTPException(
+                status_code=400,
+                detail="entra_public_base_url must be https:// (Entra rejects "
+                       "http redirect URIs except localhost)")
+        if " " in v or "?" in v or "#" in v:
+            raise HTTPException(status_code=400,
+                                detail="entra_public_base_url must be a plain base URL")
+        return v
     if key == "totp_required_roles":
         if isinstance(value, (list, tuple)):
             roles = [str(r) for r in value]
@@ -942,6 +1126,11 @@ def _validate(key: str, value, db: Session | None = None,
                 detail=f"totp_required_roles: invalid role(s) {bad} (valid: {', '.join(sorted(valid_roles))})")
         canonical = sorted({canonical_role_name(r) for r in roles})
         return json.dumps(canonical, sort_keys=True)
+    if key in WRITEBACK_DEFAULTS:
+        try:
+            return validate_writeback_value(key, value)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
     if key == "netbox_url":
         url = str(value or "").strip().rstrip("/")
         if not url:
@@ -1060,6 +1249,15 @@ def _validate(key: str, value, db: Session | None = None,
             if len(term) > 255:
                 raise HTTPException(status_code=400, detail="cve_watch_list terms are at most 255 characters")
         return json.dumps(terms)
+    if key == "cve_watch_min_severity":
+        from backend.app.services.ioc import CVE_WATCH_MIN_SEVERITIES
+        v = str(value or "").strip().lower()
+        if v not in CVE_WATCH_MIN_SEVERITIES:
+            raise HTTPException(
+                status_code=400,
+                detail="cve_watch_min_severity must be one of: "
+                       + ", ".join(CVE_WATCH_MIN_SEVERITIES))
+        return v
     if key in BRANDING_DEFAULTS:
         # Report branding (A7): validated in services/branding.py.
         # branding_logo via PUT is rejected here — it is managed by
@@ -1076,6 +1274,67 @@ def _validate(key: str, value, db: Session | None = None,
             raise HTTPException(status_code=400, detail=str(e))
     # --- 1.10.0 engine settings (backend/app/engines.py) -------------
     if key.endswith("_enabled") and key[:-len("_enabled")] in ENGINE_SETTINGS:
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if str(value).lower() in ("true", "false"):
+            return str(value).lower()
+        raise HTTPException(status_code=400, detail=f"{key} must be true or false")
+    if key in ("traceroute_public_enabled", "traceroute_paris_mode", "traceroute_reverse_dns"):
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if str(value).lower() in ("true", "false"):
+            return str(value).lower()
+        raise HTTPException(status_code=400, detail=f"{key} must be true or false")
+    if key == "traceroute_default_probe_type":
+        v = str(value or "").strip().lower()
+        if v not in ("icmp", "udp", "tcp", "http", "https", "dns"):
+            raise HTTPException(status_code=400, detail="traceroute_default_probe must be icmp, udp, tcp, http, https or dns")
+        return v
+    if key in ("traceroute_default_max_hops", "traceroute_default_probes_per_hop", "traceroute_default_interval_ms", "traceroute_default_packet_size"):
+        bounds = {"traceroute_default_max_hops": (1, 64), "traceroute_default_probes_per_hop": (1, 200), "traceroute_default_interval_ms": (10, 5000), "traceroute_default_packet_size": (28, 512)}[key]
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"{key} must be an integer")
+        if not bounds[0] <= n <= bounds[1]:
+            raise HTTPException(status_code=400, detail=f"{key} must be between {bounds[0]} and {bounds[1]}")
+        return str(n)
+    if key == "traceroute_default_timeout_seconds":
+        try:
+            n = float(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="traceroute_default_timeout_seconds must be a number")
+        if not 0.2 <= n <= 5:
+            raise HTTPException(status_code=400, detail="traceroute_default_timeout_seconds must be between 0.2 and 5")
+        return str(n)
+    # --- 1.30.11 Master Scan settings ----------------------------------
+    if key == "masterscan_enabled":
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if str(value).lower() in ("true", "false"):
+            return str(value).lower()
+        raise HTTPException(status_code=400, detail=f"{key} must be true or false")
+    if key == "masterscan_default_mode":
+        if str(value).lower() not in ("sequential", "parallel", "smart"):
+            raise HTTPException(
+                status_code=400,
+                detail="masterscan_default_mode must be sequential, parallel or smart")
+        return str(value).lower()
+    if key == "masterscan_default_fast_scanner":
+        if str(value).lower() not in ("masscan", "zmap"):
+            raise HTTPException(
+                status_code=400,
+                detail="masterscan_default_fast_scanner must be masscan or zmap")
+        return str(value).lower()
+    if key in ("masterscan_max_parallel_stages", "masterscan_timeout_hours"):
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"{key} must be an integer")
+        if n < 1:
+            raise HTTPException(status_code=400, detail=f"{key} must be at least 1")
+        return str(n)
+    if key.startswith("masterscan_handoff_r"):
         if isinstance(value, bool):
             return "true" if value else "false"
         if str(value).lower() in ("true", "false"):
@@ -1422,14 +1681,37 @@ def _validate(key: str, value, db: Session | None = None,
                        f"winrm, dcim, psremoting — unknown: {', '.join(unknown)}")
         return ",".join(parts)
     if key == "firewall_vendor":
-        # OPNsense ONLY in v1 (brief §2.8) — anything else is rejected
-        # plainly rather than stored and silently ignored.
+        # 1.31.0 multi-vendor: global default vendor (per-device
+        # pick in firewall_vendor_by_device wins over this).
+        from scanner.firewall_vendors import VENDOR_SLUGS
         vendor = str(value or "").strip().lower()
-        if vendor != "opnsense":
+        if vendor not in VENDOR_SLUGS:
             raise HTTPException(
                 status_code=400,
-                detail="firewall_vendor must be opnsense (the only firewall in v1)")
+                detail=f"firewall_vendor must be one of: {', '.join(VENDOR_SLUGS)}")
         return vendor
+    if key == "firewall_vendor_by_device":
+        # 1.31.0: JSON map device-id-or-IP -> vendor slug (Mo picks
+        # the vendor per box; never auto-assigned).
+        import json as _json
+        from scanner.firewall_vendors import VENDOR_SLUGS
+        try:
+            parsed = _json.loads(str(value or "{}"))
+        except ValueError:
+            raise HTTPException(status_code=400,
+                                detail="firewall_vendor_by_device must be a JSON object")
+        if not isinstance(parsed, dict):
+            raise HTTPException(status_code=400,
+                                detail="firewall_vendor_by_device must be a JSON object")
+        cleaned = {}
+        for ref, vendor in parsed.items():
+            vendor = str(vendor or "").strip().lower()
+            if vendor not in VENDOR_SLUGS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"firewall vendor for {ref!r} must be one of: {', '.join(VENDOR_SLUGS)}")
+            cleaned[str(ref).strip()] = vendor
+        return _json.dumps(cleaned, sort_keys=True)
     if key == "firewall_collection":
         allowed = {"api", "snmp", "ssh"}
         raw = str(value or "").strip().lower()
@@ -1441,6 +1723,66 @@ def _validate(key: str, value, db: Session | None = None,
                 detail="firewall_collection must be a comma-separated list of "
                        f"api, snmp, ssh — unknown: {', '.join(unknown)}")
         return ",".join(parts)
+    # --- 1.32.0 NetExec (brief §2.9) -----------------------------------
+    if key == "netexec_default_tier":
+        if str(value).strip().lower() not in ("check", "prove", "full"):
+            raise HTTPException(
+                status_code=400,
+                detail="netexec_default_tier must be check, prove or full")
+        return str(value).strip().lower()
+    if key in ("netexec_default_threads", "netexec_timeout_seconds",
+               "netexec_spray_gfail_limit", "netexec_spray_ufail_limit",
+               "netexec_spray_fail_limit", "netexec_spray_jitter_seconds"):
+        # Integers, 0 allowed (threads 0 = the tool's own default,
+        # timeout 0 = no timeout). No upper bound (user instruction
+        # — spray limits are defaults, not caps; brief §3.5).
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"{key} must be an integer")
+        if n < 0:
+            raise HTTPException(status_code=400, detail=f"{key} must be 0 or more")
+        return str(n)
+    if key == "netexec_wordlist":
+        name = str(value or "").strip()
+        if not name or len(name) > 255 or "/" in name or "\\" in name:
+            raise HTTPException(
+                status_code=400,
+                detail="netexec_wordlist must be a plain wordlist name")
+        return name
+    # --- 1.33.0 BloodHound CE (brief §2.9) ----------------------------
+    if key == "bloodhound_default_scope":
+        if str(value).strip().lower() not in ("dc_only", "standard", "deep"):
+            raise HTTPException(
+                status_code=400,
+                detail="bloodhound_default_scope must be dc_only, "
+                       "standard or deep")
+        return str(value).strip().lower()
+    if key == "bloodhound_schedule":
+        if str(value).strip().lower() not in ("off", "nightly", "weekly"):
+            raise HTTPException(
+                status_code=400,
+                detail="bloodhound_schedule must be off, nightly or weekly")
+        return str(value).strip().lower()
+    if key == "bloodhound_neo4j_heap":
+        heap = str(value or "").strip().lower()
+        if not heap or not heap[:-1].isdigit() or heap[-1] not in "mg" \
+                or int(heap[:-1]) <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail="bloodhound_neo4j_heap must look like 512m or 1g "
+                       "(it mirrors BLOODHOUND_NEO4J_HEAP in compose; "
+                       "changing it needs a container recreate)")
+        return heap
+    if key in ("bloodhound_timeout_seconds",
+               "bloodhound_collect_throttle_ms"):
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"{key} must be an integer")
+        if n < 0:
+            raise HTTPException(status_code=400, detail=f"{key} must be 0 or more")
+        return str(n)
     if key in ("sweep_seeds", "sweep_exclusions", "discovery_poll_targets"):
         # Free text (comma-separated hosts / IPs / CIDRs, parsed at
         # run time) — length-checked only, like snmp_communities.
@@ -1453,13 +1795,16 @@ def _validate(key: str, value, db: Session | None = None,
 
 @router.get("/settings")
 def get_settings_api(db: Session = Depends(get_db), user: User = Depends(require_permission("settings.view"))):
-    rows = db.query(Setting).all()
+    # 1.35.3: ONE batched settings load for the whole response
+    # (was: all() twice + radius/smtp/netbox/telegram each
+    # re-querying their slice).
+    stored_rows = dict(db.query(Setting.key, Setting.value).all())
     out = dict(DEFAULT_SETTINGS)
-    out.update({r.key: r.value for r in rows})
+    out.update(stored_rows)
     # RADIUS: show the EFFECTIVE values (env fallback where no row is
     # stored), and never return the shared secret — a stored secret is
     # shown masked so the UI can send it back unchanged.
-    cfg = load_radius_config(db)
+    cfg = load_radius_config(db, rows=stored_rows)
     out["radius_enabled"] = "true" if cfg.enabled else "false"
     out["radius_host"] = cfg.host
     out["radius_port"] = str(cfg.port)
@@ -1467,44 +1812,62 @@ def get_settings_api(db: Session = Depends(get_db), user: User = Depends(require
     out["radius_retries"] = str(cfg.retries)
     out["radius_role_map"] = json.dumps(cfg.role_map, sort_keys=True)
     out["radius_secret"] = MASKED_SECRET if cfg.secret else ""
+    # Unified authentication: effective values, secrets masked.
+    tcfg = load_tacacs_config(db, rows=stored_rows)
+    out["tacacs_enabled"] = "true" if tcfg.enabled else "false"
+    out["tacacs_host"] = tcfg.host
+    out["tacacs_port"] = str(tcfg.port)
+    out["tacacs_auth_type"] = tcfg.auth_type
+    out["tacacs_timeout"] = str(tcfg.timeout)
+    out["tacacs_retries"] = str(tcfg.retries)
+    out["tacacs_role_map"] = json.dumps(tcfg.role_map, sort_keys=True)
+    out["tacacs_role_attr"] = tcfg.role_attr
+    out["tacacs_priv_map"] = json.dumps(tcfg.priv_map, sort_keys=True)
+    out["tacacs_secret"] = MASKED_SECRET if stored_rows.get("tacacs_secret") else ""
+    ecfg = load_entra_config(db, rows=stored_rows)
+    out["entra_enabled"] = "true" if ecfg.enabled else "false"
+    out["entra_tenant_id"] = ecfg.tenant_id
+    out["entra_client_id"] = ecfg.client_id
+    out["entra_public_base_url"] = ecfg.public_base_url
+    out["entra_role_map"] = json.dumps(ecfg.role_map, sort_keys=True)
+    out["entra_client_secret"] = MASKED_SECRET if stored_rows.get("entra_client_secret") else ""
     # Email / SMTP: never return the app password — a stored (or env)
     # password is shown masked so the UI can tell one is saved, and
     # sending the mask back keeps it unchanged. Other values are the
     # stored rows merged over the Yahoo defaults above.
-    mail_cfg = load_smtp_config(db)
+    mail_cfg = load_smtp_config(db, rows=stored_rows)
     out["smtp_password"] = MAIL_MASKED_SECRET if mail_cfg.password else ""
     # NetBox: never return the API token — a stored token is shown
     # masked so the UI can tell one is saved, and sending the mask
     # back keeps it unchanged.
-    netbox_cfg = load_netbox_config(db)
+    netbox_cfg = load_netbox_config(db, rows=stored_rows)
     out["netbox_url"] = netbox_cfg.url
     out["netbox_token"] = NETBOX_MASKED_SECRET if netbox_cfg.token else ""
+    _wb = stored_rows.get("netbox_write_token")
+    out["netbox_write_token"] = NETBOX_MASKED_SECRET if _wb else ""
     # Telegram bot token (system-level): never return it — a stored
     # token is shown masked, sending the mask back keeps it unchanged.
     from ...services.user_settings import load_telegram_bot_token
-    out["telegram_bot_token"] = MASKED_SECRET if load_telegram_bot_token(db) else ""
+    out["telegram_bot_token"] = MASKED_SECRET if load_telegram_bot_token(db, rows=stored_rows) else ""
     # Seed discovery (Alembic 0022, A9): never return the SNMP community
     # or the WMI password — a stored secret is shown masked so the UI
     # can tell one is saved, and sending the mask back keeps it
     # unchanged. The username / domain / default-community switch are
     # not secrets and are returned as stored.
-    _seed_rows = {r.key: r.value for r in db.query(Setting).all()
-                  if r.key in ("snmp_community", "wmi_password")}
+    _seed_rows = {k: stored_rows.get(k)
+                  for k in ("snmp_community", "wmi_password")}
     out["snmp_community"] = MASKED_SECRET if _seed_rows.get("snmp_community") else ""
     out["wmi_password"] = MASKED_SECRET if _seed_rows.get("wmi_password") else ""
     # NVD API key (vuln-data updater): never return it — a stored key
     # is shown masked, sending the mask back keeps it unchanged.
-    _nvd_row = next((r for r in rows if r.key == "nvd_api_key"), None)
-    out["nvd_api_key"] = MASKED_SECRET if (_nvd_row and _nvd_row.value) else ""
+    out["nvd_api_key"] = MASKED_SECRET if stored_rows.get("nvd_api_key") else ""
     # 1.23.0 IOC blocklist token + abuse.ch key: never returned — a
     # stored secret is shown masked, sending the mask back keeps it
     # unchanged (same convention as nvd_api_key).
     for _secret_key in ("ioc_blocklist_token", "abusech_auth_key"):
-        _row = next((r for r in rows if r.key == _secret_key), None)
-        out[_secret_key] = MASKED_SECRET if (_row and _row.value) else ""
+        out[_secret_key] = MASKED_SECRET if stored_rows.get(_secret_key) else ""
     # 1.10.0 SNMP communities (saved): masked secret, same convention.
-    _snmp_comms = next((r for r in rows if r.key == "snmp_communities"), None)
-    out["snmp_communities"] = MASKED_SECRET if (_snmp_comms and _snmp_comms.value) else ""
+    out["snmp_communities"] = MASKED_SECRET if stored_rows.get("snmp_communities") else ""
     return out
 
 
@@ -1568,6 +1931,10 @@ def update_settings(payload: dict, request: Request, db: Session = Depends(get_d
             stored["smtp_host"] = preset["host"]
             stored["smtp_port"] = str(preset["port"])
             stored["smtp_use_tls"] = "true" if preset["use_tls"] else "false"
+    # 1.35.3: preload existing rows in one query (was one SELECT
+    # per key in the save loop).
+    _existing = {r.key: r for r in db.query(Setting).filter(
+        Setting.key.in_(list(stored) + ["syslog_ingest_owned_networks"])).all()}
     for k, v in stored.items():
         # smtp_password is only overwritten by a real new value: an empty
         # string or the masked placeholder means "keep what is stored".
@@ -1575,11 +1942,19 @@ def update_settings(payload: dict, request: Request, db: Session = Depends(get_d
             continue
         # radius_secret is only overwritten by a real new value: an empty
         # string or the masked placeholder means "keep what is stored".
-        if k == "radius_secret" and (not payload[k] or payload[k] == MASKED_SECRET):
-            continue
+        if k in ("radius_secret", "tacacs_secret", "entra_client_secret"):
+            if not payload[k] or payload[k] == MASKED_SECRET:
+                # Keep stored; self-migrate legacy plaintext to Fernet.
+                row = _existing.get(k)
+                if row and row.value and not looks_like_fernet_token(row.value):
+                    row.value = encrypt_secret(row.value)
+                continue
+            v = encrypt_secret(v)
         # netbox_token is only overwritten by a real new value: an empty
         # string or the masked placeholder means "keep what is stored".
         if k == "netbox_token" and (not payload[k] or payload[k] == NETBOX_MASKED_SECRET):
+            continue
+        if k == "netbox_write_token" and (not payload[k] or payload[k] == NETBOX_MASKED_SECRET):
             continue
         # telegram_bot_token is only overwritten by a real new value:
         # an empty string or the masked placeholder means "keep what
@@ -1611,19 +1986,20 @@ def update_settings(payload: dict, request: Request, db: Session = Depends(get_d
         # "keep what is stored" (same convention as the other secrets).
         if k == "snmp_communities" and (not payload[k] or payload[k] == MASKED_SECRET):
             continue
-        row = db.query(Setting).filter(Setting.key == k).first()
+        row = _existing.get(k)
         if row:
             row.value = v
         else:
-            db.add(Setting(key=k, value=v))
+            row = Setting(key=k, value=v)
+            db.add(row)
+            _existing[k] = row
     # Syslog ingest (1.18.0, §5.1): first enable seeds the owned
     # networks from inventory when the list is still empty — the
     # networks the user already knows, as /24s of the devices' IPs.
     # Only when this save flips the feature on; an explicit owned
     # list in the same save (or an existing one) is never overwritten.
     if stored.get("syslog_ingest_enabled") == "true":
-        _owned_row = db.query(Setting).filter(
-            Setting.key == "syslog_ingest_owned_networks").first()
+        _owned_row = _existing.get("syslog_ingest_owned_networks")
         if not (_owned_row and _owned_row.value and _owned_row.value.strip()):
             from backend.app.services.syslog_ingest import (
                 seed_owned_networks_from_inventory,
@@ -1756,3 +2132,79 @@ def test_radius(payload: RadiusTestIn, request: Request, db: Session = Depends(g
     return {"status": result.status, "detail": result.detail,
             "attributes": result.attributes if result.status == "accept" else {}}
 
+
+
+class TacacsTestIn(BaseModel):
+    username: str = Field(min_length=1, max_length=100)
+    password: str = Field(min_length=1, max_length=255)
+    host: str | None = None
+    port: int | None = None
+    secret: str | None = None
+
+
+@router.post("/settings/tacacs/test")
+@limiter.limit("10/minute")
+def test_tacacs(payload: TacacsTestIn, request: Request, db: Session = Depends(get_db),
+                user: User = Depends(require_permission("settings.edit"))):
+    """Real AUTHEN attempt against the configured TACACS+ server.
+    HTTP 200 with accept / reject / unavailable; secret and password
+    are never logged or returned."""
+    cfg = load_tacacs_config(db)
+    if payload.host:
+        cfg.host = payload.host.strip()
+    if payload.port:
+        cfg.port = payload.port
+    if payload.secret and payload.secret != MASKED_SECRET:
+        cfg.secret = payload.secret
+    if not cfg.host or not cfg.secret:
+        raise HTTPException(
+            status_code=400,
+            detail="TACACS+ host and shared secret must be configured before testing")
+    result = authenticate_tacacs(cfg, payload.username, payload.password)
+    role = None
+    if result.status == "accept":
+        valid_roles = {r.name for r in db.query(Role).all()}
+        role = resolve_tacacs_role(result.attributes, cfg.role_map, cfg.priv_map,
+                                   role_attr=cfg.role_attr, valid_roles=valid_roles)
+    write_audit(db, action="tacacs_test", component="settings",
+                description=f"TACACS+ test for {payload.username}: {result.status} "
+                            f"({result.detail})",
+                user=user, ip_address=request.client.host if request.client else None)
+    return {"status": result.status, "detail": result.detail, "role": role,
+            "attributes": result.attributes if result.status == "accept" else {}}
+
+
+class EntraTestIn(BaseModel):
+    tenant_id: str | None = None
+    client_id: str | None = None
+
+
+@router.post("/settings/entra/test")
+@limiter.limit("10/minute")
+def test_entra(payload: EntraTestIn, request: Request, db: Session = Depends(get_db),
+               user: User = Depends(require_permission("settings.edit"))):
+    """Discovery + JWKS reachable and client ID well-formed. Does not
+    sign anyone in and cannot prove the role map."""
+    cfg = load_entra_config(db)
+    if payload.tenant_id:
+        cfg.tenant_id = payload.tenant_id.strip()
+    if payload.client_id:
+        cfg.client_id = payload.client_id.strip()
+    guid = (r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+            r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+    if not re.fullmatch(guid, cfg.tenant_id or ""):
+        raise HTTPException(status_code=400, detail="Entra tenant ID must be a GUID")
+    if not re.fullmatch(guid, cfg.client_id or ""):
+        raise HTTPException(status_code=400, detail="Entra client ID must be a GUID")
+    try:
+        doc = discovery(cfg, force=True)
+        keys = jwks(cfg, doc, force=True)
+        status_out, detail = "reachable", f"Discovery and JWKS reachable ({len(keys.get('keys', []))} signing keys)"
+        issuer = doc.get("issuer", "")
+    except EntraError as exc:
+        status_out, detail, issuer = "unreachable", str(exc), ""
+    write_audit(db, action="entra_test", component="settings",
+                description=f"Entra test: {status_out} ({detail})",
+                user=user, ip_address=request.client.host if request.client else None)
+    return {"status": status_out, "detail": detail, "issuer": issuer,
+            "redirect_uri": cfg.redirect_uri}

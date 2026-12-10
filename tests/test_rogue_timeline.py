@@ -138,7 +138,7 @@ def test_migration_0011_adds_trusted_and_backfills_true():
 
     mod = _load_migration()
     assert mod.revision == "0011"
-    # Chain wiring.
+    # Chain wired by coordinator 2026-11-28 (see the project notes).
     assert mod.down_revision == "000X"
 
     eng = create_engine("sqlite://")

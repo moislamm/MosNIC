@@ -8,7 +8,7 @@
  */
 import { useEffect, useState } from 'react'
 import { api, getErrorMessage } from '../api/client'
-import { ICON_SETS, THEMES, THEME_IDS, applyIconSet, applyTheme, normaliseIconSet, normaliseTheme, storedIconSet, storedTheme, type IconSetId, type ThemeId } from '../theme'
+import { ICON_SETS, THEMES, THEME_IDS, applyIconSet, applyTheme, normaliseIconSet, normaliseTheme, storedIconSet, storedTheme, subscribeTheme, type IconSetId, type ThemeId } from '../theme'
 import { Button, Field, inputCls, useToast } from './ui'
 
 export default function AppearancePicker() {
@@ -18,18 +18,27 @@ export default function AppearancePicker() {
   const [saving, setSaving] = useState(false)
   const [loaded, setLoaded] = useState(false)
 
+  useEffect(() => subscribeTheme(setTheme), [])
+
   useEffect(() => {
     let alive = true
     api
       .get<Record<string, string>>('/my-settings')
       .then((s) => {
         if (!alive) return
-        const t = normaliseTheme(s.theme)
-        const i = normaliseIconSet(s.topology_icon_set)
-        setTheme(t)
-        setIconSet(i)
-        applyTheme(t)
-        applyIconSet(i)
+        // Only a saved server value overrides the local appearance:
+        // unset (""/absent) keeps storedTheme()/storedIconSet(), so
+        // opening Settings never flips the user's current look.
+        if (s.theme && (THEME_IDS as string[]).includes(s.theme)) {
+          const t = normaliseTheme(s.theme)
+          setTheme(t)
+          applyTheme(t)
+        }
+        if (s.topology_icon_set === 'cisco' || s.topology_icon_set === 'graphic' || s.topology_icon_set === 'standard') {
+          const i = normaliseIconSet(s.topology_icon_set)
+          setIconSet(i)
+          applyIconSet(i)
+        }
         setLoaded(true)
       })
       .catch(() => {

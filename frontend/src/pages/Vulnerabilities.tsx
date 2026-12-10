@@ -118,6 +118,7 @@ export default function Vulnerabilities() {
   // CVE + host filters (A8): has_cve filters to findings carrying a CVE
   // id; host filters to one host; cve filters to one CVE id.
   const [hasCve, setHasCve] = useState(params.get('has_cve') === 'true')
+  const [fullMode, setFullMode] = useState(params.get('full_mode') === 'true' ? 'true' : params.get('full_mode') === 'false' ? 'false' : '')
   const [host, setHost] = useState(params.get('host') || '')
   const [cve, setCve] = useState(params.get('cve') || '')
   // A10: findings on devices in this class / carrying this tag.
@@ -197,6 +198,7 @@ export default function Vulnerabilities() {
           source: source || undefined,
           search: search.trim() || undefined,
           has_cve: hasCve || undefined,
+        full_mode: fullMode || undefined,
           host: host || undefined,
           cve: cve || undefined,
           asset_class: assetClass || undefined,
@@ -230,6 +232,7 @@ export default function Vulnerabilities() {
           source: source || undefined,
           search: search.trim() || undefined,
           has_cve: hasCve || undefined,
+        full_mode: fullMode || undefined,
           host: host || undefined,
           cve: cve || undefined,
           asset_class: assetClass || undefined,
@@ -260,6 +263,7 @@ export default function Vulnerabilities() {
             source: source || undefined,
             search: search.trim() || undefined,
             has_cve: hasCve || undefined,
+        full_mode: fullMode || undefined,
             host: host || undefined,
             cve: cve || undefined,
             asset_class: assetClass || undefined,
@@ -288,6 +292,7 @@ export default function Vulnerabilities() {
           source: source || undefined,
           search: search.trim() || undefined,
           has_cve: hasCve || undefined,
+        full_mode: fullMode || undefined,
           host: host || undefined,
           cve: cve || undefined,
           asset_class: assetClass || undefined,
@@ -305,7 +310,7 @@ export default function Vulnerabilities() {
         setSummary(null)
         setSummaryError(getErrorMessage(e))
       })
-  }, [scanId, deviceId, severity, source, search, sort, page, tab, hasCve, host, cve, assetClass, tagFilter, dateFrom, dateTo])
+  }, [scanId, deviceId, severity, source, search, sort, page, tab, hasCve, fullMode, host, cve, assetClass, tagFilter, dateFrom, dateTo])
 
   // A10 option lists for the class/tag filters.
   useEffect(() => {
@@ -319,7 +324,7 @@ export default function Vulnerabilities() {
   useEffect(() => {
     setSelectedIds(new Set())
     setAllMatchingSelected(false)
-  }, [severity, source, search, scanId, deviceId, tab, hasCve, host, cve, assetClass, tagFilter, dateFrom, dateTo])
+  }, [severity, source, search, scanId, deviceId, tab, hasCve, fullMode, host, cve, assetClass, tagFilter, dateFrom, dateTo])
 
   useEffect(() => {
     if (!allMatchingRef.current) setSelectedIds(new Set())
@@ -395,6 +400,7 @@ export default function Vulnerabilities() {
         source: source || undefined,
         search: search.trim() || undefined,
         has_cve: hasCve || undefined,
+        full_mode: fullMode || undefined,
         host: host || undefined,
         cve: cve || undefined,
         archived: tab === 'archived' ? true : undefined,
@@ -525,6 +531,8 @@ export default function Vulnerabilities() {
     if (pSearch !== search) setSearch(pSearch)
     const pHasCve = params.get('has_cve') === 'true'
     if (pHasCve !== hasCve) setHasCve(pHasCve)
+    const pFull = params.get('full_mode') === 'true' ? 'true' : params.get('full_mode') === 'false' ? 'false' : ''
+    if (pFull !== fullMode) setFullMode(pFull)
     const pHost = params.get('host') || ''
     if (pHost !== host) setHost(pHost)
     const pCve = params.get('cve') || ''
@@ -543,6 +551,7 @@ export default function Vulnerabilities() {
     if (source) next.set('source', source)
     if (search.trim()) next.set('search', search.trim())
     if (hasCve) next.set('has_cve', 'true')
+    if (fullMode) next.set('full_mode', fullMode)
     if (host) next.set('host', host)
     if (cve) next.set('cve', cve)
     if (assetClass) next.set('asset_class', assetClass)
@@ -550,17 +559,18 @@ export default function Vulnerabilities() {
     if (next.toString() !== params.toString()) setParams(next, { replace: true })
     // Only the user-facing filters drive this sync.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [severity, source, search, hasCve, host, cve, assetClass, tagFilter])
+  }, [severity, source, search, hasCve, fullMode, host, cve, assetClass, tagFilter])
 
   useEffect(() => {
     setPage(1)
-  }, [severity, source, search, scanId, deviceId, hasCve, host, cve, assetClass, tagFilter, dateFrom, dateTo])
+  }, [severity, source, search, scanId, deviceId, hasCve, fullMode, host, cve, assetClass, tagFilter, dateFrom, dateTo])
 
   function clearFilters() {
     setSeverity('')
     setSource('')
     setSearch('')
     setHasCve(false)
+    setFullMode('')
     setHost('')
     setCve('')
     setAssetClass('')
@@ -570,7 +580,7 @@ export default function Vulnerabilities() {
     setPage(1)
   }
 
-  const filtersActive = severity !== '' || source !== '' || search.trim() !== '' || hasCve || host !== '' || cve !== '' || assetClass !== '' || tagFilter !== '' || dateFrom !== undefined || dateTo !== undefined
+  const filtersActive = severity !== '' || source !== '' || search.trim() !== '' || hasCve || fullMode !== '' || host !== '' || cve !== '' || assetClass !== '' || tagFilter !== '' || dateFrom !== undefined || dateTo !== undefined
   // Pagination total: prefer the X-Total-Count header; otherwise derive
   // it from the page held plus the known next-page flag (as Inventory).
   const paginationTotal = total !== null ? total : (page - 1) * PAGE_SIZE + findings.length + (hasMore ? 1 : 0)
@@ -638,6 +648,10 @@ export default function Vulnerabilities() {
           />
           <div className="flex flex-wrap items-start gap-3">
             <FindingsCveCard count={summary.with_cve ?? 0} active={hasCve} onSelect={() => setHasCve((v) => !v)} />
+            <button type="button" aria-pressed={fullMode === 'true'} title="Click to show only Full-mode findings" onClick={() => setFullMode((v) => (v === 'true' ? '' : 'true'))} className={`w-40 rounded-lg border p-3 text-center ${fullMode === 'true' ? 'border-amber-500 bg-amber-50 ring-1 ring-amber-500 dark:bg-amber-950' : 'border-slate-200 hover:border-amber-500 dark:border-slate-700'}`}>
+              <p className="text-2xl font-bold tabular-nums">{summary.full_mode ?? 0}</p>
+              <p className="mt-1 text-xs font-medium text-slate-500 dark:text-slate-400">From Full-mode scans</p>
+            </button>
             <p className="max-w-md pt-3 text-xs text-slate-500 dark:text-slate-400">
               Click any number above to filter the list — click it again, or its chip below, to clear it. The address bar
               always shows the active filter, so a filtered view can be shared or refreshed.
@@ -704,6 +718,11 @@ export default function Vulnerabilities() {
             </option>
           ))}
         </select>
+        <select aria-label="Filter by Nuclei mode" className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-600 dark:bg-slate-800" value={fullMode} onChange={(e) => setFullMode(e.target.value)}>
+          <option value="">All modes</option>
+          <option value="false">Safe only</option>
+          <option value="true">Full mode only</option>
+        </select>
         {/* A10: findings on devices in this class / with this tag. */}
         <select
           aria-label="Filter by asset class"
@@ -764,6 +783,7 @@ export default function Vulnerabilities() {
             />
           )}
           {hasCve && <FilterChip label="With a CVE" onClear={() => setHasCve(false)} />}
+          {fullMode && <FilterChip label={fullMode === 'true' ? 'Full mode only' : 'Safe only'} onClear={() => setFullMode('')} />}
           {cve && <FilterChip label={`CVE: ${cve.toUpperCase()}`} onClear={() => setCve('')} />}
           {host && <FilterChip label={`Host: ${host}`} onClear={() => setHost('')} />}
           {assetClass && <FilterChip label={`Class: ${assetClass}`} onClear={() => setAssetClass('')} />}
@@ -903,6 +923,7 @@ export default function Vulnerabilities() {
                     </td>
                     <td className="px-4 py-3">
                       <SourceBadge source={findingSource(f)} />
+                      {f.full_mode && <span className="ml-1"><Badge color="amber">Full mode</Badge></span>}
                     </td>
                     <td className="px-4 py-3 font-medium">{f.name}<PatchStatusLink finding={f} /></td>
                     <td className="px-4 py-3 font-mono text-xs">{f.template_id}</td>
@@ -950,6 +971,7 @@ export default function Vulnerabilities() {
               {selected.scan_id !== undefined && selected.scan_id !== null && (
                 <Badge color="teal">Scan {String(selected.scan_id).slice(0, 8)}</Badge>
               )}
+              {selected.full_mode && <Badge color="amber">Full mode</Badge>}
               {selected.device_id !== undefined && selected.device_id !== null && (
                 <Badge color="teal">Device {String(selected.device_id).slice(0, 8)}</Badge>
               )}

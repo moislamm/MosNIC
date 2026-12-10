@@ -10,6 +10,7 @@ import {
   normaliseTextSize,
   sizeKey,
   sizeLabel,
+  type ChartType,
   type DashboardColumns,
   type DisplayMode,
   type TextSize,
@@ -65,6 +66,15 @@ export const DISPLAY_MODE_LABELS: Record<DisplayMode, string> = {
   both: 'Both',
 }
 
+/** Chart-type labels (1.30.20): plain words, shared with the My
+ *  Settings Dashboard card's chart select. */
+export const CHART_TYPE_LABELS: Record<ChartType, string> = {
+  pie: 'Pie',
+  bar: 'Bar',
+  line: 'Line',
+  trend: 'Trend',
+}
+
 function Segmented<T extends string>({
   options,
   value,
@@ -78,7 +88,7 @@ function Segmented<T extends string>({
 }) {
   return (
     <div
-      className="flex items-center rounded-md border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-800"
+      className="flex max-w-full flex-wrap items-center rounded-md border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-800"
       role="group"
       aria-label={ariaLabel}
     >
@@ -140,6 +150,13 @@ export interface WidgetCardProps {
   displayMode?: DisplayMode
   displayModes?: DisplayMode[]
   onDisplayModeChange?: (mode: DisplayMode) => void
+  /** Chart type (1.30.20): the offered forms and the current one.
+   *  The control renders only when more than one form is offered
+   *  AND a picture is showing (graphical/both) — in Numbers mode
+   *  there is no picture to choose. */
+  chartType?: ChartType | null
+  chartTypes?: ChartType[]
+  onChartTypeChange?: (chart: ChartType) => void
   onSizeChange?: (size: [number, number]) => void
   onRename?: (label: string) => void
   /** Custom-widget controls (only rendered for custom widgets). */
@@ -169,6 +186,9 @@ export function WidgetCard({
   displayMode,
   displayModes,
   onDisplayModeChange,
+  chartType,
+  chartTypes,
+  onChartTypeChange,
   onSizeChange,
   onRename,
   onEdit,
@@ -384,6 +404,14 @@ export function WidgetCard({
   const scale = TEXT_SIZE_SCALE[effectiveTextSize]
   const showModeControl =
     canCustomise && displayModes !== undefined && displayModes.length > 1 && displayMode !== undefined && onDisplayModeChange !== undefined
+  const showChartControl =
+    canCustomise &&
+    chartTypes !== undefined &&
+    chartTypes.length > 1 &&
+    chartType !== undefined &&
+    chartType !== null &&
+    onChartTypeChange !== undefined &&
+    (displayMode === 'graphical' || displayMode === 'both')
   const showTextControl = canCustomise && onTextSizeChange !== undefined
   // The size menu is offered on every widget (1.24.0): KPIs join it
   // once they offer more than one size (Compact + Wide).
@@ -462,7 +490,7 @@ export function WidgetCard({
               )}
             </div>
           </div>
-          <div className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-1">
+          <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1">
             {showModeControl && (
               <Segmented<DisplayMode>
                 ariaLabel={`Display for ${label}`}
@@ -472,6 +500,18 @@ export function WidgetCard({
                   value: m,
                   label: DISPLAY_MODE_LABELS[m],
                   title: `Show ${DISPLAY_MODE_LABELS[m].toLowerCase()}${m === 'both' ? ' (numbers and picture)' : ''}`,
+                }))}
+              />
+            )}
+            {showChartControl && (
+              <Segmented<ChartType>
+                ariaLabel={`Chart type for ${label}`}
+                value={chartType!}
+                onChange={(c) => onChartTypeChange!(c)}
+                options={(chartTypes as ChartType[]).map((c) => ({
+                  value: c,
+                  label: CHART_TYPE_LABELS[c],
+                  title: `Draw as ${CHART_TYPE_LABELS[c].toLowerCase()} chart`,
                 }))}
               />
             )}

@@ -94,6 +94,7 @@ class UserOut(BaseModel):
     # TOTP two-factor (Alembic 0015): whether the user has it enabled.
     # The secret / backup codes are never exposed here.
     totp_enabled: bool = False
+    auth_source: str = "local"
     created_at: Optional[datetime] = None
     # Last successful login (1.20.0 small UI fixes): set by all three
     # login paths (local, TOTP second step, RADIUS); None = never.
@@ -194,6 +195,10 @@ class ScanCreate(BaseModel):
     # Scan type "vuln"/"vulnerability" implies True (see validator below)
     # and keeps the existing NSE --script vuln behaviour as well.
     vulnerability_scan: bool = False
+    # Nuclei Full mode (1.33.1): separate per-scan opt-in, default OFF,
+    # confirmation required, never stored on a profile.
+    nuclei_full_mode: bool = False
+    nuclei_full_confirmed: bool = False
     # Default-credential stage after Nmap (scanner/default_creds.py):
     # tries the curated default logins (max 3 attempts per service) on
     # services THIS scan discovered open. None = not specified: resolved
@@ -253,6 +258,18 @@ class ScanCreate(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _nuclei_full_gate(self):
+        if self.nuclei_full_mode:
+            if not self.vulnerability_scan:
+                raise ValueError(
+                    "nuclei_full_mode requires vulnerability_scan "
+                    "(or scan_type 'vuln')")
+            if not self.nuclei_full_confirmed:
+                raise ValueError(
+                    "nuclei_full_mode requires nuclei_full_confirmed=true")
+        return self
+
+    @model_validator(mode="after")
     def _default_creds_default(self):
         # Default credential check: ON by default for vulnerability
         # scans, OFF otherwise — unless the caller said explicitly.
@@ -306,6 +323,8 @@ class ScanOut(BaseModel):
     hosts_discovered: int = 0
     ports_found: int = 0
     vulnerability_scan: bool = False
+    nuclei_full_mode: bool = False
+    nuclei_full_confirmed: bool = False
     default_creds_check: bool = False
     zap_scan: bool = False
     # Seed discovery toggles (Alembic 0022) — echoed as stored.
@@ -371,6 +390,7 @@ class FindingOut(BaseModel):
     # `module` is the producing module (msf path for Metasploit);
     # `session_id` is the Metasploit session that proved it (else None).
     source: str = "nuclei"
+    full_mode: bool = False
     plain_summary: Optional[str] = None
     module: Optional[str] = None
     session_id: Optional[int] = None
@@ -692,8 +712,19 @@ class ScheduleIn(BaseModel):
     cdp_discovery: bool = False
     lldp_discovery: bool = False
     wmi_discovery: bool = False
+    # Schedules are Safe-only in v1 (1.33.1): accepted only as False.
+    nuclei_full_mode: bool = False
 
     _targets_split = field_validator("targets", mode="before")(_split_targets)
+
+    @field_validator("nuclei_full_mode")
+    @classmethod
+    def _nuclei_full_safe_only(cls, v):
+        if v:
+            raise ValueError(
+                "Scheduled scans are Safe Nuclei only; Nuclei Full mode "
+                "must be confirmed per scan")
+        return False
 
     @field_validator("schedule_type")
     @classmethod
@@ -759,6 +790,7 @@ class ScheduleOut(BaseModel):
     cdp_discovery: bool = False
     lldp_discovery: bool = False
     wmi_discovery: bool = False
+    nuclei_full_mode: bool = False
     next_run: Optional[datetime] = None
     # Same instant as next_run, rendered in the schedule's timezone
     # (ISO-8601 with offset) for display; None when next_run is None.
@@ -864,7 +896,10 @@ REPORT_TYPES = {"inventory", "scan", "scan_summary", "vulnerability", "executive
                 # 1.28.0 patch tracking.
                 "patch",
                 # 1.29.0 Config drift.
-                "config_drift"}
+                "config_drift",
+                # 1.30.11 Master Scan — keep in sync with
+                # backend/app/services/reports.py REPORT_TYPES.
+                "master"}
 REPORT_TIERS = {"executive", "senior", "junior"}
 REPORT_SECTIONS = {"summary", "devices", "ports", "services", "vulnerabilities",
                    "port_changes", "recommendations", "risks", "changes", "trends",
@@ -906,7 +941,9 @@ REPORT_SECTIONS = {"summary", "devices", "ports", "services", "vulnerabilities",
                    # report's own sections.
                    "traffic_summary", "traffic_talkers", "traffic_apps",
                    "traffic_domains", "traffic_unidentified",
-                   "traffic_ioc"}
+                   "traffic_ioc",
+                   # 1.30.11 Master Scan sections.
+                   "master_funnel", "master_stages"}
 REPORT_SEVERITIES = ("critical", "high", "medium", "low", "info")
 
 
@@ -935,6 +972,10 @@ class ReportIn(BaseModel):
     # "engine" only; see _validate_scope_ids.
     engine: Optional[str] = None
     engine_run_id: Optional[uuid.UUID] = None
+    # Master Scan scope (1.30.11, Alembic 0048): the master run this
+    # report covers. Required when report_type is "master", refused
+    # for every other type (same misuse rule as the engine scope).
+    master_run_id: Optional[uuid.UUID] = None
     # Asset classification (A10, Alembic 0023): limit the report's
     # devices/findings to one class and/or tag (names; combined = AND).
     asset_class: Optional[str] = None
@@ -1021,6 +1062,12 @@ class ReportIn(BaseModel):
             raise ValueError("engine and engine_run_id must be given together")
         if self.engine is not None and self.scope != "engine":
             raise ValueError("engine/engine_run_id require scope 'engine'")
+        if self.report_type == "master" and self.master_run_id is None:
+            raise ValueError("report_type 'master' requires master_run_id")
+        if self.report_type != "master" and self.master_run_id is not None:
+            raise ValueError("master_run_id is only for report_type 'master'")
+        if self.report_type == "master" and self.engine is not None:
+            raise ValueError("a master report takes master_run_id, not an engine scope")
         if self.date_from and self.date_to and self.date_from > self.date_to:
             raise ValueError("date_from must not be after date_to")
         return self
@@ -1035,6 +1082,8 @@ class ReportOut(BaseModel):
     # covers, or None for a non-engine report.
     engine: Optional[str] = None
     engine_run_id: Optional[uuid.UUID] = None
+    # Master Scan scope (1.30.11): the master run this report covers.
+    master_run_id: Optional[uuid.UUID] = None
     format: str
     status: str
     created_at: Optional[datetime] = None
@@ -1211,6 +1260,11 @@ class ScheduledReportIn(BaseModel):
     # every run of the schedule.
     engine: Optional[str] = None
     engine_run_id: Optional[uuid.UUID] = None
+    # Master Scan scope (1.30.11, Alembic 0048): the master run a
+    # master-type schedule reports on. NULL = "latest-master" (the
+    # most recent completed master run at run time); a set value
+    # pins one run. Refused for non-master types.
+    master_run_id: Optional[uuid.UUID] = None
 
     @field_validator("report_type")
     @classmethod
@@ -1278,6 +1332,10 @@ class ScheduledReportIn(BaseModel):
     def _validate_engine_pair(self):
         if (self.engine is None) != (self.engine_run_id is None):
             raise ValueError("engine and engine_run_id must be given together")
+        if self.report_type != "master" and self.master_run_id is not None:
+            raise ValueError("master_run_id is only for report_type 'master'")
+        if self.report_type == "master" and self.engine is not None:
+            raise ValueError("a master schedule takes master_run_id, not an engine scope")
         return self
 
     @model_validator(mode="after")
@@ -1308,6 +1366,9 @@ class ScheduledReportUpdate(BaseModel):
     # of the pair is a 400 (validated in the API against the merged row).
     engine: Optional[str] = None
     engine_run_id: Optional[uuid.UUID] = None
+    # Master Scan scope (1.30.11): pin one master run, or null for
+    # "latest-master".
+    master_run_id: Optional[uuid.UUID] = None
 
 
 class ScheduledReportOut(BaseModel):
@@ -1325,6 +1386,9 @@ class ScheduledReportOut(BaseModel):
     # covers, or None for a non-engine schedule.
     engine: Optional[str] = None
     engine_run_id: Optional[uuid.UUID] = None
+    # Master Scan scope (1.30.11): the pinned master run, or None for
+    # "latest-master" (master-type schedules only).
+    master_run_id: Optional[uuid.UUID] = None
     enabled: bool
     last_run: Optional[datetime] = None
     last_status: Optional[str] = None

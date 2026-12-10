@@ -7,10 +7,12 @@ they never replace SNMP/CDP/LLDP truth and never create a device.
 from __future__ import annotations
 
 import logging
+import math
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import Integer, cast, func
 from sqlalchemy.orm import Session
 
 from ...database import get_db
@@ -265,3 +267,106 @@ def list_records(src_ip: str | None = Query(None),
             rec.setdefault("ioc_verdict", "not_checked")
             rec.setdefault("ioc_severity", None)
     return {"records": recs}
+
+
+# Bucket widths (hours) the series widens through so a long range
+# never ships more than _SERIES_MAX_BUCKETS points to a small card.
+_SERIES_BUCKET_HOURS = (1, 2, 3, 4, 6, 8, 12, 24, 48, 72, 96, 120, 168)
+_SERIES_MAX_BUCKETS = 168
+_SERIES_MAX_SPAN = timedelta(days=365)
+
+
+def _parse_series_time(raw: str | None, what: str) -> datetime | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        raise HTTPException(status_code=400,
+                            detail=f"{what} must be an ISO 8601 date/time")
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{what} is not a valid ISO 8601 date/time: {raw!r}")
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed
+
+
+@router.get("/flow/series")
+def flow_series(from_: str | None = Query(None, alias="from"),
+                to: str | None = Query(None),
+                bucket: str = Query("hour"),
+                db: Session = Depends(get_db),
+                user: User = Depends(require_permission("flow.view"))):
+    """Flows + bytes per time bucket for the Flow widget chart
+    (1.30.20), by created_at over [from, to). Defaults to the last
+    24 hours; a missing end means now, a missing start means 24h
+    before the end. bucket=hour is the only bucket kind — the
+    bucket WIDTH widens (bucket_hours in the response) so the
+    series never exceeds 168 buckets. Zero-filled: empty buckets
+    report 0, never a gap. One grouped SQL aggregation — flow rows
+    are never loaded into Python."""
+    if bucket != "hour":
+        raise HTTPException(
+            status_code=400,
+            detail="bucket must be 'hour'")
+    end = _parse_series_time(to, "to")
+    start = _parse_series_time(from_, "from")
+    if end is None:
+        end = datetime.utcnow()
+    if start is None:
+        start = end - timedelta(hours=24)
+    if start >= end:
+        raise HTTPException(
+            status_code=400,
+            detail="The range start must be before the range end")
+    if end - start > _SERIES_MAX_SPAN:
+        raise HTTPException(
+            status_code=400,
+            detail="The date range must be at most 365 days")
+    # Align buckets to the hour containing the start.
+    aligned = start.replace(minute=0, second=0, microsecond=0)
+    span_hours = (end - aligned).total_seconds() / 3600
+    bucket_hours = _SERIES_BUCKET_HOURS[-1]
+    for width in _SERIES_BUCKET_HOURS:
+        if math.ceil(span_hours / width) <= _SERIES_MAX_BUCKETS:
+            bucket_hours = width
+            break
+    bucket_count = math.ceil(span_hours / bucket_hours)
+    # Bucket index in SQL, portable across Postgres (live) and
+    # SQLite (tests): epoch seconds since the aligned start, divided
+    # by the bucket width. Rows are filtered to [start, end) so the
+    # offset is never negative.
+    start_epoch = int(aligned.replace(tzinfo=timezone.utc).timestamp())
+    width_seconds = bucket_hours * 3600
+    dialect = getattr(getattr(db.bind, "dialect", None), "name", "")
+    if dialect == "sqlite":
+        epoch = cast(func.strftime("%s", FlowRecord.created_at), Integer)
+        bucket_index = cast((epoch - start_epoch) / width_seconds,
+                            Integer)
+    else:
+        # created_at is naive UTC; name the zone so extract(epoch)
+        # does not depend on the session timezone.
+        epoch = func.extract(
+            "epoch", func.timezone("UTC", FlowRecord.created_at))
+        bucket_index = cast(
+            func.floor((epoch - start_epoch) / width_seconds), Integer)
+    rows = (db.query(bucket_index.label("idx"),
+                     func.count(FlowRecord.id).label("flows"),
+                     func.coalesce(func.sum(FlowRecord.bytes), 0)
+                     .label("bytes"))
+            .filter(FlowRecord.created_at >= start,
+                    FlowRecord.created_at < end)
+            .group_by(bucket_index)
+            .all())
+    by_index = {int(r.idx): (int(r.flows or 0), int(r.bytes or 0))
+                for r in rows if r.idx is not None}
+    series = []
+    for idx in range(bucket_count):
+        flows, byte_count = by_index.get(idx, (0, 0))
+        bucket_start = aligned + timedelta(hours=idx * bucket_hours)
+        series.append({"bucket": bucket_start.isoformat() + "Z",
+                       "flows": flows, "bytes": byte_count})
+    return {"bucket_hours": bucket_hours, "series": series}

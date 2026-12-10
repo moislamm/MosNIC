@@ -14,6 +14,11 @@
          flight; defers (audit-logged) when a scan is RUNNING. The
          caller's JWT is passed to the Celery task so the upgrader
          call is authenticated as the caller — it is never logged.
+  GET  /vuln-updates/geo         — DB-IP Lite location-data status
+         (1.30.14). ``system.view``.
+  POST /vuln-updates/geo/refresh — enqueue the keyless DB-IP Lite
+         download on demand. ``settings.edit``; 409 while a download
+         is already in flight.
 """
 from __future__ import annotations
 
@@ -23,6 +28,7 @@ from sqlalchemy.orm import Session
 from ...database import get_db
 from ...models import User
 from ...permissions import require_permission
+from ...services import geo as geo_svc
 from ...services.audit import write_audit
 from ...services.vuln_updates import is_running, read_status
 
@@ -92,3 +98,38 @@ def trigger_msf_check(request: Request, db: Session = Depends(get_db),
                       "status to follow it. It updates to a newer "
                       "published tag automatically, and defers if a "
                       "scan is RUNNING rather than interrupting it."}
+
+
+# ---------------------------------------------------------------------------
+# Geo location data (1.30.14, topology-map-brief.md Rev. 2 amended):
+# DB-IP Lite City/ASN/Country, keyless. Read-only status for
+# system.view; the on-demand download is an updates action gated
+# like the NVD updater (settings.edit). The monthly Beat job and the
+# auto-download-if-missing startup hook run the same task.
+# ---------------------------------------------------------------------------
+
+@router.get("/vuln-updates/geo")
+def geo_updates_status(db: Session = Depends(get_db),
+                       user: User = Depends(_require_system_view)):
+    return geo_svc.geo_status()
+
+
+@router.post("/vuln-updates/geo/refresh")
+def trigger_geo_update(request: Request, db: Session = Depends(get_db),
+                       user: User = Depends(_require_settings_edit)):
+    if geo_svc.is_downloading():
+        raise HTTPException(
+            status_code=409,
+            detail="A location-data download is already in progress")
+    from worker.tasks import refresh_geo_data
+    refresh_geo_data.delay(trigger="manual", username=user.username)
+    write_audit(db, action="geo_data_update_triggered",
+                component="vuln_updates",
+                description="Manual location-data (DB-IP Lite) download "
+                            f"triggered by {user.username}",
+                user=user,
+                ip_address=request.client.host if request.client else None)
+    return {"status": "queued",
+            "detail": "Location-data download queued — refresh the "
+                      "status to follow it.",
+            "geo_status": geo_svc.geo_status()}

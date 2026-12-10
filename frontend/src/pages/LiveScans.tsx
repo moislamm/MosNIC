@@ -8,6 +8,7 @@ import { usePermissions } from '../context/AuthContext'
 import { PageHeader } from '../components/Layout'
 import { HelpGuideLink } from '../components/HelpGuide'
 import { liveOutputLines, useScanWebSocket, type ScanWsMessage } from '../components/useScanWebSocket'
+import { usePoll } from '../components/usePoll'
 import ScanStages from '../components/ScanStages'
 
 const ACTIVE = ['running', 'pending', 'in_progress', 'scanning']
@@ -48,31 +49,24 @@ function LiveScanCard({ scan: initial, onCancel, canCancel }: { scan: Scan; onCa
 
   const { connected, failed } = useScanWebSocket(scan.id, running, applyWs)
 
-  // Polling fallback: only while the socket has failed and the scan is live.
-  useEffect(() => {
-    if (!failed || !running) {
-      setPolling(false)
-      return
-    }
-    setPolling(true)
-    let alive = true
-    const tick = () => {
+  // Polling fallback: only while the socket has failed and the scan
+  // is live. usePoll adds in-flight + hidden-tab guards (1.35.3).
+  const pollTick = useCallback(
+    () =>
       api
         .get<Scan>(`/scans/${scan.id}`)
         .then((s) => {
-          if (!alive) return
           setScan(s)
           if (s.elapsed_seconds !== undefined) setElapsed(s.elapsed_seconds)
         })
-        .catch(() => undefined)
-    }
-    tick()
-    const t = setInterval(tick, 5000)
-    return () => {
-      alive = false
-      clearInterval(t)
-    }
-  }, [failed, running, scan.id])
+        .catch(() => undefined),
+    [scan.id],
+  )
+  useEffect(() => {
+    setPolling(failed && running)
+    if (failed && running) void pollTick()
+  }, [failed, running, pollTick])
+  usePoll(pollTick, 5000, failed && running)
 
   // Local elapsed ticker while running (WS/polling correct it each update).
   useEffect(() => {
@@ -143,7 +137,7 @@ export default function LiveScans() {
   const canCancel = hasPermission('scans.cancel')
 
   const load = useCallback(() => {
-    api
+    return api
       .get('/scans?limit=100')
       .then((d) => {
         const all = asArray<Scan>(d)
@@ -156,10 +150,9 @@ export default function LiveScans() {
   // Refresh the running-scan list (membership only) every 10s; per-scan
   // progress comes from each card's WebSocket, not this poll.
   useEffect(() => {
-    load()
-    const t = setInterval(load, 10000)
-    return () => clearInterval(t)
+    void load()
   }, [load])
+  usePoll(load, 10000)
 
   async function cancel(id: string | number) {
     try {

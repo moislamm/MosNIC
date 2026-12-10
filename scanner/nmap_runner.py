@@ -546,6 +546,7 @@ def _store_findings(db, scan, rows: list[dict], source: str) -> int:
             reference=row.get("reference"),
             remediation=row.get("remediation"),
             source=source,
+            full_mode=bool(row.get("full_mode", False)),
             plain_summary=row.get("plain_summary"),
             module=row.get("module"),
             session_id=row.get("session_id"),
@@ -980,9 +981,13 @@ def run_scan(scan_id: str, *, db_factory=None) -> dict:
             scan.scan_type in ("vuln", "vulnerability")
         if vuln_enabled:
             from scanner.nuclei_runner import run_nuclei_stage
+            _full = bool(getattr(scan, "nuclei_full_mode", False))
             _run_post_nmap_stage(
-                db, scan, stage="vulnerability", label="Nuclei",
-                start_note="Running Nuclei vulnerability scan",
+                db, scan, stage="vulnerability",
+                label="Nuclei (Full mode)" if _full else "Nuclei",
+                start_note=("Running Nuclei vulnerability scan (Full mode)"
+                            if _full else
+                            "Running Nuclei vulnerability scan"),
                 runner=run_nuclei_stage, hosts=hosts)
         # Default-credential stage (WS-D, scanner/default_creds.py):
         # tries the curated default logins (max 3 attempts per service)

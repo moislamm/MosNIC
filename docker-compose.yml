@@ -25,8 +25,9 @@
 #   postgres 5433:5432
 #   redis    internal only (no host port)
 #
-# BUILD CONTEXTS — every Python service imports across package
-# boundaries, so ALL of
+# BUILD CONTEXTS — VERIFIED against the real code (2026-11-27, after
+# the other agents landed backend/, scanner/, worker/, scheduler/):
+# every Python service imports across package boundaries, so ALL of
 # them need the PROJECT-ROOT build context:
 #   backend  imports scanner.nmap_runner (scans.py) — needs backend/ + scanner/
 #   worker   imports backend.app.config + scanner.nmap_runner — needs all three
@@ -36,19 +37,22 @@
 # Each Dockerfile MUST therefore COPY the packages it needs from the
 # root, e.g. `COPY backend/ ./backend/` + `COPY scanner/ ./scanner/`
 # (+ `COPY worker/ ./worker/`), NOT a bare `COPY . .` from a
-# per-directory context, or the build WILL fail. Frontend alone
-# uses its own context (./frontend). The scheduler reuses the
-# worker image.
+# per-directory context. The Dockerfiles do NOT exist yet (other
+# agents own them) — whoever writes them must follow this, or the
+# build WILL fail. Frontend alone uses its own context (./frontend).
+# The scheduler reuses the worker image (proven pattern from another deployment:
+# beat ran from the worker image); if scheduler/ ships its own
+# Dockerfile, switch its build to `dockerfile: ./scheduler/Dockerfile`.
 #
-# CELERY APP MODULE — worker/celery_app.py defines `celery_app`.
-# Task routes (worker/celery_app.py):
+# CELERY APP MODULE — VERIFIED: worker/celery_app.py exists and
+# defines `celery_app`. Task routes (worker/celery_app.py):
 #   run_scan / run_scheduled_scan / check_schedules -> queue `scans`
 #   generate_report   -> queue `reports`
 #   send_notification -> queue `notifications`
 # There is NO `default` queue — the generic worker MUST listen on
 # `reports,notifications` and the scanner on `scans`, or tasks starve.
 #
-# ENV VAR NAMES — the backend
+# ENV VAR NAMES — VERIFIED against backend/app/config.py: the backend
 # reads SECRET_KEY (also the JWT signing key), JWT_ALGORITHM,
 # JWT_ACCESS_TOKEN_EXPIRE_MINUTES, CORS_ORIGINS, DATABASE_URL,
 # REDIS_URL, CELERY_*, ALLOWED_TARGET_NETWORKS, MAX_CONCURRENT_SCANS,
@@ -57,12 +61,22 @@
 # those stay in .env.example as reserved, and are NOT passed to
 # containers, so nobody mistakes them for working settings.
 #
-# RESOURCES — keep images slim (python:3.12-slim, node:20-alpine,
-# nginx:alpine) and the limits below modest.
+# RESOURCES — measured host: 2 vCPU / 7.8 GiB RAM. Limits below are
+# caps, not reservations; backend/Postgres caps were raised in 1.35.3
+# after sustained CPU throttling at the old caps. Keep images slim
+# (python:3.12-slim, node:20-alpine, nginx:alpine).
 #
 # Copy .env.example to .env and fill in secrets before
-# `docker compose up -d` (or run ./install.sh, which
+# `docker compose up -d` (or run ././install.sh, which
 # generates the secrets for you).
+
+# 1.35.3: bound Docker json-file logs on every service (10 MiB x 3
+# files = <=30 MiB/service) so a chatty container cannot fill the disk.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
 
 name: mosnic
 
@@ -71,6 +85,26 @@ services:
     image: postgres:18-alpine
     container_name: mosnic-postgres
     restart: unless-stopped
+    logging: *default-logging
+    # 1.35.3 tuning for the 1 GiB cap below (was 0.50 CPU/512 MiB,
+    # peak at cap + 163 s throttled). List form: the postgres image
+    # entrypoint execs `postgres` with these -c settings; no shell.
+    # effective_cache_size is a planner estimate (incl. OS page cache
+    # on the 7.8 GiB host), not an allocation inside the container.
+    command:
+      - postgres
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - effective_cache_size=1GB
+      - -c
+      - work_mem=16MB
+      - -c
+      - maintenance_work_mem=128MB
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - wal_compression=on
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-nnic}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
@@ -88,8 +122,8 @@ services:
     deploy:
       resources:
         limits:
-          cpus: "0.50"
-          memory: 512M
+          cpus: "1.00"
+          memory: 1024M
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nnic} -d ${POSTGRES_DB:-nnic}"]
       interval: 10s
@@ -101,6 +135,7 @@ services:
     image: redis:7-alpine
     container_name: mosnic-redis
     restart: unless-stopped
+    logging: *default-logging
     command: redis-server --appendonly yes
     volumes:
       - nnic_redis_data:/data
@@ -127,6 +162,7 @@ services:
     image: mosnic-backend:1.0
     container_name: mosnic-backend
     restart: unless-stopped
+    logging: *default-logging
     # Docker-socket access for GET /api/v1/system/docker (deploy fix
     # 2026-11-28): the socket is root:docker 660 on the host, and the
     # backend runs as uid 10001, so without this the endpoint returns
@@ -155,6 +191,8 @@ services:
       MAX_CONCURRENT_SCANS: ${MAX_CONCURRENT_SCANS:-3}
       SCAN_OUTPUT_DIR: /app/reports/scans
       REPORTS_DIR: /app/reports
+      # 1.30.14 topology map: DB-IP Lite MMDB files (nnic_geo_data).
+      GEO_DATA_DIR: /app/data/geo
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-587}
       SMTP_USER: ${SMTP_USER:-}
@@ -170,6 +208,17 @@ services:
       VULN_UPDATE_HOUR: ${VULN_UPDATE_HOUR:-3}
       VULN_UPDATE_MINUTE: ${VULN_UPDATE_MINUTE:-0}
       NVD_API_KEY: ${NVD_API_KEY:-}
+      # 1.33.0 BloodHound CE (internal only — no published ports
+      # on the CE/Neo4j/Postgres services below). Passwords are
+      # generated by install.sh into the live .env; compose
+      # fails loud when absent. Never the CE default admin password.
+      BLOODHOUND_API_URL: http://mosnic-bloodhound:8080
+      BLOODHOUND_ADMIN_USER: ${BLOODHOUND_ADMIN_USER:-admin}
+      BLOODHOUND_ADMIN_PASSWORD: ${BLOODHOUND_ADMIN_PASSWORD:?BLOODHOUND_ADMIN_PASSWORD must be set in .env (generated by install.sh)}
+      BLOODHOUND_NEO4J_URL: bolt://mosnic-bloodhound-graph:7687
+      BLOODHOUND_NEO4J_USER: neo4j
+      BLOODHOUND_NEO4J_PASSWORD: ${BLOODHOUND_NEO4J_PASSWORD:?BLOODHOUND_NEO4J_PASSWORD must be set in .env (generated by install.sh)}
+      BLOODHOUND_NEO4J_HEAP: ${BLOODHOUND_NEO4J_HEAP:-512m}
     ports:
       - "${BACKEND_PORT:-8001}:8000"
     volumes:
@@ -191,13 +240,25 @@ services:
       # entrypoint also writes the self-signed TLS material here at
       # first start, and the backend keeps rsyslog.conf.prev.
       - nnic_syslog_config:/srv/syslog-config
+      # 1.30.14 topology map: DB-IP Lite MMDB files, downloaded by
+      # the worker, read (mmap) by the backend.
+      - nnic_geo_data:/app/data/geo
+      # RADIUS server (1.37.0): generated FreeRADIUS
+      # bundle (staging/current/previous), shared with mosnic-radius.
+      # Secret-bearing files are written mode 0600 by the backend.
+      - nnic_radius_config:/srv/radius-config
+      # TACACS+ server (1.38.0): generated tac_plus-ng config
+      # (current/previous, 0600) + daemon logs, shared with
+      # mosnic-tacacs.
+      - nnic_tacacs_config:/srv/tacacs-config
     networks:
       - mosnic-net
     deploy:
       resources:
         limits:
-          cpus: "0.75"
-          memory: 512M
+          # 1.35.3: was 0.75 CPU/512 MiB (97% mem peak, 93 s throttled).
+          cpus: "1.00"
+          memory: 768M
     healthcheck:
       test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=5)\""]
       interval: 15s
@@ -227,6 +288,7 @@ services:
       - "6343:6343/udp"
       - "4739:4739/udp"
     restart: unless-stopped
+    logging: *default-logging
     command: celery -A worker.celery_app worker --loglevel=info -Q scans --concurrency=${MAX_CONCURRENT_SCANS:-3}
     cap_add:
       - NET_RAW
@@ -244,6 +306,10 @@ services:
       SECRET_KEY: ${SECRET_KEY:?SECRET_KEY must be set in .env}
       ALLOWED_TARGET_NETWORKS: ${ALLOWED_TARGET_NETWORKS:-127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
       MAX_CONCURRENT_SCANS: ${MAX_CONCURRENT_SCANS:-3}
+      # 1.35.3: recycle prefork children to bound leaked RSS (see
+      # worker/celery_app.py). Scanner cap is 2 GiB; 512 MiB/child.
+      CELERY_WORKER_MAX_TASKS_PER_CHILD: ${CELERY_SCANNER_MAX_TASKS_PER_CHILD:-25}
+      CELERY_WORKER_MAX_MEMORY_PER_CHILD_KB: ${CELERY_SCANNER_MAX_MEMORY_PER_CHILD_KB:-524288}
       SCAN_OUTPUT_DIR: /app/reports/scans
       REPORTS_DIR: /app/reports
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
@@ -308,10 +374,23 @@ services:
       # ship inside the image at /app/scanner/wordlists (see
       # scanner/gobuster_runner.py resolve_wordlist).
       WORDLIST_DIR: /app/wordlists
+      # 1.33.0 BloodHound CE (internal only — no published ports
+      # on the CE/Neo4j/Postgres services below). Passwords are
+      # generated by install.sh into the live .env; compose
+      # fails loud when absent. Never the CE default admin password.
+      BLOODHOUND_API_URL: http://mosnic-bloodhound:8080
+      BLOODHOUND_ADMIN_USER: ${BLOODHOUND_ADMIN_USER:-admin}
+      BLOODHOUND_ADMIN_PASSWORD: ${BLOODHOUND_ADMIN_PASSWORD:?BLOODHOUND_ADMIN_PASSWORD must be set in .env (generated by install.sh)}
+      BLOODHOUND_NEO4J_URL: bolt://mosnic-bloodhound-graph:7687
+      BLOODHOUND_NEO4J_USER: neo4j
+      BLOODHOUND_NEO4J_PASSWORD: ${BLOODHOUND_NEO4J_PASSWORD:?BLOODHOUND_NEO4J_PASSWORD must be set in .env (generated by install.sh)}
+      BLOODHOUND_NEO4J_HEAP: ${BLOODHOUND_NEO4J_HEAP:-512m}
+      GEO_DATA_DIR: /app/data/geo
     volumes:
       - nnic_reports:/app/reports
       - nnic_nuclei_templates:/nuclei-templates
       - nnic_wordlists:/app/wordlists
+      - nnic_geo_data:/app/data/geo:ro
     networks:
       - mosnic-net
     deploy:
@@ -319,8 +398,10 @@ services:
         limits:
           cpus: "0.75"
           # Nuclei needs this: the full 14.5k-template set OOM-kills
-          # the nuclei subprocess at 512M. Do not lower without
-          # re-testing a real vulnerability scan.
+          # the nuclei subprocess at 512M (exit -9, scan FAILED loud,
+          # seen live 2026-11-28). 2G fits the host (3.8G RAM, ~2.5G
+          # available at deploy time); do not lower without re-testing
+          # a real vulnerability scan.
           memory: 2G
     # No HTTP port by design. Scanner health is reported through the
     # backend's /api/v1/scans/status endpoint and Celery worker logs.
@@ -333,6 +414,7 @@ services:
     image: zaproxy/zap-bare
     container_name: nnic-zap
     restart: unless-stopped
+    logging: *default-logging
     command: zap.sh -daemon -host 0.0.0.0 -port 8090 -config api.key=${ZAP_API_KEY:?ZAP_API_KEY must be set in .env} -config api.addrs.addr.name=.* -config api.addrs.addr.regex=true
     environment:
       ZAP_API_KEY: ${ZAP_API_KEY:?ZAP_API_KEY must be set in .env}
@@ -364,7 +446,7 @@ services:
     # The pin lives in .env — NOT here — because a bundle extract
     # never overwrites the live .env, so the pin survives full app
     # upgrades; a pin edited only in this file would be reverted by
-    # the next bundle deploy. The nightly vuln-data updater checks
+    # the next bundle upgrade. The nightly vuln-data updater checks
     # Docker Hub for a newer tag and, when one exists, updates the
     # pin + recreates this service automatically via the upgrader's
     # POST /msf-update (scripts/msf_update.sh) — see
@@ -372,6 +454,7 @@ services:
     image: metasploitframework/metasploit-framework:${MSF_IMAGE_TAG:-6.5.13}
     container_name: mosnic-metasploit
     restart: unless-stopped
+    logging: *default-logging
     command: /usr/src/metasploit-framework/msfrpcd -U ${METASPLOIT_RPC_USER:-msf} -P ${METASPLOIT_RPC_PASSWORD:?METASPLOIT_RPC_PASSWORD must be set in .env} -a 0.0.0.0 -p 55553 -S -n -f -t 3600
     environment:
       METASPLOIT_RPC_PASSWORD: ${METASPLOIT_RPC_PASSWORD:?METASPLOIT_RPC_PASSWORD must be set in .env}
@@ -406,6 +489,7 @@ services:
     image: mosnic-worker:1.0
     container_name: mosnic-worker
     restart: unless-stopped
+    logging: *default-logging
     # Queues VERIFIED against worker/celery_app.py task_routes:
     # reports (generate_report) + notifications (send_notification).
     # Scan tasks route to `scans` and belong to nmap-scanner only.
@@ -430,7 +514,15 @@ services:
       SMTP_FROM: ${SMTP_FROM:-mosnic@localhost}
       SCAN_OUTPUT_DIR: /app/reports/scans
       REPORTS_DIR: /app/reports
+      # 1.30.14 topology map: the worker downloads DB-IP Lite into
+      # the shared nnic_geo_data volume the backend reads.
+      GEO_DATA_DIR: /app/data/geo
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      # 1.35.3: recycle prefork children to bound leaked RSS (see
+      # worker/celery_app.py). Worker cap is 512 MiB, concurrency 2;
+      # 256 MiB/child leaves room for the main process.
+      CELERY_WORKER_MAX_TASKS_PER_CHILD: ${CELERY_WORKER_MAX_TASKS_PER_CHILD:-50}
+      CELERY_WORKER_MAX_MEMORY_PER_CHILD_KB: ${CELERY_WORKER_MAX_MEMORY_PER_CHILD_KB:-262144}
       # Vulnerability-data updater (1.7.0): the worker runs the
       # orchestrator (reports queue) — it talks msfrpc directly to
       # reload the Metasploit module cache + read version/counts, so
@@ -445,8 +537,21 @@ services:
       # (services/vuln_updates.py) compares this against Docker Hub.
       MSF_IMAGE_TAG: ${MSF_IMAGE_TAG:-6.5.13}
       NVD_API_KEY: ${NVD_API_KEY:-}
+      # 1.33.0 BloodHound CE (internal only — no published ports
+      # on the CE/Neo4j/Postgres services below). Passwords are
+      # generated by install.sh into the live .env; compose
+      # fails loud when absent. Never the CE default admin password.
+      BLOODHOUND_API_URL: http://mosnic-bloodhound:8080
+      BLOODHOUND_ADMIN_USER: ${BLOODHOUND_ADMIN_USER:-admin}
+      BLOODHOUND_ADMIN_PASSWORD: ${BLOODHOUND_ADMIN_PASSWORD:?BLOODHOUND_ADMIN_PASSWORD must be set in .env (generated by install.sh)}
+      BLOODHOUND_NEO4J_URL: bolt://mosnic-bloodhound-graph:7687
+      BLOODHOUND_NEO4J_USER: neo4j
+      BLOODHOUND_NEO4J_PASSWORD: ${BLOODHOUND_NEO4J_PASSWORD:?BLOODHOUND_NEO4J_PASSWORD must be set in .env (generated by install.sh)}
+      BLOODHOUND_NEO4J_HEAP: ${BLOODHOUND_NEO4J_HEAP:-512m}
     volumes:
       - nnic_reports:/app/reports
+      # 1.30.14 topology map: the worker downloads DB-IP Lite here.
+      - nnic_geo_data:/app/data/geo
     networks:
       - mosnic-net
     deploy:
@@ -467,6 +572,7 @@ services:
     image: mosnic-worker:1.0
     container_name: mosnic-scheduler
     restart: unless-stopped
+    logging: *default-logging
     command: celery -A worker.celery_app beat --loglevel=info
     depends_on:
       postgres:
@@ -510,6 +616,7 @@ services:
     image: mosnic-upgrader:1.0
     container_name: mosnic-upgrader
     restart: unless-stopped
+    logging: *default-logging
     environment:
       SECRET_KEY: ${SECRET_KEY:?SECRET_KEY must be set in .env}
       JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
@@ -543,6 +650,7 @@ services:
     image: mosnic-frontend:1.0
     container_name: mosnic-frontend
     restart: unless-stopped
+    logging: *default-logging
     depends_on:
       - backend
     ports:
@@ -567,15 +675,16 @@ services:
     image: nginx:alpine
     container_name: mosnic-nginx
     restart: unless-stopped
+    logging: *default-logging
     depends_on:
       backend:
         condition: service_started
       frontend:
         condition: service_started
     ports:
-      # Deliberately NOT 80/443, so MosNIC can share a host with
-      # other services: http://<host>:8080/ and
-      # https://<host>:8443/ (self-signed by default).
+      # Deliberately NOT 80/443 — another service already owns those on
+      # this host. MosNIC lives at http://192.168.1.23:8080/ and
+      # https://192.168.1.23:8443/ (1.17.6, self-signed).
       - "${HTTP_PORT:-8080}:80"
       - "${HTTPS_PORT:-8443}:443"
     volumes:
@@ -603,7 +712,7 @@ services:
   # Devices send logs TO MosNIC on 514 UDP / 514 TCP / 6514 TLS;
   # rsyslog writes straight to Postgres via ompgsql (no new DB,
   # no queue). LAN-ONLY binding: every port is published on
-  # ${HOST_LAN_IP} (the deploy driver detects the LAN IP and sets it
+  # ${HOST_LAN_IP} (the installer detects the LAN IP and sets it
   # in the live .env — without it the ports would bind all interfaces
   # and the host's public IP would answer syslog). The receiver runs
   # only the generated config; the backend regenerates it on every
@@ -615,6 +724,7 @@ services:
     image: mosnic-syslog:1.0
     container_name: mosnic-syslog
     restart: unless-stopped
+    logging: *default-logging
     depends_on:
       postgres:
         condition: service_started
@@ -661,6 +771,169 @@ services:
       retries: 3
       start_period: 20s
 
+  # 1.33.0 BloodHound CE (brief §2.3): three internal-only
+  # services. NO published ports on any of them — the CE UI/API
+  # and the graph are reachable only on mosnic-net (backend import
+  # + scanner collect upload). Cypher mutations are OFF. The three
+  # passwords are generated by install.sh into the live
+  # .env (never the CE default); compose fails loud when absent.
+  # Backend/scanner/worker do NOT hard-depend on these: the engine
+  # is off by default and MosNIC must start even if CE is down —
+  # a collect/import then fails loud naming CE unavailable.
+  mosnic-bloodhound:
+    image: specterops/bloodhound:9.10.1
+    container_name: mosnic-bloodhound
+    restart: unless-stopped
+    logging: *default-logging
+    depends_on:
+      mosnic-bloodhound-graph:
+        condition: service_healthy
+      mosnic-bloodhound-db:
+        condition: service_healthy
+    environment:
+      bhe_graph_driver: neo4j
+      bhe_enable_cypher_mutations: "false"
+      bhe_disable_cypher_complexity_limit: "false"
+      bhe_database_connection: "user=bloodhound password=${BLOODHOUND_DB_PASSWORD:?BLOODHOUND_DB_PASSWORD must be set in .env (generated by install.sh)} dbname=bloodhound host=mosnic-bloodhound-db"
+      bhe_neo4j_connection: "neo4j://neo4j:${BLOODHOUND_NEO4J_PASSWORD:?BLOODHOUND_NEO4J_PASSWORD must be set in .env (generated by install.sh)}@mosnic-bloodhound-graph:7687/"
+      bhe_recreate_default_admin: "false"
+      bhe_default_admin_password: ${BLOODHOUND_ADMIN_PASSWORD:?BLOODHOUND_ADMIN_PASSWORD must be set in .env (generated by install.sh)}
+      bhe_default_admin_email_address: mosnic@localhost
+      bhe_default_admin_first_name: MosNIC
+      bhe_default_admin_last_name: Admin
+      bhe_default_admin_expire_now: "false"
+    networks:
+      - mosnic-net
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 1280M
+
+  mosnic-bloodhound-graph:
+    image: neo4j:4.4.42
+    container_name: mosnic-bloodhound-graph
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      NEO4J_AUTH: "neo4j/${BLOODHOUND_NEO4J_PASSWORD:?BLOODHOUND_NEO4J_PASSWORD must be set in .env (generated by install.sh)}"
+      NEO4J_dbms_allow__upgrade: "true"
+      NEO4J_dbms_memory_heap_initial__size: ${BLOODHOUND_NEO4J_HEAP:-512m}
+      NEO4J_dbms_memory_heap_max__size: ${BLOODHOUND_NEO4J_HEAP:-512m}
+      NEO4J_dbms_memory_pagecache_size: "128m"
+    volumes:
+      - nnic_bloodhound_graph:/data
+    networks:
+      - mosnic-net
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 896M
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:7474/ || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  mosnic-bloodhound-db:
+    image: postgres:18
+    container_name: mosnic-bloodhound-db
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      POSTGRES_USER: bloodhound
+      POSTGRES_PASSWORD: ${BLOODHOUND_DB_PASSWORD:?BLOODHOUND_DB_PASSWORD must be set in .env (generated by install.sh)}
+      POSTGRES_DB: bloodhound
+    volumes:
+      - nnic_bloodhound_appdb:/var/lib/postgresql
+    networks:
+      - mosnic-net
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 256M
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bloodhound -d bloodhound -h 127.0.0.1 -p 5432"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # RADIUS server (managed FreeRADIUS), 1.37.0.
+  # DISABLED BY DEFAULT: the "radius" compose profile means a plain
+  # `docker compose up -d` never starts this service and never
+  # publishes UDP 1812/1813. Enabling is explicit and two-step:
+  #   1. Turn the service on in MosNIC (RADIUS server page) and
+  #      promote a validated config bundle.
+  #   2. On the host: docker compose --profile radius up -d mosnic-radius
+  #      (recreate publishes 1812/1813 on HOST_LAN_IP only; compose
+  #      cannot toggle published ports dynamically, so disabling is
+  #      `docker compose stop mosnic-radius` / profile-less recreate).
+  # Never WAN-forward RADIUS. Keep local break-glass admin on every
+  # NAS. Image pinned to FreeRADIUS 3.2.x line; verify the exact tag
+  # at deploy/rebase time (not pulled in this isolated build).
+  mosnic-radius:
+    image: freeradius/freeradius-server:3.2.5
+    container_name: mosnic-radius
+    profiles: ["radius"]
+    restart: unless-stopped
+    logging: *default-logging
+    command: ["freeradius", "-f", "-d", "/srv/radius-config/current"]
+    ports:
+      - "${HOST_LAN_IP:-0.0.0.0}:1812:1812/udp"
+      - "${HOST_LAN_IP:-0.0.0.0}:1813:1813/udp"
+    volumes:
+      - nnic_radius_config:/srv/radius-config:ro
+    networks:
+      - mosnic-net
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+
+  # TACACS+ server (managed tac_plus-ng) — 1.38.0.
+  # DISABLED BY DEFAULT: the "tacacs" compose profile means a plain
+  # `docker compose up -d` never starts this service and never
+  # publishes TCP/49. Enabling is explicit and two-step:
+  #   1. Complete break-glass checklist, turn on in MosNIC
+  #      (TACACS+ server page), promote a validated config.
+  #   2. On the host: docker compose --profile tacacs up -d mosnic-tacacs
+  #      (publishes TCP/49 on HOST_LAN_IP only; disabling is
+  #      `docker compose stop mosnic-tacacs`).
+  # Legacy TACACS+ is obfuscation, not encryption: trusted
+  # management network only, never WAN-forward. Keep a local
+  # break-glass admin on every device. Daemon pinned to upstream
+  # commit e7a6eead2f3f32058f69708dc9d4dffaf4f20c1e (tacacs/Dockerfile);
+  # image not built in this isolated build — harness proof required
+  # before live enable.
+  mosnic-tacacs:
+    build:
+      context: .
+      dockerfile: ./tacacs/Dockerfile
+    image: mosnic-tacacs:1.38.0
+    container_name: mosnic-tacacs
+    profiles: ["tacacs"]
+    restart: unless-stopped
+    logging: *default-logging
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      - "${HOST_LAN_IP:-0.0.0.0}:49:49/tcp"
+    volumes:
+      - nnic_tacacs_config:/srv/tacacs-config
+    networks:
+      - mosnic-net
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+
 networks:
   mosnic-net:
     name: mosnic-net
@@ -696,3 +969,21 @@ volumes:
     name: nnic_syslog_spool
   nnic_syslog_logs:
     name: nnic_syslog_logs
+  # 1.30.14 topology map: DB-IP Lite City/ASN/Country MMDB files
+  # (~145 MB, downloaded monthly by the worker — never shipped with
+  # a release). Backend reads, worker writes.
+  nnic_geo_data:
+    name: nnic_geo_data
+  # 1.33.0 BloodHound: Neo4j graph data + CE app database.
+  # Deleting a domain does NOT purge these; graph purge is a
+  # separate confirmed volume action (brief §11).
+  nnic_bloodhound_graph:
+    name: nnic_bloodhound_graph
+  nnic_bloodhound_appdb:
+    name: nnic_bloodhound_appdb
+  # RADIUS server generated config bundle (1.37.0).
+  nnic_radius_config:
+    name: nnic_radius_config
+  # TACACS+ server generated config + logs (1.38.0).
+  nnic_tacacs_config:
+    name: nnic_tacacs_config

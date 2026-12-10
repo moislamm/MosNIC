@@ -20,7 +20,7 @@ COPY worker ./worker
 # verification 2026-11-28 — no Dockerfile copied it).
 COPY VERSION ./VERSION
 RUN useradd -m -u 10001 mosnic && chown -R mosnic:mosnic /app \
-    && mkdir -p /app/reports/scans /app/backups /app/snapshots && chown -R mosnic:mosnic /app/reports /app/backups /app/snapshots
+    && mkdir -p /app/reports/scans /app/backups /app/snapshots /app/data/geo && chown -R mosnic:mosnic /app/reports /app/backups /app/snapshots /app/data/geo
 # /app/snapshots: the disk guard in backend/app/services/snapshots.py
 # stats this path (fail-closed to 0 free bytes when it is missing —
 # Pass 2, 2026-11-28: every backend upgrade 409d "0 bytes free"

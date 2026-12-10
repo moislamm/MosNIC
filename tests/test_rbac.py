@@ -185,14 +185,12 @@ def test_catalogue_has_34_contract_keys_plus_two_adopted():
     # + 1 patch.view key (1.28.0, parallel matching-engine build)
     # + 8 config drift keys (1.29.0)
     # + 1 updates.manage key (1.30.0, superadmin-only)
-    # + 1 masterscan.view key (1.30.0, catalogued but UNGRANTED —
-    # in the groups, in no role, not in ALL_PERMISSIONS).
+    # + 1 masterscan.view key (1.30.0, then catalogued but UNGRANTED).
     # + 2 traffic keys (1.30.5, NetFlow: traffic.view + traffic.manage).
-    assert len(keys) == len(set(keys)) == 213
-    # 1.30.0: masterscan.view is catalogued but UNGRANTED — it is in
-    # the groups and in no BASE_ROLES set, so ALL_PERMISSIONS (the
-    # grantable set) is the group keys minus that one key.
-    assert set(ALL_PERMISSIONS) == set(keys) - {"masterscan.view"}
+    # + 6 further masterscan keys (1.30.11 Master Scan), and
+    # masterscan.view is now granted — no ungranted keys remain.
+    assert len(keys) == len(set(keys)) == 263
+    assert set(ALL_PERMISSIONS) == set(keys)
     # The 34 contract keys are all present.
     contract = {
         "dashboard.view", "system.view", "audit.view",
@@ -217,9 +215,11 @@ def test_catalogue_has_34_contract_keys_plus_two_adopted():
     # view/review/merge/export only, so its run/cancel/import/
     # archive/delete keys do not exist and must never be invented.
     # 1.29.0 Config drift: a 23rd spec (+7) — 161 total.
+    # 1.32.0 NetExec: a 24th spec (+7 uniform) — 168 total; its 3
+    # pentest.netexec.* tier keys sit outside the uniform actions.
     from backend.app.engines import ENGINE_ACTIONS, ENGINE_SPECS
     engine_keys = {f"{slug}.{a}" for slug in ENGINE_SPECS for a in ENGINE_ACTIONS}
-    assert len(engine_keys) == 161
+    assert len(engine_keys) == 182
     corr_non_actions = {"correlation.run", "correlation.cancel",
                         "correlation.import", "correlation.archive",
                         "correlation.delete"}
@@ -249,7 +249,7 @@ def test_base_role_default_sets_match_contract():
     # has no run/cancel/import/archive/delete keys at all.
     dd_delete = {f"{s}.delete" for s in (
         "neighbours", "wmi", "sweep", "zeroconf", "banner", "flow",
-        "firewall", "ssh", "config_drift")}
+        "firewall", "ssh", "config_drift", "traceroute")}
     corr_non_actions = {"correlation.run", "correlation.cancel",
                         "correlation.import", "correlation.archive",
                         "correlation.delete"}
@@ -265,6 +265,20 @@ def test_base_role_default_sets_match_contract():
         # traffic.manage is superadmin-only (narrowest grant: the
         # brief left manager open pending Mo's answer, none came).
         "traffic.view",
+        # 1.30.11 Master Scan: masterscan.view for all roles incl.
+        # junior; run-tier keys start at senior (below).
+        "masterscan.view",
+        # 1.32.0 NetExec: junior holds the Check tier key only
+        # (netexec.view arrives via engine_view).
+        "pentest.netexec.check",
+        # 1.34.0 Traceroute: junior private/LAN run (view via engine_view).
+        "traceroute.run",
+        # 1.35.0 NetBox write-back: junior view only.
+        "netbox.view",
+        # RADIUS server (1.37.0): junior view only.
+        "radius_server.view",
+        # TACACS+ server (1.38.0): junior view only.
+        "tacacs.view",
     } | engine_view
     assert set(BASE_ROLES["senior"]["permissions"]) == (
         set(BASE_ROLES["junior"]["permissions"]) | {
@@ -281,18 +295,51 @@ def test_base_role_default_sets_match_contract():
             # sees firewall rules, and manages discovery credentials.
             "correlation.review", "discovery.credentials",
             "firewall.rules",
+            # 1.30.11 Master Scan run tier (delete included at senior,
+            # unlike the Deep Discovery methods).
+            "masterscan.run", "masterscan.cancel", "masterscan.restart",
+            "masterscan.export", "masterscan.archive", "masterscan.delete",
+            # 1.32.0 NetExec Prove/Full tier keys start at senior
+            # (uniform netexec.* arrive via engine_all).
+            "pentest.netexec.prove", "pentest.netexec.full",
+            # 1.33.0 BloodHound extra keys start at senior
+            # (uniform bloodhound.* arrive via engine_all).
+            "bloodhound.collect.scoped", "bloodhound.collect.full",
+            "bloodhound.query.sensitive",
+            # 1.34.0 Traceroute public key starts at senior.
+            "traceroute.run.public",
+            # 1.35.0 NetBox write-back sync starts at senior.
+            "netbox.sync",
+            # RADIUS server (1.37.0): test starts at senior.
+            "radius_server.test",
+            # TACACS+ server (1.38.0): accounting view starts at senior.
+            "tacacs.view_accounting",
         } | (engine_all - engine_view - dd_delete - corr_non_actions))
     assert set(BASE_ROLES["manager"]["permissions"]) == (
         set(BASE_ROLES["senior"]["permissions"]) | {
             "reports.delete", "inventory.delete", "notifications.manage",
             "users.view", "users.manage", "purge.run", "scans.purge",
             "pentest.metasploit.prove", "pentest.metasploit.full", "settings.view",
+            # 1.33.1 Nuclei Full starts at manager.
+            "vuln.nuclei.full",
             # 1.27.0 Deep Discovery: manager merges duplicate devices
             # and manages discovery polling.
             "correlation.merge", "discovery.polling",
             # 1.29.0 Config drift: baseline approval is a manager
             # decision (brief §8.2); delete stays superadmin-only.
             "config.approve",
+            # 1.34.0 Traceroute delete starts at manager.
+            "traceroute.delete",
+            # 1.35.0 NetBox write-back resolve starts at manager
+            # (configure is superadmin-only).
+            "netbox.resolve",
+            # RADIUS server (1.37.0): manage starts at manager
+            # (secrets is superadmin-only).
+            "radius_server.manage",
+            # TACACS+ server (1.38.0): manage users/clients/policies +
+            # export start at manager (manage_service superadmin-only).
+            "tacacs.manage_users", "tacacs.manage_clients",
+            "tacacs.manage_policies", "tacacs.export_accounting",
         })
     assert set(BASE_ROLES["superadmin"]["permissions"]) == set(ALL_PERMISSIONS)
     assert set(BASE_ROLES) == {"junior", "senior", "manager", "superadmin"}
@@ -554,8 +601,9 @@ def test_roles_catalogue_endpoint(rbac):
     # + 56 Deep Discovery keys (1.27.0)
     # + 7 ssh keys (1.28.0) + 1 patch.view key (1.28.0, parallel build)
     # + 8 config drift keys (1.29.0)
-    # + 2 traffic keys (1.30.5, NetFlow: traffic.view + traffic.manage).
-    assert len(body["all_permissions"]) == 212
+    # + 2 traffic keys (1.30.5, NetFlow: traffic.view + traffic.manage)
+    # + 7 Master Scan keys (1.30.11, migration 0048).
+    assert len(body["all_permissions"]) == 263
     assert set(body["all_permissions"]) == set(ALL_PERMISSIONS)
     assert {g["group"] for g in body["groups"]} >= {
         "Dashboard & System", "Scans", "Inventory",

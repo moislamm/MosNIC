@@ -5,11 +5,19 @@ import enum
 import uuid
 from datetime import datetime
 
+# UUID below is the generic Uuid, NOT
+# sqlalchemy.dialects.postgresql.UUID: both compile to native UUID
+# on Postgres and bind/return uuid.UUID objects, but the PG type's
+# SQLite DDL name is literally "UUID", which SQLite gives NUMERIC
+# affinity — a UUID whose 32 hex chars are all digits was silently
+# stored as a REAL (float) and then crashed result processing
+# ('float' object has no attribute 'replace', seen in traffic
+# aggregation). Generic Uuid compiles to CHAR(32) on SQLite (TEXT
+# affinity), storing the same 32-char hex losslessly.
 from sqlalchemy import (
-    BigInteger, Boolean, Column, DateTime, Enum, Float, ForeignKey, Integer, JSON, String, Text,
-    UniqueConstraint,
+    BigInteger, Boolean, Column, DateTime, Enum, Float, ForeignKey, Index, Integer, JSON, String, Text,
+    UniqueConstraint, Uuid as UUID,
 )
-from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 
 from .database import Base
@@ -101,6 +109,11 @@ class User(Base):
     role_id = Column(UUID(as_uuid=True), ForeignKey("roles.id"), nullable=False)
     role = relationship("Role", back_populates="users")
     is_active = Column(Boolean, default=True, nullable=False)
+    # How the account signs in / was provisioned (Alembic 0055):
+    # local | radius | tacacs | sso. Refreshed on external logins;
+    # never demotes/promotes admin/superadmin (auth.py rule).
+    auth_source = Column(String(20), default="local", nullable=False,
+                         server_default="local")
     failed_logins = Column(Integer, default=0, nullable=False)
     locked_until = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
@@ -151,6 +164,10 @@ class Scan(Base):
     # "vulnerability" implies True at creation time (schemas.ScanCreate).
     # Added by Alembic 0003; plain Boolean — no enum involved.
     vulnerability_scan = Column(Boolean, default=False, nullable=False)
+    # Nuclei Full mode (1.33.1, Alembic 0051): per-scan opt-in only,
+    # never inherited from a profile/schedule/Master Scan.
+    nuclei_full_mode = Column(Boolean, default=False, nullable=False)
+    nuclei_full_confirmed = Column(Boolean, default=False, nullable=False)
     # ZAP stage (scanner/zap_runner.py) + Metasploit stage (plumbing in
     # scanner/nmap_runner.py; runner added by a later worker). Added by
     # Alembic 0004. metasploit_mode is 'check'|'prove'|'full' (default
@@ -231,6 +248,91 @@ class Scan(Base):
     archived_at = Column(DateTime, nullable=True)
     profile = relationship("ScanProfile")
     findings = relationship("VulnerabilityFinding", back_populates="scan")
+
+
+# --- 1.30.11 Master Scan (Alembic 0048) -------------------------------------
+# A master run is a CONTAINER of heterogeneous stage runs that already
+# live in many different tables (engine run tables + scans) — it is
+# deliberately NOT a Scan row (one scan_type / one stage string /
+# one celery_task_id cannot hold a chain). Plain VARCHAR/JSON/Boolean/
+# DateTime only — NEVER a Postgres ENUM (the 0002 trap). Statuses are
+# plain strings validated in the service, not the DB.
+class MasterRun(Base):
+    """One master scan: the frozen plan + lifecycle (brief §1.1).
+
+    `plan` is frozen at creation (engines, order/groups, handoff
+    toggles, per-engine options) — a later Settings change must not
+    rewrite a running plan. `locked_until` is the poller's guard
+    (§1.2): set by check_master_scans, expired after 120 s, so a
+    crashed poller cannot wedge a run forever.
+    """
+    __tablename__ = "master_runs"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    name = Column(String(255), nullable=True)
+    targets = Column(JSON, nullable=False, default=list)
+    expanded_targets = Column(JSON, nullable=True)
+    mode = Column(String(20), nullable=False, default="smart")
+    status = Column(String(20), nullable=False, default="pending", index=True)
+    stage = Column(String(100), nullable=True)
+    progress_note = Column(Text, nullable=True)
+    plan = Column(JSON, nullable=False, default=dict)
+    options = Column(JSON, nullable=False, default=dict)
+    has_failures = Column(Boolean, default=False, nullable=False)
+    warnings = Column(JSON, nullable=False, default=list)
+    error = Column(Text, nullable=True)
+    celery_task_id = Column(String(255), nullable=True)
+    locked_until = Column(DateTime, nullable=True)
+    created_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    started_at = Column(DateTime, nullable=True)
+    ended_at = Column(DateTime, nullable=True)
+    elapsed_seconds = Column(Float, nullable=True)
+    archived = Column(Boolean, default=False, nullable=False)
+    archived_at = Column(DateTime, nullable=True)
+    stages = relationship("MasterStage", back_populates="master_run",
+                          cascade="all, delete-orphan",
+                          order_by="MasterStage.seq")
+
+
+class MasterStage(Base):
+    """One stage of a master run (brief §1.1).
+
+    `run_id` / `scan_id` carry NO FK — the same deliberate choice as
+    Report.engine_run_id: the id lives in one of many tables. `kind`
+    is "table" (own run table) or "scan" (scans table). `targets` is
+    the stage's own targets (NULL = deferred: resolved at start time
+    from an earlier stage's results, e.g. the masscan stage after
+    OSINT — the R2 handoff); `trigger` is the rule id that created
+    the stage ("plan" for a planned stage) and `trigger_detail` the
+    exact data the rule passed, plus `depends_on_seq` when the stage
+    depends on an earlier stage's output. `result_counts` is the
+    denormalised counts copied from the stage run at completion —
+    the funnel (§7.1) reads these, never recomputed summaries.
+    """
+    __tablename__ = "master_stages"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    master_run_id = Column(UUID(as_uuid=True),
+                           ForeignKey("master_runs.id", ondelete="CASCADE"),
+                           nullable=False, index=True)
+    seq = Column(Integer, nullable=False)
+    engine = Column(String(50), nullable=False)
+    kind = Column(String(20), nullable=False, default="table")
+    run_id = Column(UUID(as_uuid=True), nullable=True)
+    scan_id = Column(UUID(as_uuid=True), nullable=True)
+    status = Column(String(20), nullable=False, default="pending", index=True)
+    stage = Column(String(100), nullable=True)
+    targets = Column(JSON, nullable=True)
+    trigger = Column(String(100), nullable=True)
+    trigger_detail = Column(JSON, nullable=True)
+    depends_on_seq = Column(Integer, nullable=True)
+    error = Column(Text, nullable=True)
+    result_counts = Column(JSON, nullable=True)
+    celery_task_id = Column(String(255), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    started_at = Column(DateTime, nullable=True)
+    ended_at = Column(DateTime, nullable=True)
+    elapsed_seconds = Column(Float, nullable=True)
+    master_run = relationship("MasterRun", back_populates="stages")
 
 
 class Device(Base):
@@ -377,6 +479,8 @@ class InventoryView(Base):
 
 class Port(Base):
     __tablename__ = "ports"
+    # 1.35.3 (0054): open-port counts + topology scope by device+state.
+    __table_args__ = (Index("ix_ports_device_state", "device_id", "state"),)
     id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
     device_id = Column(UUID(as_uuid=True), ForeignKey("devices.id", ondelete="CASCADE"), nullable=False, index=True)
     port = Column(Integer, nullable=False, index=True)
@@ -492,6 +596,9 @@ class ScheduledScan(Base):
     cdp_discovery = Column(Boolean, default=False, nullable=False)
     lldp_discovery = Column(Boolean, default=False, nullable=False)
     wmi_discovery = Column(Boolean, default=False, nullable=False)
+    # Nuclei Full mode (1.33.1): schedules are Safe-only in v1; the
+    # column records that explicitly and defaults False everywhere.
+    nuclei_full_mode = Column(Boolean, default=False, nullable=False)
     next_run = Column(DateTime, nullable=True)
     last_run = Column(DateTime, nullable=True)
     last_status = Column(String(50), nullable=True)
@@ -521,6 +628,11 @@ class Report(Base):
     # scheduled reports) and re-checked at generation time.
     engine = Column(String(50), nullable=True)
     engine_run_id = Column(UUID(as_uuid=True), nullable=True)
+    # 1.30.11 Master Scan (Alembic 0048): the master run this report
+    # was generated from (NULL for every other report type). No FK —
+    # the same polymorphic pattern as engine_run_id. Deleting a
+    # master run nulls this (it never deletes the report).
+    master_run_id = Column(UUID(as_uuid=True), nullable=True)
     format = Column(String(20), nullable=False, default="pdf")  # pdf|csv only (xlsx/json/xml removed 2026-11-28)
     status = Column(String(20), default="pending", nullable=False)  # pending|generating|completed|failed
     file_path = Column(String(500), nullable=True)
@@ -666,6 +778,9 @@ class VulnerabilityFinding(Base):
     (the Metasploit session that PROVED the finding, NULL otherwise).
     """
     __tablename__ = "vulnerability_findings"
+    # 1.35.3 (0054): topology/posture aggregate by device+archived.
+    __table_args__ = (Index("ix_vuln_findings_device_archived",
+                            "device_id", "archived"),)
     id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
     scan_id = Column(UUID(as_uuid=True), ForeignKey("scans.id"), nullable=True, index=True)
     # Alembic 0017: ON DELETE SET NULL — a finding is kept even when
@@ -684,9 +799,19 @@ class VulnerabilityFinding(Base):
     remediation = Column(Text, nullable=True)
     # Alembic 0004 — shared pen-test discriminator + proof fields.
     source = Column(String(20), nullable=False, default="nuclei", index=True)
+    # Nuclei Full mode marker (1.33.1, Alembic 0051).
+    full_mode = Column(Boolean, default=False, nullable=False)
     plain_summary = Column(Text, nullable=True)
     module = Column(String(255), nullable=True)
     session_id = Column(Integer, nullable=True)
+    # 1.30.11 Master Scan (Alembic 0048): the engine run row that
+    # produced this finding, for the polymorphic run-link pattern
+    # (same as Report.engine_run_id — no FK, the id lives in one of
+    # many run tables). store_findings_for_engine() fills it; a
+    # master vulnerability section selects by it (+ scan_id for
+    # Nmap stages). NULL for pre-0048 rows and for findings with no
+    # engine run (Nuclei/ZAP/Metasploit via a scan, MISP IOC).
+    engine_run_id = Column(UUID(as_uuid=True), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
     # Lifecycle (Alembic 0005) — see Scan.
     archived = Column(Boolean, default=False, nullable=False)
@@ -772,6 +897,11 @@ class ScheduledReport(Base):
     # No FK on engine_run_id, for the same polymorphic reason.
     engine = Column(String(50), nullable=True)
     engine_run_id = Column(UUID(as_uuid=True), nullable=True)
+    # 1.30.11 Master Scan (Alembic 0048): same meaning as on Report —
+    # the master run this schedule reports on. NULL = "latest-master"
+    # for a master-type schedule (generate from the most recent
+    # completed master run at run time); a set value pins one run.
+    master_run_id = Column(UUID(as_uuid=True), nullable=True)
     enabled = Column(Boolean, default=True, nullable=False)
     last_run = Column(DateTime, nullable=True)
     last_status = Column(String(50), nullable=True)
@@ -1016,6 +1146,8 @@ class SyslogMinuteRollup(Base):
         UniqueConstraint("source_id", "minute", "src_ip", "dst_ip",
                          "dst_port", "action", "protocol",
                          postgresql_nulls_not_distinct=True),
+        # 1.35.3 (0054): overview range + top-talkers grouping.
+        Index("ix_syslog_minute_rollups_minute_src", "minute", "src_ip"),
     )
 
 
@@ -1322,6 +1454,12 @@ for _slug, _run_table, _result_table in (
     ("firewall", "firewall_runs", "firewall_results"),
     # 1.28.0 authenticated deep scan (Alembic 0039): ssh.
     ("ssh", "ssh_runs", "ssh_results"),
+    # 1.32.0 NetExec (Alembic 0049).
+    ("netexec", "netexec_runs", "netexec_results"),
+    # 1.33.0 BloodHound CE (Alembic 0050).
+    ("bloodhound", "bloodhound_runs", "bloodhound_results"),
+    # 1.34.0 Traceroute (Alembic 0052).
+    ("traceroute", "traceroute_runs", "traceroute_hops"),
 ):
     _make_engine_models(_slug, _run_table, _result_table)
 del _slug, _run_table, _result_table
@@ -1387,6 +1525,31 @@ class EngineCredential(Base):
     last_used_ok = Column(Boolean, nullable=True)
     created_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+# --- 1.33.0 BloodHound CE (Alembic 0050): the domains table.
+# One row = one AD domain MosNIC may collect (brief §4). The graph
+# itself lives in Neo4j + the CE app DB, never here; deleting a
+# domain row does NOT purge the graph (a separate confirmed action)
+# and does not delete run/result history. credential_set_id points
+# at an engine_credentials vault row of kind 'bloodhound'.
+class BloodhoundDomain(Base):
+    __tablename__ = "bloodhound_domains"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    domain = Column(String(255), unique=True, nullable=False, index=True)
+    dc_host = Column(String(255), nullable=True)
+    dc_ip = Column(String(45), nullable=True)
+    scope_default = Column(String(20), default="dc_only", nullable=False)
+    schedule = Column(String(20), default="off", nullable=False)
+    credential_set_id = Column(
+        UUID(as_uuid=True), ForeignKey("engine_credentials.id"),
+        nullable=True)
+    last_collect_at = Column(DateTime, nullable=True)
+    last_object_count = Column(Integer, default=0, nullable=False)
+    created_by = Column(UUID(as_uuid=True), ForeignKey("users.id"),
+                        nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow,
+                        nullable=False)
 
 
 # --- 1.27.0 Deep Discovery (Alembic 0038). Hand-written tables (§4.2).
@@ -1602,6 +1765,8 @@ class FlowRecord(Base):
     """One flow record. Bounded ring — retention enforced by a
     cleanup task (§2.7). Flows NEVER create devices or upgrade links."""
     __tablename__ = "flow_records"
+    # 1.35.3 (0054): topology distinct known-pair aggregate.
+    __table_args__ = (Index("ix_flow_records_src_dst", "src_ip", "dst_ip"),)
     id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
     src_ip = Column(String(45), nullable=False, index=True)
     dst_ip = Column(String(45), nullable=False, index=True)
@@ -1673,6 +1838,9 @@ class TrafficRollup5m(Base):
                          "dst_port", "protocol", "src_device_id",
                          "ownership", "app_label", "domain",
                          postgresql_nulls_not_distinct=True),
+        # 1.35.3 (0054): overview/unidentified range+src grouping
+        # (the unique key starts with collector_id, not bucket).
+        Index("ix_traffic_rollups_5m_bucket_src", "bucket_5m", "src_ip"),
     )
 
 
@@ -1843,6 +2011,9 @@ class ArpEntry(Base):
     the 0028 pattern). A row going stale is not a deletion — only
     last_seen_at stops advancing (brief §4.2 rule 6)."""
     __tablename__ = "arp_entries"
+    # 1.35.3 (0054): latest-ARP-per-IP max join.
+    __table_args__ = (Index("ix_arp_entries_ip_last_seen",
+                            "ip", "last_seen_at"),)
     id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
     ip = Column(String(45), nullable=False, index=True)
     mac = Column(String(17), nullable=False, index=True)  # normalised uppercase colon form
@@ -1923,6 +2094,9 @@ class ConfigDriftFinding(Base):
     drift never feeds the posture score and never double-counts an
     engine's finding."""
     __tablename__ = "config_drift_findings"
+    # 1.35.3 (0054): topology/devices open-drift by device.
+    __table_args__ = (Index("ix_config_drift_status_device",
+                            "status", "device_id"),)
     id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
     device_id = Column(UUID(as_uuid=True), ForeignKey("devices.id", ondelete="SET NULL"),
                        nullable=True, index=True)
@@ -1999,3 +2173,552 @@ class ConfigDriftAssignment(Base):
     method = Column(String(20), nullable=True)  # ssh | api | cloud (NULL = the collector's default)
     updated_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     updated_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+# --- 1.35.0 NetBox write-back (Alembic 0053) -------------------------------
+# Durable sync state for the separately-gated write path. The read-only
+# NetBox browser above is unchanged; these rows record dry-run/apply
+# runs, per-object diff/unresolved items, stored NetBox object IDs and
+# operator mapping rules. No token is ever stored in these tables.
+
+class NetBoxSyncRun(Base):
+    """One dry-run or apply of NetBox write-back."""
+    __tablename__ = "netbox_sync_runs"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    mode = Column(String(20), nullable=False, default="review")  # review|assisted|strict
+    status = Column(String(20), nullable=False, default="dry_run", index=True)
+    # dry_run | applied | partial | failed
+    diff_hash = Column(String(64), nullable=True, index=True)
+    config_snapshot = Column(JSON, nullable=True, default=dict)  # never a token
+    counts = Column(JSON, nullable=True, default=dict)
+    actor_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"),
+                      nullable=True)
+    error = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    applied_at = Column(DateTime, nullable=True)
+    ended_at = Column(DateTime, nullable=True)
+
+
+class NetBoxSyncItem(Base):
+    """One planned/applied/unresolved object in a sync run.
+
+    Unresolved/conflict rows carry a stable queue_key and are upserted
+    across runs, so the unresolved queue is durable and idempotent
+    rather than growing a duplicate per dry-run."""
+    __tablename__ = "netbox_sync_items"
+    __table_args__ = (UniqueConstraint("queue_key", name="uq_netbox_sync_items_queue_key"),)
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    run_id = Column(UUID(as_uuid=True),
+                    ForeignKey("netbox_sync_runs.id", ondelete="CASCADE"),
+                    nullable=True, index=True)
+    queue_key = Column(String(500), nullable=True)
+    object_type = Column(String(50), nullable=False, index=True)
+    mosnic_key = Column(String(500), nullable=False, index=True)
+    device_id = Column(UUID(as_uuid=True), ForeignKey("devices.id", ondelete="SET NULL"),
+                       nullable=True, index=True)
+    action = Column(String(20), nullable=False, index=True)
+    # create | update | noop | unresolved | conflict | held | failed
+    status = Column(String(20), nullable=False, default="planned", index=True)
+    # planned | applied | open | resolved | ignored | failed
+    name = Column(String(500), nullable=True)
+    reason = Column(Text, nullable=True)
+    reason_code = Column(String(100), nullable=True, index=True)
+    actions = Column(JSON, nullable=True, default=list)
+    candidates = Column(JSON, nullable=True, default=list)
+    evidence = Column(JSON, nullable=True, default=dict)
+    payload = Column(JSON, nullable=True, default=dict)
+    field_changes = Column(JSON, nullable=True, default=list)
+    netbox_id = Column(Integer, nullable=True)
+    resolution = Column(JSON, nullable=True, default=dict)
+    resolved_by = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"),
+                         nullable=True)
+    resolved_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow,
+                        nullable=False)
+
+
+class NetBoxObjectLink(Base):
+    """Stored MosNIC -> NetBox object identity, scoped to the NetBox
+    base URL (profile_key) so IDs from one instance are never reused
+    against another."""
+    __tablename__ = "netbox_object_links"
+    __table_args__ = (UniqueConstraint(
+        "profile_key", "object_type", "mosnic_key",
+        name="uq_netbox_object_links_profile_type_key"),)
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    profile_key = Column(String(500), nullable=False, index=True)
+    object_type = Column(String(50), nullable=False, index=True)
+    mosnic_key = Column(String(500), nullable=False, index=True)
+    device_id = Column(UUID(as_uuid=True), ForeignKey("devices.id", ondelete="SET NULL"),
+                       nullable=True, index=True)
+    netbox_id = Column(Integer, nullable=False)
+    last_hash = Column(String(64), nullable=True)
+    managed = Column(JSON, nullable=True, default=dict)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow,
+                        nullable=False)
+    last_seen_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class NetBoxMappingRule(Base):
+    """Operator mapping rule: subnet/hostname/sysLocation -> site,
+    tenant or role. First match by priority wins; the matched rule is
+    recorded in the sync item evidence."""
+    __tablename__ = "netbox_mapping_rules"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    kind = Column(String(20), nullable=False, index=True)  # site|tenant|role
+    match_type = Column(String(30), nullable=False)
+    # cidr | hostname_suffix | hostname_contains | syslocation_contains
+    pattern = Column(String(500), nullable=False)
+    target_name = Column(String(255), nullable=False)
+    target_slug = Column(String(255), nullable=False)
+    priority = Column(Integer, nullable=False, default=100)
+    enabled = Column(Boolean, nullable=False, default=True)
+    created_by = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"),
+                        nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow,
+                        nullable=False)
+
+
+# ---------------------------------------------------------------------------
+# RADIUS server (FreeRADIUS), 1.37.0 (queued after TACACS+/Entra SSO). Default OFF: no rows seeded, no
+# ports published. Secrets are Fernet-encrypted (services/secrets.py),
+# masked on read, never logged. RADIUS users are separate from MosNIC
+# login users; MosNIC Argon2 passwords are never reused here.
+# ---------------------------------------------------------------------------
+
+class RadiusServiceState(Base):
+    """Singleton desired/running state for the managed FreeRADIUS service."""
+    __tablename__ = "radius_service_state"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    key = Column(String(50), unique=True, nullable=False, default="default")
+    enabled = Column(Boolean, nullable=False, default=False)
+    # Desired vs running are separate: enabling in MosNIC does not by
+    # itself publish ports (compose profile + recreate, see brief §2.1).
+    running_state = Column(String(30), nullable=False, default="not_started")
+    # pap | mschapv2_peap | eap_tls | chap_legacy | eap_ttls_pap toggles
+    auth_methods = Column(JSON, nullable=False, default=dict)
+    accounting_retention_days = Column(Integer, nullable=False, default=90)
+    current_config_version_id = Column(
+        UUID(as_uuid=True), ForeignKey("radius_config_versions.id",
+                                      ondelete="SET NULL"), nullable=True)
+    current_config_hash = Column(String(64), nullable=True)
+    last_validation_status = Column(String(50), nullable=True)
+    last_validation_at = Column(DateTime, nullable=True)
+    last_promoted_at = Column(DateTime, nullable=True)
+    last_error = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow,
+                        onupdate=datetime.utcnow, nullable=False)
+
+
+class RadiusClient(Base):
+    """A NAS / authenticator (OPNsense, Omada, switch, AP, VPN, generic)."""
+    __tablename__ = "radius_clients"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    name = Column(String(128), unique=True, nullable=False, index=True)
+    ip_or_cidr = Column(String(64), nullable=False)
+    client_type = Column(String(30), nullable=False, default="generic")
+    # Fernet ciphertext only; plaintext shown once at create/rotate.
+    secret_encrypted = Column(Text, nullable=True)
+    enabled = Column(Boolean, nullable=False, default=True)
+    radsec_enabled = Column(Boolean, nullable=False, default=False)
+    description = Column(Text, nullable=True)
+    break_glass_confirmed = Column(Boolean, nullable=False, default=False)
+    last_seen_at = Column(DateTime, nullable=True)
+    last_auth_result = Column(String(20), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow,
+                        onupdate=datetime.utcnow, nullable=False)
+
+
+class RadiusGroup(Base):
+    __tablename__ = "radius_groups"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    name = Column(String(128), unique=True, nullable=False, index=True)
+    description = Column(Text, nullable=True)
+    reply_attributes = Column(JSON, nullable=False, default=dict)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow,
+                        onupdate=datetime.utcnow, nullable=False)
+
+
+class RadiusUser(Base):
+    """Network user (separate from MosNIC login users).
+
+    Credential material is protocol-aware: PAP/CHAP need reversible
+    material, MS-CHAPv2/PEAP need the NT hash. Both are stored only
+    Fernet-encrypted; the UI must warn about this (brief §2.2).
+    """
+    __tablename__ = "radius_users"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    username = Column(String(128), unique=True, nullable=False, index=True)
+    display_name = Column(String(255), nullable=True)
+    enabled = Column(Boolean, nullable=False, default=True)
+    expires_at = Column(DateTime, nullable=True)
+    credential_type = Column(String(40), nullable=False, default="none")
+    # none | reversible_encrypted+nt_hash_encrypted | certificate
+    password_encrypted = Column(Text, nullable=True)
+    nt_hash_encrypted = Column(Text, nullable=True)
+    certificate_id = Column(UUID(as_uuid=True),
+                            ForeignKey("radius_certificates.id",
+                                       ondelete="SET NULL"), nullable=True)
+    last_auth_at = Column(DateTime, nullable=True)
+    last_auth_result = Column(String(20), nullable=True)
+    failure_count = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow,
+                        onupdate=datetime.utcnow, nullable=False)
+
+
+class RadiusGroupMember(Base):
+    __tablename__ = "radius_group_members"
+    __table_args__ = (UniqueConstraint(
+        "group_id", "user_id", name="uq_radius_group_members_group_user"),)
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    group_id = Column(UUID(as_uuid=True),
+                      ForeignKey("radius_groups.id", ondelete="CASCADE"),
+                      nullable=False, index=True)
+    user_id = Column(UUID(as_uuid=True),
+                     ForeignKey("radius_users.id", ondelete="CASCADE"),
+                     nullable=False, index=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class RadiusPolicy(Base):
+    """Ordered first-match policy; default outcome is reject."""
+    __tablename__ = "radius_policies"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    name = Column(String(128), unique=True, nullable=False, index=True)
+    priority = Column(Integer, nullable=False, default=100, index=True)
+    enabled = Column(Boolean, nullable=False, default=True)
+    match_username = Column(String(128), nullable=True)
+    match_group_id = Column(UUID(as_uuid=True),
+                            ForeignKey("radius_groups.id",
+                                       ondelete="SET NULL"), nullable=True)
+    match_client_id = Column(UUID(as_uuid=True),
+                             ForeignKey("radius_clients.id",
+                                        ondelete="SET NULL"), nullable=True)
+    match_client_type = Column(String(30), nullable=True)
+    match_ssid = Column(String(128), nullable=True)
+    match_mac = Column(String(32), nullable=True)
+    match_auth_type = Column(String(30), nullable=True)
+    time_start = Column(String(5), nullable=True)  # HH:MM local
+    time_end = Column(String(5), nullable=True)
+    outcome = Column(String(10), nullable=False, default="reject")
+    vlan_id = Column(Integer, nullable=True)
+    vlan_name = Column(String(64), nullable=True)
+    filter_id = Column(String(128), nullable=True)
+    session_timeout = Column(Integer, nullable=True)
+    idle_timeout = Column(Integer, nullable=True)
+    reply_attributes = Column(JSON, nullable=False, default=dict)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow,
+                        onupdate=datetime.utcnow, nullable=False)
+
+
+class RadiusCertificate(Base):
+    """CA / server / client certificate metadata. Private keys are
+    Fernet-encrypted and never returned by the API after creation."""
+    __tablename__ = "radius_certificates"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    name = Column(String(128), unique=True, nullable=False, index=True)
+    cert_type = Column(String(20), nullable=False)  # ca|server|client
+    subject = Column(String(512), nullable=True)
+    issuer = Column(String(512), nullable=True)
+    san = Column(JSON, nullable=False, default=list)
+    serial_number = Column(String(64), nullable=True)
+    fingerprint_sha256 = Column(String(64), nullable=True, index=True)
+    not_before = Column(DateTime, nullable=True)
+    not_after = Column(DateTime, nullable=True)
+    certificate_pem = Column(Text, nullable=True)  # public cert only
+    private_key_encrypted = Column(Text, nullable=True)
+    issuer_certificate_id = Column(
+        UUID(as_uuid=True), ForeignKey("radius_certificates.id",
+                                       ondelete="SET NULL"), nullable=True)
+    status = Column(String(20), nullable=False, default="active")
+    # active | revoked | expired (expired also derived from not_after)
+    revoked_at = Column(DateTime, nullable=True)
+    revocation_reason = Column(String(255), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow,
+                        onupdate=datetime.utcnow, nullable=False)
+
+
+class RadiusAccountingSession(Base):
+    __tablename__ = "radius_accounting_sessions"
+    __table_args__ = (UniqueConstraint(
+        "nas_identifier", "session_id",
+        name="uq_radius_acct_sessions_nas_session"),)
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    nas_identifier = Column(String(255), nullable=False, index=True)
+    session_id = Column(String(255), nullable=False, index=True)
+    username = Column(String(128), nullable=True, index=True)
+    client_id = Column(UUID(as_uuid=True),
+                       ForeignKey("radius_clients.id", ondelete="SET NULL"),
+                       nullable=True)
+    calling_station_id = Column(String(64), nullable=True)   # MAC
+    called_station_id = Column(String(255), nullable=True)   # SSID/BSSID
+    framed_ip = Column(String(64), nullable=True)
+    status = Column(String(20), nullable=False, default="active")
+    started_at = Column(DateTime, nullable=True)
+    last_event_at = Column(DateTime, nullable=True)
+    stopped_at = Column(DateTime, nullable=True)
+    input_octets = Column(BigInteger, nullable=False, default=0)
+    output_octets = Column(BigInteger, nullable=False, default=0)
+    input_packets = Column(BigInteger, nullable=False, default=0)
+    output_packets = Column(BigInteger, nullable=False, default=0)
+    terminate_cause = Column(String(100), nullable=True)
+    policy_result = Column(String(100), nullable=True)
+    source = Column(String(50), nullable=False, default="radius_accounting")
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow,
+                        onupdate=datetime.utcnow, nullable=False)
+
+
+class RadiusAccountingEvent(Base):
+    """Idempotent ingest ledger: dedupe_key is unique, so re-delivery
+    of the same start/interim/stop record is a no-op."""
+    __tablename__ = "radius_accounting_events"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    dedupe_key = Column(String(64), unique=True, nullable=False, index=True)
+    session_ref_id = Column(UUID(as_uuid=True),
+                            ForeignKey("radius_accounting_sessions.id",
+                                       ondelete="CASCADE"),
+                            nullable=True, index=True)
+    record_type = Column(String(20), nullable=False)  # start|interim|stop
+    event_time = Column(DateTime, nullable=False)
+    raw = Column(JSON, nullable=False, default=dict)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class RadiusConfigVersion(Base):
+    __tablename__ = "radius_config_versions"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    bundle_hash = Column(String(64), nullable=False, index=True)
+    status = Column(String(30), nullable=False, default="staged")
+    # staged | validated | promoted | validation_failed | rolled_back
+    validation_status = Column(String(50), nullable=True)
+    validation_detail = Column(Text, nullable=True)
+    # Redacted file listing only — never secret-bearing content.
+    redacted_files = Column(JSON, nullable=False, default=dict)
+    created_by = Column(UUID(as_uuid=True),
+                        ForeignKey("users.id", ondelete="SET NULL"),
+                        nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    promoted_at = Column(DateTime, nullable=True)
+
+
+class RadiusAuthEvent(Base):
+    """Test-auth / harness results (never passwords or secrets)."""
+    __tablename__ = "radius_auth_events"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    username = Column(String(128), nullable=True, index=True)
+    client_name = Column(String(128), nullable=True)
+    auth_type = Column(String(30), nullable=False, default="pap")
+    result = Column(String(20), nullable=False)  # accept|reject
+    reason = Column(String(255), nullable=True)
+    source = Column(String(30), nullable=False, default="local_harness")
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False,
+                        index=True)
+
+# ---------------------------------------------------------------------------
+# TACACS+ server (managed tac_plus-ng) — 1.38.0/migration,
+# renumber at rebase (queued after RADIUS server). Default OFF: no rows
+# seeded, no listener published. Device-client shared secrets are
+# Fernet-encrypted; user passwords are one-way SHA512-crypt hashes the
+# daemon verifies natively (never cleartext, never MosNIC web passwords).
+# ---------------------------------------------------------------------------
+
+class TacacsServiceState(Base):
+    __tablename__ = "tacacs_service_state"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    key = Column(String(50), unique=True, nullable=False, default="default")
+    enabled = Column(Boolean, nullable=False, default=False)
+    running_state = Column(String(30), nullable=False, default="not_started")
+    bind_address = Column(String(64), nullable=True)  # HOST_LAN_IP at deploy
+    port = Column(Integer, nullable=False, default=49)
+    accounting_retention_days = Column(Integer, nullable=False, default=90)
+    break_glass_checklist = Column(JSON, nullable=False, default=dict)
+    current_config_version_id = Column(
+        UUID(as_uuid=True), ForeignKey("tacacs_config_versions.id",
+                                      ondelete="SET NULL"), nullable=True)
+    current_config_hash = Column(String(64), nullable=True)
+    last_validation_status = Column(String(50), nullable=True)
+    last_validation_at = Column(DateTime, nullable=True)
+    last_promoted_at = Column(DateTime, nullable=True)
+    last_accounting_at = Column(DateTime, nullable=True)
+    last_error = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow,
+                        onupdate=datetime.utcnow, nullable=False)
+
+
+class TacacsAvProfile(Base):
+    __tablename__ = "tacacs_av_profiles"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    name = Column(String(128), unique=True, nullable=False, index=True)
+    description = Column(Text, nullable=True)
+    privilege_level = Column(Integer, nullable=False, default=1)
+    # [{name, value, mandatory}] validated against allowlist/custom rules
+    av_pairs = Column(JSON, nullable=False, default=list)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow,
+                        onupdate=datetime.utcnow, nullable=False)
+
+
+class TacacsCommandPolicy(Base):
+    __tablename__ = "tacacs_command_policies"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    name = Column(String(128), unique=True, nullable=False, index=True)
+    description = Column(Text, nullable=True)
+    enabled = Column(Boolean, nullable=False, default=True)
+    default_action = Column(String(10), nullable=False, default="deny")
+    # Ordered [{action: allow|deny, command: regex, args: regex|None,
+    #           description}] — deny wins on overlap (see service).
+    rules = Column(JSON, nullable=False, default=list)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow,
+                        onupdate=datetime.utcnow, nullable=False)
+
+
+class TacacsGroup(Base):
+    __tablename__ = "tacacs_groups"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    name = Column(String(128), unique=True, nullable=False, index=True)
+    description = Column(Text, nullable=True)
+    enabled = Column(Boolean, nullable=False, default=True)
+    privilege_level = Column(Integer, nullable=True)
+    av_profile_id = Column(UUID(as_uuid=True),
+                           ForeignKey("tacacs_av_profiles.id",
+                                      ondelete="SET NULL"), nullable=True)
+    command_policy_id = Column(UUID(as_uuid=True),
+                               ForeignKey("tacacs_command_policies.id",
+                                          ondelete="SET NULL"), nullable=True)
+    allowed_client_group_ids = Column(JSON, nullable=False, default=list)
+    session_timeout = Column(Integer, nullable=True)
+    idle_timeout = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow,
+                        onupdate=datetime.utcnow, nullable=False)
+
+
+class TacacsUser(Base):
+    __tablename__ = "tacacs_users"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    username = Column(String(128), unique=True, nullable=False, index=True)
+    display_name = Column(String(255), nullable=True)
+    description = Column(Text, nullable=True)
+    enabled = Column(Boolean, nullable=False, default=True)
+    # SHA512-crypt ($6$) one-way hash; masked in API, never returned.
+    password_hash = Column(Text, nullable=True)
+    enable_password_hash = Column(Text, nullable=True)
+    primary_group_id = Column(UUID(as_uuid=True),
+                              ForeignKey("tacacs_groups.id",
+                                         ondelete="SET NULL"), nullable=True)
+    privilege_level = Column(Integer, nullable=True)  # override
+    av_profile_id = Column(UUID(as_uuid=True),
+                           ForeignKey("tacacs_av_profiles.id",
+                                      ondelete="SET NULL"), nullable=True)
+    command_policy_id = Column(UUID(as_uuid=True),
+                               ForeignKey("tacacs_command_policies.id",
+                                          ondelete="SET NULL"), nullable=True)
+    valid_from = Column(DateTime, nullable=True)
+    valid_until = Column(DateTime, nullable=True)
+    linked_mosnic_user_id = Column(UUID(as_uuid=True),
+                                   ForeignKey("users.id", ondelete="SET NULL"),
+                                   nullable=True)
+    last_auth_at = Column(DateTime, nullable=True)
+    last_auth_result = Column(String(20), nullable=True)
+    failure_count = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow,
+                        onupdate=datetime.utcnow, nullable=False)
+
+
+class TacacsUserGroup(Base):
+    __tablename__ = "tacacs_user_groups"
+    __table_args__ = (UniqueConstraint(
+        "group_id", "user_id", name="uq_tacacs_user_groups_group_user"),)
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    group_id = Column(UUID(as_uuid=True),
+                      ForeignKey("tacacs_groups.id", ondelete="CASCADE"),
+                      nullable=False, index=True)
+    user_id = Column(UUID(as_uuid=True),
+                     ForeignKey("tacacs_users.id", ondelete="CASCADE"),
+                     nullable=False, index=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class TacacsClientGroup(Base):
+    __tablename__ = "tacacs_client_groups"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    name = Column(String(128), unique=True, nullable=False, index=True)
+    description = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow,
+                        onupdate=datetime.utcnow, nullable=False)
+
+
+class TacacsClient(Base):
+    """A network device (or tight subnet) allowed to speak TACACS+."""
+    __tablename__ = "tacacs_clients"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    name = Column(String(128), unique=True, nullable=False, index=True)
+    ip_or_cidr = Column(String(64), nullable=False)
+    description = Column(Text, nullable=True)
+    secret_encrypted = Column(Text, nullable=True)  # Fernet only
+    secret_rotated_at = Column(DateTime, nullable=True)
+    enabled = Column(Boolean, nullable=False, default=True)
+    client_group_id = Column(UUID(as_uuid=True),
+                             ForeignKey("tacacs_client_groups.id",
+                                        ondelete="SET NULL"), nullable=True)
+    inventory_device_id = Column(UUID(as_uuid=True), nullable=True)
+    allowed_group_ids = Column(JSON, nullable=False, default=list)
+    break_glass_confirmed = Column(Boolean, nullable=False, default=False)
+    last_seen_at = Column(DateTime, nullable=True)
+    last_auth_result = Column(String(20), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow,
+                        onupdate=datetime.utcnow, nullable=False)
+
+
+class TacacsConfigVersion(Base):
+    __tablename__ = "tacacs_config_versions"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    config_hash = Column(String(64), nullable=False, index=True)
+    status = Column(String(30), nullable=False, default="staged")
+    validation_status = Column(String(50), nullable=True)
+    validation_detail = Column(Text, nullable=True)
+    redacted_summary = Column(JSON, nullable=False, default=dict)
+    created_by = Column(UUID(as_uuid=True),
+                        ForeignKey("users.id", ondelete="SET NULL"),
+                        nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    promoted_at = Column(DateTime, nullable=True)
+
+
+class TacacsEvent(Base):
+    """Authentication / authorisation / accounting event (idempotent)."""
+    __tablename__ = "tacacs_events"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    dedupe_key = Column(String(64), unique=True, nullable=False, index=True)
+    event_type = Column(String(30), nullable=False, index=True)
+    # auth_success|auth_failure|authz_allow|authz_deny|acct_start|
+    # acct_stop|acct_command|unknown_client|config|daemon
+    event_time = Column(DateTime, nullable=False, index=True)
+    username = Column(String(128), nullable=True, index=True)
+    client_id = Column(UUID(as_uuid=True),
+                       ForeignKey("tacacs_clients.id", ondelete="SET NULL"),
+                       nullable=True, index=True)
+    client_name = Column(String(128), nullable=True)
+    source_address = Column(String(64), nullable=True)
+    session_id = Column(String(128), nullable=True, index=True)
+    command = Column(Text, nullable=True)
+    result = Column(String(20), nullable=True, index=True)
+    reason = Column(String(255), nullable=True)
+    av_pairs = Column(JSON, nullable=False, default=dict)
+    source = Column(String(30), nullable=False, default="daemon_log")
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)

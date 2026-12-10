@@ -66,6 +66,27 @@ try:
 except Exception:
     pass
 
+def _positive_int_env(name: str, default: int) -> int:
+    """Positive int from env, else default (never crash worker import
+    on a typo'd recycle setting; <=0 would disable recycling)."""
+    try:
+        value = int(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+# 1.35.3: recycle prefork children so leaked/fragmented RSS from
+# report/scan tasks is returned instead of growing to the container
+# cap. Defaults suit the generic worker (512 MiB, concurrency 2);
+# docker-compose raises the memory bound for the scanner (2 GiB).
+# Recycling happens between tasks, never mid-task, so long scans and
+# the flow listener are not interrupted.
+_WORKER_MAX_TASKS_PER_CHILD = _positive_int_env(
+    "CELERY_WORKER_MAX_TASKS_PER_CHILD", 50)
+_WORKER_MAX_MEMORY_PER_CHILD_KB = _positive_int_env(
+    "CELERY_WORKER_MAX_MEMORY_PER_CHILD_KB", 262144)
+
 celery_app = Celery(
     "mosnic",
     broker=settings.CELERY_BROKER_URL,
@@ -98,6 +119,10 @@ celery_app.conf.update(
         # MUST run on the scans queue — only the scanner container
         # has the nuclei binary + the templates volume mounted.
         "worker.celery_app.refresh_vuln_data": {"queue": "reports"},
+        # 1.30.14 geo location data: the DB-IP Lite download runs on
+        # the generic worker (reports queue) — it writes the shared
+        # nnic_geo_data volume the backend reads.
+        "worker.celery_app.refresh_geo_data": {"queue": "reports"},
         "worker.celery_app.refresh_nuclei_templates": {"queue": "scans"},
         # Manual Metasploit image check (POST /vuln-updates/msf-check):
         # same queue as the nightly orchestrator (reports) — it only
@@ -118,6 +143,13 @@ celery_app.conf.update(
         "worker.celery_app.run_prowler": {"queue": "scans"},
         "worker.celery_app.run_massdns": {"queue": "scans"},
         "worker.celery_app.run_subfinder": {"queue": "scans"},
+        # 1.32.0 NetExec: scans queue (scanner container holds nxc).
+        "worker.celery_app.run_netexec": {"queue": "scans"},
+        # 1.33.0 BloodHound collect: scans queue (scanner container
+        # holds bloodhound-ce-python). No separate bloodhound queue
+        # — no worker consumes one, so collect stays on scans.
+        "worker.celery_app.run_bloodhound": {"queue": "scans"},
+        "worker.celery_app.run_traceroute": {"queue": "scans"},
         # 1.14.0 credential test (needs the scanner binaries too).
         "worker.celery_app.test_engine_credential": {"queue": "scans"},
         "worker.celery_app.run_masscan": {"queue": "scans"},
@@ -155,9 +187,23 @@ celery_app.conf.update(
         # actually bound (the probe only sees sockets in its own
         # network namespace, and the listener binds in the scanner).
         "worker.celery_app.resume_flow_listeners": {"queue": "scans"},
+        # 1.30.11 Master Scan (brief §1.2): the orchestrator starts
+        # stages (which run on the scans queue — the scanner
+        # container holds every engine binary) and the 60 s poller
+        # is light DB-only work, so it goes to `notifications`
+        # next to the other pollers (the 1.30.7 lesson: a beat task
+        # with no route lands on the unconsumed `celery` queue and
+        # silently never runs).
+        "worker.celery_app.run_master_scan": {"queue": "scans"},
+        "worker.celery_app.check_master_scans": {"queue": "notifications"},
+        # 1.35.9 NetBox write-back schedule check: light when idle,
+        # a full plan when due — reports queue (generic worker).
+        "worker.celery_app.check_netbox_writeback_schedule": {"queue": "reports"},
     },
     task_acks_late=True,
     worker_prefetch_multiplier=1,
+    worker_max_tasks_per_child=_WORKER_MAX_TASKS_PER_CHILD,
+    worker_max_memory_per_child=_WORKER_MAX_MEMORY_PER_CHILD_KB,
     # 1.30.0 audit (worker flakiness): bound the hang — a task that
     # blocks on a dead DB socket waited forever (no timeout anywhere
     # on the DB path). A soft limit raises in-task so `finally:
@@ -189,6 +235,14 @@ celery_app.conf.update(
             "soft_time_limit": 300, "time_limit": 360},
         "worker.celery_app.collect_config_drift": {
             "soft_time_limit": 1800, "time_limit": 1920},
+        # 1.30.14: ~73 MB gzipped over whatever link the server has —
+        # the same generous bound as drift, never the 300 s default.
+        "worker.celery_app.refresh_geo_data": {
+            "soft_time_limit": 1800, "time_limit": 1920},
+        # 1.35.9: hard limit stays under the 720s run-lock stale
+        # window so a killed run cannot overlap its successor.
+        "worker.celery_app.check_netbox_writeback_schedule": {
+            "soft_time_limit": 600, "time_limit": 660},
     },
     beat_schedule={
         # DB-driven schedules are checked every 60s (see scheduler/).
@@ -274,6 +328,33 @@ celery_app.conf.update(
         "resume-flow-listeners-every-5-minutes": {
             "task": "worker.celery_app.resume_flow_listeners",
             "schedule": 300.0,
+        },
+        # Master Scan poller (1.30.11, brief §1.2): every 60 seconds
+        # — the state machine that advances master runs (reconciles
+        # stage rows, fires handoff rules, starts the next stage,
+        # finishes runs). Mirrored in scheduler/beat_schedule.py —
+        # keep both in sync. Routed to `notifications` above (the
+        # 1.30.7 lesson: an unrouted beat task silently never runs).
+        "check-master-scans-every-minute": {
+            "task": "worker.celery_app.check_master_scans",
+            "schedule": 60.0,
+        },
+        # Geo location data (1.30.14): monthly DB-IP Lite download
+        # on the 5th at 04:00 — editions are dated by month and
+        # appear early in the month, so the 5th leaves margin; the
+        # task falls back to the previous month on a 404. Mirrored
+        # in scheduler/beat_schedule.py — keep both in sync.
+        # NetBox write-back schedule (1.35.9): checked every 60s;
+        # OFF/dry-run-only by default, saved snapshot + gates in
+        # services/netbox_writeback.py. Mirrored in
+        # scheduler/beat_schedule.py — keep both in sync.
+        "check-netbox-writeback-schedule-every-minute": {
+            "task": "worker.celery_app.check_netbox_writeback_schedule",
+            "schedule": 60.0,
+        },
+        "refresh-geo-data-monthly": {
+            "task": "worker.celery_app.refresh_geo_data",
+            "schedule": crontab(day_of_month=5, hour=4, minute=0),
         },
     },
 )

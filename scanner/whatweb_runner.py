@@ -160,7 +160,7 @@ def run_whatweb_run(run_id: str, *, db_factory=None, secrets: dict | None = None
                     "module": p["plugin"],
                 })
         stored = store_results(db, run, rows, result_model)
-        store_findings_for_engine(db, findings, "whatweb")
+        store_findings_for_engine(db, findings, "whatweb", engine_run_id=run.id)
         record_engine_version(db, "whatweb", WHATWEB_VERSION,
                               f"WhatWeb {WHATWEB_VERSION} · 1,835 plugins",
                               status="current")

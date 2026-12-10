@@ -90,10 +90,21 @@ KIND_PROVIDER = {
     # provider is the engine slug, the value the firewall runner
     # expects under secrets["firewall_api"].
     "firewall_api": "firewall",
+    # 1.31.0 multi-vendor firewall kinds (provider = engine slug).
+    "firewall_paloalto": "firewall", "firewall_fortios": "firewall",
+    "firewall_asa": "firewall", "firewall_ftd": "firewall",
+    "firewall_srx": "firewall", "firewall_checkpoint": "firewall",
+    "firewall_sophos": "firewall", "firewall_sonicwall": "firewall",
+    "firewall_watchguard": "firewall", "firewall_meraki": "firewall",
+    "firewall_pfsense": "firewall",
     # 1.30.1 D4: the discovery kinds, migrated out of Settings.
     "snmp_v1v2c": "snmp",
     "snmp_v3": "snmp",
     "wmi": "wmi",
+    # 1.32.0 NetExec saved credential set (provider = engine slug).
+    "netexec": "netexec",
+    # 1.33.0 BloodHound saved credential set (provider = engine slug).
+    "bloodhound": "bloodhound",
 }
 
 
@@ -102,6 +113,8 @@ def _can_list(user) -> bool:
             or has_permission(user, "subfinder.view")
             or has_permission(user, "ssh.view")
             or has_permission(user, "firewall.view")
+            or has_permission(user, "netexec.view")
+            or has_permission(user, "bloodhound.view")
             or has_permission(user, "settings.view"))
 
 
@@ -150,7 +163,7 @@ def _validate_kind_provider(kind: str, provider: str) -> str:
         return provider
     raise HTTPException(
         status_code=400,
-        detail=f"unknown credential kind: {kind!r} (prowler_aws, prowler_azure, prowler_gcp, subfinder, ssh_password, firewall_api, snmp_v1v2c, snmp_v3, wmi)")
+        detail=f"unknown credential kind: {kind!r} (prowler_aws, prowler_azure, prowler_gcp, subfinder, ssh_password, firewall_api, firewall_<vendor>, snmp_v1v2c, snmp_v3, wmi, netexec, bloodhound)")
 
 
 def _validate_scope(db: Session, scope, scope_ref,
@@ -230,6 +243,18 @@ def _validate_identifiers(kind: str, identifiers: dict) -> dict:
         # (it falls back to https://<host> only when no credential
         # is supplied at all).
         "firewall_api": ("username", "base_url"),
+        # 1.31.0 multi-vendor firewall kinds.
+        "firewall_paloalto": ("username", "base_url"),
+        "firewall_fortios": ("base_url",),
+        "firewall_asa": ("username",),
+        "firewall_ftd": ("username", "base_url"),
+        "firewall_srx": ("username",),
+        "firewall_checkpoint": ("username", "base_url"),
+        "firewall_sophos": ("username", "base_url"),
+        "firewall_sonicwall": ("username", "base_url"),
+        "firewall_watchguard": ("username", "account_id", "api_key", "base_url"),
+        "firewall_meraki": ("organization_id",),
+        "firewall_pfsense": ("username",),
         # 1.30.1 D4: discovery kinds. snmp_v1v2c carries no
         # identifiers (the secret IS the community); snmp_v3 and
         # wmi carry the username (wmi may also carry "domain" as an
@@ -237,6 +262,12 @@ def _validate_identifiers(kind: str, identifiers: dict) -> dict:
         "snmp_v1v2c": (),
         "snmp_v3": ("username",),
         "wmi": ("username",),
+        # 1.32.0 NetExec: username required; domain + local_auth
+        # are optional identifiers (normalised below).
+        "netexec": ("username",),
+        # 1.33.0 BloodHound: username required; domain is an
+        # optional identifier (the saved set's domain).
+        "bloodhound": ("username",),
     }[kind]
     missing = [k for k in required if not str(identifiers.get(k) or "").strip()]
     if missing:
@@ -244,7 +275,23 @@ def _validate_identifiers(kind: str, identifiers: dict) -> dict:
             status_code=400,
             detail=f"missing identifier(s) for {kind}: {', '.join(missing)}")
     cleaned = {k: str(v).strip() for k, v in identifiers.items() if str(v).strip()}
-    if kind == "firewall_api":
+    if kind == "netexec":
+        # Identifiers are username/domain/local_auth; local_auth is
+        # stored as the string "true"/"false" (identifiers are
+        # plaintext strings), domain may be empty (workgroup).
+        _la = identifiers.get("local_auth")
+        cleaned["local_auth"] = "true" if (
+            _la is True or str(_la).strip().lower() in ("true", "1", "yes")
+        ) else "false"
+        cleaned.setdefault("domain", str(identifiers.get("domain") or "").strip())
+    if kind == "bloodhound" and cleaned.get("domain"):
+        # Optional domain identifier: normalised, Azure GUID refused.
+        try:
+            from scanner.bloodhound_policy import validate_domain_name
+            cleaned["domain"] = validate_domain_name(cleaned["domain"])
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+    if kind.startswith("firewall_") and cleaned.get("base_url"):
         from urllib.parse import urlparse
         parts = urlparse(cleaned["base_url"])
         if parts.scheme not in ("http", "https") or not parts.hostname:
@@ -272,7 +319,7 @@ def list_credentials(response: Response,
                      db: Session = Depends(get_db),
                      user=Depends(get_current_user)):
     if not _can_list(user):
-        raise HTTPException(status_code=403, detail="Requires permission 'prowler.view', 'subfinder.view', 'ssh.view', 'firewall.view' or 'settings.view'")
+        raise HTTPException(status_code=403, detail="Requires permission 'prowler.view', 'subfinder.view', 'ssh.view', 'firewall.view', 'netexec.view', 'bloodhound.view' or 'settings.view'")
     q = db.query(EngineCredential)
     total = q.count()
     rows = q.order_by(EngineCredential.created_at.desc()).offset(skip).limit(limit).all()

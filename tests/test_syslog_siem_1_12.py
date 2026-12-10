@@ -969,14 +969,14 @@ def test_rbac_catalogue_has_syslog_group_and_137_keys(db):
     # + 1 inventory.customise (1.17.12) + 9 syslog ingest (1.18.0)
     # + 56 Deep Discovery (1.27.0) + 7 ssh (1.28.0)
     # + 1 patch.view (1.28.0, parallel matching-engine build)
-    # + 8 config drift (1.29.0) + 1 updates.manage (1.30.0);
-    # masterscan.view (1.30.0) is catalogued but UNGRANTED, so it is
-    # NOT in ALL_PERMISSIONS (210, not 211).
+    # + 8 config drift (1.29.0) + 1 updates.manage (1.30.0)
+    # + 2 traffic (1.30.5) + 7 Master Scan (1.30.11: masterscan.view
+    # granted + 6 new keys, 212 -> 219).
     # 38 groups = 34 at 1.27.0 + the 1.28.0 "Deep Discovery — SSH"
     # group + the 1.29.0 "Config drift" group + the 1.30.0 "Updates"
     # and "Master Scan" groups.
-    assert len(ALL_PERMISSIONS) == 212, len(ALL_PERMISSIONS)
-    assert len(PERMISSION_GROUPS) == 39  # +1 Traffic (NetFlow) group, 1.30.5
+    assert len(ALL_PERMISSIONS) == 263, len(ALL_PERMISSIONS)
+    assert len(PERMISSION_GROUPS) == 45  # + BloodHound (1.33.0) + RADIUS server (1.37.0) + TACACS+ server (1.38.0)
     syslog_groups = [g for g in PERMISSION_GROUPS
                      if g["group"] == "SIEM / syslog"]
     assert len(syslog_groups) == 1

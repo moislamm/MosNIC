@@ -86,6 +86,9 @@ export function getToken(): string | null {
 export function setToken(t: string | null) {
   if (t) localStorage.setItem(TOKEN_KEY, t)
   else localStorage.removeItem(TOKEN_KEY)
+  // A new (or cleared) session must never see the previous user's
+  // cached settings / in-flight dedup entries (1.35.3).
+  clearApiCache()
 }
 
 function headers(extra?: Record<string, string>): Record<string, string> {
@@ -150,9 +153,85 @@ async function handle<T>(res: Response): Promise<T> {
   return data as T
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+/* ---------- GET dedup + short TTL cache (1.35.3) ----------
+ * Bootstrap fans out: Layout, AuthContext, Dashboard and the page
+ * itself all ask for /settings, /my-settings and /engines within
+ * the same tick. Identical GETs that are already in flight share
+ * one fetch, and those three slow-changing payloads are then
+ * reused for 30 s. Any write to them (PUT /settings also flips
+ * engine toggles, so it drops /engines too) invalidates the cache
+ * when it settles, so a save is never masked by a stale read.
+ * Requests carrying an AbortSignal (global search) are never
+ * deduped — aborting one caller must not abort another. */
+const TTL_MS = 30_000
+const TTL_PATHS = new Set(['/settings', '/my-settings', '/engines'])
+const inFlightGets = new Map<string, Promise<unknown>>()
+const ttlCache = new Map<string, { at: number; value: unknown }>()
+
+export function clearApiCache(): void {
+  inFlightGets.clear()
+  ttlCache.clear()
+}
+
+function pathOnly(path: string): string {
+  return path.split('?')[0]
+}
+
+function invalidateForWrite(path: string): void {
+  const p = pathOnly(path)
+  const drop = (target: string) => {
+    for (const key of [...ttlCache.keys()]) {
+      if (key.endsWith(`\0${target}`) || key.includes(`\0${target}?`)) ttlCache.delete(key)
+    }
+  }
+  if (p === '/settings' || p.startsWith('/settings/')) {
+    drop('/settings')
+    drop('/engines')
+  } else if (p === '/my-settings' || p.startsWith('/my-settings/')) {
+    drop('/my-settings')
+  } else if (p === '/engines' || p.startsWith('/engines/')) {
+    drop('/engines')
+  }
+}
+
+function clone<T>(value: T): T {
+  try {
+    return structuredClone(value)
+  } catch {
+    return value
+  }
+}
+
+async function rawRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${baseURL}${path}`, { ...init, headers: headers(init?.headers as Record<string, string> | undefined) })
   return handle<T>(res)
+}
+
+function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method || 'GET').toUpperCase()
+  if (method !== 'GET') {
+    return rawRequest<T>(path, init).finally(() => invalidateForWrite(path))
+  }
+  if (init?.signal || init?.body) return rawRequest<T>(path, init)
+  const key = `${getToken() || ''}\0${path}`
+  const cacheable = TTL_PATHS.has(pathOnly(path))
+  if (cacheable) {
+    const hit = ttlCache.get(key)
+    if (hit && Date.now() - hit.at < TTL_MS) return Promise.resolve(clone(hit.value) as T)
+    if (hit) ttlCache.delete(key)
+  }
+  const pending = inFlightGets.get(key)
+  if (pending) return cacheable ? (pending as Promise<T>).then((v) => clone(v)) : (pending as Promise<T>)
+  const promise = rawRequest<T>(path, init)
+    .then((value) => {
+      if (cacheable) ttlCache.set(key, { at: Date.now(), value: clone(value) })
+      return value
+    })
+    .finally(() => {
+      if (inFlightGets.get(key) === promise) inFlightGets.delete(key)
+    })
+  inFlightGets.set(key, promise as Promise<unknown>)
+  return cacheable ? promise.then((v) => clone(v)) : promise
 }
 
 /** POST with no body (archive / restore endpoints). */
@@ -189,12 +268,21 @@ export const api = {
    * (null when the backend does not send it — callers fall back to the
    * fetch-one-extra-row trick, as ScanHistory does).
    */
-  getPage: async <T>(path: string): Promise<{ items: T[]; total: number | null }> => {
-    const res = await fetch(`${baseURL}${path}`, { headers: headers() })
-    const raw = res.headers.get('x-total-count')
-    const total = raw === null ? null : Number(raw)
-    const data = await handle<T>(res)
-    return { items: asArray<T>(data), total: Number.isFinite(total) ? total : null }
+  getPage: <T>(path: string): Promise<{ items: T[]; total: number | null }> => {
+    const key = `${getToken() || ''}\0page:${path}`
+    const pending = inFlightGets.get(key)
+    if (pending) return pending as Promise<{ items: T[]; total: number | null }>
+    const promise = (async () => {
+      const res = await fetch(`${baseURL}${path}`, { headers: headers() })
+      const raw = res.headers.get('x-total-count')
+      const total = raw === null ? null : Number(raw)
+      const data = await handle<T>(res)
+      return { items: asArray<T>(data), total: Number.isFinite(total) ? total : null }
+    })().finally(() => {
+      if (inFlightGets.get(key) === promise) inFlightGets.delete(key)
+    })
+    inFlightGets.set(key, promise as Promise<unknown>)
+    return promise
   },
   /** Download a file (reports). Returns blob + filename from Content-Disposition. */
   download: async (path: string): Promise<{ blob: Blob; filename: string }> => {
@@ -1102,11 +1190,11 @@ function scanRunsBase(slug: string): string {
   return `/${slug}-runs`
 }
 
-export function listEngineRuns(slug: string, params?: { archived?: boolean; limit?: number; skip?: number; owner?: string; from?: string; to?: string }): Promise<EngineRun[]> {
+export function listEngineRuns(slug: string, params?: { archived?: boolean; limit?: number; skip?: number; owner?: string; from?: string; to?: string; extra?: Record<string, string> }): Promise<EngineRun[]> {
   // buildQuery already starts with '?' — do not add another one
   // (the old `?${q}` sent "??limit=…" and the backend silently
   // dropped every param, so limit/skip/archived never applied).
-  const q = buildQuery({ archived: params?.archived, limit: params?.limit, skip: params?.skip, owner: params?.owner, from: params?.from, to: params?.to })
+  const q = buildQuery({ archived: params?.archived, limit: params?.limit, skip: params?.skip, owner: params?.owner, from: params?.from, to: params?.to, ...(params?.extra ?? {}) })
   return api.get<EngineRun[]>(`${tableRunsBase(slug)}${q}`)
 }
 
@@ -1165,6 +1253,18 @@ export async function listEngineResults(
   const q = buildQuery({ kind: params?.kind, source: params?.source, search: params?.search, limit: params?.limit, skip: params?.skip })
   const { items, total } = await api.getPage<EngineResult>(`${tableRunsBase(slug)}/${id}/results${q}`)
   return { rows: items, total }
+}
+
+/** Traceroute compare (1.34.0): GET /traceroute/runs/{id}/compare?with={id}.
+ *  The diff object shape is the backend's; the results view renders
+ *  it flexibly (see compareDiffLines in pages/engines/traceroute.ts). */
+export function compareTracerouteRuns(
+  id: string | number,
+  withId: string | number,
+): Promise<unknown> {
+  return api.get<unknown>(
+    `/traceroute/runs/${encodeURIComponent(String(id))}/compare?with=${encodeURIComponent(String(withId))}`,
+  )
 }
 
 export function getEngineGraph(slug: string, id: string | number, limit?: number): Promise<EngineGraph> {
@@ -1242,7 +1342,7 @@ export function listEngines(): Promise<EngineInfo[]> {
 export interface EngineCredential {
   id: string
   name: string
-  kind: 'prowler_aws' | 'prowler_azure' | 'prowler_gcp' | 'subfinder' | 'ssh_password' | 'firewall_api' | 'snmp_v1v2c' | 'snmp_v3' | 'wmi'
+  kind: 'prowler_aws' | 'prowler_azure' | 'prowler_gcp' | 'subfinder' | 'ssh_password' | 'firewall_api' | 'firewall_paloalto' | 'firewall_fortios' | 'firewall_asa' | 'firewall_ftd' | 'firewall_srx' | 'firewall_checkpoint' | 'firewall_sophos' | 'firewall_sonicwall' | 'firewall_watchguard' | 'firewall_meraki' | 'firewall_pfsense' | 'snmp_v1v2c' | 'snmp_v3' | 'wmi' | 'netexec' | 'bloodhound'
   provider: string
   identifiers: Record<string, string>
   secret: string | null
@@ -1256,6 +1356,49 @@ export interface EngineCredential {
   last_used_ok: boolean | null
   created_by: string | null
   created_at: string | null
+}
+
+/** One BloodHound domain (GET /bloodhound/domains, MosNIC 1.33.0):
+ *  a domain MosNIC may collect, its domain controller, and the last
+ *  collect. Domains are managed from the BloodHound page. */
+export interface BloodHoundDomain {
+  id: string | number
+  domain: string
+  dc_host: string | null
+  dc_ip: string | null
+  scope_default: string | null
+  schedule: string | null
+  credential_set_id: string | null
+  last_collect_at: string | null
+  last_object_count: number | null
+}
+
+export interface BloodHoundDomainInput {
+  domain: string
+  dc_host?: string | null
+  dc_ip?: string | null
+  scope_default?: string | null
+  schedule?: string | null
+  credential_set_id?: string | null
+}
+
+export function listBloodHoundDomains(): Promise<BloodHoundDomain[]> {
+  return api.get<BloodHoundDomain[]>('/bloodhound/domains')
+}
+
+export function createBloodHoundDomain(body: BloodHoundDomainInput): Promise<BloodHoundDomain> {
+  return api.post<BloodHoundDomain>('/bloodhound/domains', body)
+}
+
+export function updateBloodHoundDomain(
+  id: string | number,
+  body: Partial<BloodHoundDomainInput>,
+): Promise<BloodHoundDomain> {
+  return api.patch<BloodHoundDomain>(`/bloodhound/domains/${encodeURIComponent(String(id))}`, body)
+}
+
+export function deleteBloodHoundDomain(id: string | number): Promise<{ status: string }> {
+  return api.del<{ status: string }>(`/bloodhound/domains/${encodeURIComponent(String(id))}`)
 }
 
 export function listEngineCredentials(): Promise<EngineCredential[]> {

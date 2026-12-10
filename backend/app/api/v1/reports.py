@@ -100,6 +100,18 @@ def _require_traffic_report_access(db: Session, user: User) -> None:
                             detail="Requires permission 'traffic.view'")
 
 
+def _require_master_report_access(db: Session, user: User) -> None:
+    """Dual gate (1.30.11, brief §7/§8 — the ARP pattern): a master
+    report is a second way to see master-scan data, so it must not
+    bypass the master visibility rule. A custom role with
+    reports.generate but without masterscan.view gets a 403 naming
+    the missing permission — it does not get an empty report, and
+    it does not get a report with the stage rows silently removed."""
+    if "masterscan.view" not in refresh_role_permissions(db, user):
+        raise HTTPException(status_code=403,
+                            detail="Requires permission 'masterscan.view'")
+
+
 def _require_firewall_report_access(db: Session, user: User,
                                     report_type: str) -> None:
     """Dual gate (1.27.0, brief §2.8/§8.1 — the ARP pattern): a
@@ -365,6 +377,23 @@ def create_report(payload: ReportIn, db: Session = Depends(get_db),
             raise HTTPException(
                 status_code=400,
                 detail="Traffic reports do not take an engine scope")
+    # Master reports (1.30.11, brief §7.1): dual gate
+    # (reports.generate AND masterscan.view), and no engine scope —
+    # the master run is the scope. The run must exist (404, never
+    # another run's data) and be visible to the caller.
+    master_run_id = payload.master_run_id
+    if report_type == "master":
+        _require_master_report_access(db, user)
+        if payload.engine:
+            raise HTTPException(
+                status_code=400,
+                detail="Master reports do not take an engine scope")
+        from ...services.master_scan import resolve_master_run
+        try:
+            master_run = resolve_master_run(db, master_run_id)
+        except LookupError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        require_visible(db, master_run, user, detail="Master scan not found")
     # Engine scope (1.10.1): the run must exist and belong to that
     # engine — a masscan id passed as a zmap run, or a deleted run,
     # is a 404, never a report for another run's data.
@@ -400,6 +429,7 @@ def create_report(payload: ReportIn, db: Session = Depends(get_db),
     report = Report(title=payload.title or f"{report_type} report",
                     report_type=report_type, scan_id=scan_id,
                     engine=payload.engine, engine_run_id=payload.engine_run_id,
+                    master_run_id=master_run_id,
                     format=fmt, status="generating", created_by=user.id,
                     template_id=template_id)
     db.add(report)
@@ -412,6 +442,7 @@ def create_report(payload: ReportIn, db: Session = Depends(get_db),
         "tier": payload.tier, "scope": payload.scope,
         "device_id": payload.device_id, "scan_id": scan_id,
         "engine": payload.engine, "engine_run_id": payload.engine_run_id,
+        "master_run_id": str(master_run_id) if master_run_id else None,
         "asset_class": payload.asset_class, "tag": payload.tag,
         "date_from": payload.date_from, "date_to": payload.date_to,
         "sections": payload.sections, "min_severity": payload.min_severity,

@@ -76,7 +76,8 @@ def _has_cve_condition():
 
 def _apply_filters(q, scan_id=None, device_id=None, severity=None, search=None,
                    source=None, host=None, has_cve=None, cve=None,
-                   asset_class=None, tag=None, db=None, user=None):
+                   asset_class=None, tag=None, db=None, user=None,
+                   full_mode=None):
     """The list/export/summary filter set, plus the per-user scope
     (1.21.0, D3): when `user` is given, findings follow their owning
     scan — a non-superadmin sees only findings from their own scans
@@ -107,6 +108,8 @@ def _apply_filters(q, scan_id=None, device_id=None, severity=None, search=None,
             raise HTTPException(status_code=422,
                                 detail=f"source must be one of {sorted(FINDING_SOURCES)}")
         q = q.filter(VulnerabilityFinding.source == source)
+    if full_mode is not None:
+        q = q.filter(VulnerabilityFinding.full_mode == bool(full_mode))
     if host:
         q = q.filter(VulnerabilityFinding.host == host)
     if has_cve is True:
@@ -152,6 +155,7 @@ def list_findings(response: Response,
                   search: str | None = Query(None, description="Match template id, name, host or matched URL"),
                   host: str | None = Query(None, description="Filter to one host (exact IP/hostname)"),
                   has_cve: bool | None = Query(None, description="True lists only findings carrying a CVE id; false lists only findings without one"),
+                  full_mode: bool | None = Query(None, description="True only Full-mode findings; false only Safe/other"),
                   cve: str | None = Query(None, description="Filter to findings carrying one CVE id, e.g. CVE-2021-44228"),
                   asset_class: str | None = Query(None, description="Filter to findings on devices in this asset class (name or id)"),
                   tag: str | None = Query(None, description="Filter to findings on devices carrying this tag"),
@@ -171,7 +175,7 @@ def list_findings(response: Response,
         raise HTTPException(status_code=400, detail=str(e))
     q = _apply_filters(db.query(VulnerabilityFinding).filter(VulnerabilityFinding.archived == archived),
                        scan_id, device_id, severity, search, source=source,
-                       host=host, has_cve=has_cve, cve=cve,
+                       host=host, has_cve=has_cve, cve=cve, full_mode=full_mode,
                        asset_class=asset_class, tag=tag, db=db, user=user)
     if owner and is_superadmin(db, user):
         # Owner filter (D4, findings flavour): narrow to findings
@@ -207,6 +211,7 @@ def export_findings(scan_id: uuid.UUID | None = None,
                     search: str | None = Query(None, description="Match template id, name, host or matched URL"),
                     host: str | None = Query(None, description="Filter to one host (exact IP/hostname)"),
                     has_cve: bool | None = Query(None, description="True lists only findings carrying a CVE id; false lists only findings without one"),
+                  full_mode: bool | None = Query(None, description="True only Full-mode findings; false only Safe/other"),
                     cve: str | None = Query(None, description="Filter to findings carrying one CVE id, e.g. CVE-2021-44228"),
                     asset_class: str | None = Query(None, description="Filter to findings on devices in this asset class (name or id)"),
                     tag: str | None = Query(None, description="Filter to findings on devices carrying this tag"),
@@ -225,7 +230,7 @@ def export_findings(scan_id: uuid.UUID | None = None,
         raise HTTPException(status_code=400, detail=str(e))
     q = _apply_filters(db.query(VulnerabilityFinding).filter(VulnerabilityFinding.archived == archived),
                        scan_id, device_id, severity, search, source=source,
-                       host=host, has_cve=has_cve, cve=cve,
+                       host=host, has_cve=has_cve, cve=cve, full_mode=full_mode,
                        asset_class=asset_class, tag=tag, db=db, user=user)
     if range_from is not None:
         q = q.filter(VulnerabilityFinding.created_at >= range_from)
@@ -234,7 +239,7 @@ def export_findings(scan_id: uuid.UUID | None = None,
     rows = q.order_by(VulnerabilityFinding.created_at.desc()).all()
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=["host", "port", "protocol", "severity",
-                                             "source", "template_id", "name",
+                                             "source", "full_mode", "template_id", "name",
                                              "cve_ids", "cvss_score", "created_at"])
     writer.writeheader()
     for r in rows:
@@ -245,6 +250,7 @@ def export_findings(scan_id: uuid.UUID | None = None,
         writer.writerow({
             "host": o.host, "port": o.port if o.port is not None else "",
             "protocol": o.protocol, "severity": o.severity, "source": o.source,
+            "full_mode": str(bool(o.full_mode)).lower(),
             "template_id": o.template_id, "name": o.name,
             "cve_ids": ";".join(o.cve_ids or []),
             "cvss_score": o.cvss_score if o.cvss_score is not None else "",
@@ -264,7 +270,7 @@ def _ip(request: Request) -> str | None:
 # Bulk archive/delete by filter (Round 2, workstream A1): the filter
 # keys are exactly the GET /findings list params (minus skip/limit).
 _FINDING_FILTER_KEYS = {"scan_id", "device_id", "severity", "source",
-                        "search", "archived"}
+                        "search", "archived", "full_mode"}
 
 
 def _filter_findings_query(db: Session, filt: dict, user: User):
@@ -286,7 +292,8 @@ def _filter_findings_query(db: Session, filt: dict, user: User):
     return _apply_filters(
         db.query(VulnerabilityFinding).filter(VulnerabilityFinding.archived == archived),
         scan_id=scan_id, device_id=device_id, severity=filt.get("severity"),
-        search=filt.get("search"), source=filt.get("source"), db=db, user=user)
+        search=filt.get("search"), source=filt.get("source"), db=db, user=user,
+        full_mode=filt.get("full_mode"))
 
 
 @router.post("/findings/bulk-archive")
@@ -489,7 +496,7 @@ def _summary_scope(db, scan_id=None, device_id=None, archived=False,
                    severity=None, source=None, search=None,
                    has_cve=None, cve=None, host=None, exclude=frozenset(),
                    asset_class=None, tag=None, range_from=None, range_to=None,
-                   user=None):
+                   user=None, full_mode=None):
     """Base query for one summary facet: every active filter applies
     EXCEPT the facet's own dimension, so each count shown reconciles
     with the list under the other filters (e.g. the Critical card still
@@ -514,6 +521,7 @@ def _summary_scope(db, scan_id=None, device_id=None, archived=False,
         host=host if "host" not in exclude else None,
         has_cve=has_cve if not ({"has_cve", "cve"} & set(exclude)) else None,
         cve=cve if not ({"has_cve", "cve"} & set(exclude)) else None,
+        full_mode=full_mode if "full_mode" not in exclude else None,
         # A10: class/tag scope every facet (not a facet dimension).
         asset_class=asset_class, tag=tag, db=db, user=user,
     )
@@ -527,6 +535,7 @@ def findings_summary(scan_id: uuid.UUID | None = None,
                      search: str | None = None,
                      host: str | None = None,
                      has_cve: bool | None = Query(None, description="Scope the summary to findings with (true) or without (false) a CVE"),
+                     full_mode: bool | None = Query(None, description="Scope summary to Full-mode (true) or Safe/other (false) findings"),
                      cve: str | None = Query(None, description="Scope the summary to findings carrying one CVE id"),
                      asset_class: str | None = Query(None, description="Scope the summary to findings on devices in this asset class"),
                      tag: str | None = Query(None, description="Scope the summary to findings on devices carrying this tag"),
@@ -551,7 +560,7 @@ def findings_summary(scan_id: uuid.UUID | None = None,
         raise HTTPException(status_code=400, detail=str(e))
     common = dict(scan_id=scan_id, device_id=device_id, archived=archived,
                   severity=severity, source=source, search=search,
-                  has_cve=has_cve, cve=cve, host=host,
+                  has_cve=has_cve, cve=cve, full_mode=full_mode, host=host,
                   asset_class=asset_class, tag=tag,
                   range_from=range_from, range_to=range_to, user=user)
     sev_q = _summary_scope(db, **common, exclude={"severity"})
@@ -567,6 +576,9 @@ def findings_summary(scan_id: uuid.UUID | None = None,
     out["by_source"] = {src: int(source_counts.get(src, 0)) for src in FINDING_SOURCES}
     cve_q = _summary_scope(db, **common, exclude={"has_cve", "cve"})
     out["with_cve"] = int(cve_q.filter(_has_cve_condition()).count())
+    full_q = _summary_scope(db, **common, exclude={"full_mode"})
+    out["full_mode"] = int(full_q.filter(
+        VulnerabilityFinding.full_mode == True).count())  # noqa: E712
     host_q = _summary_scope(db, **common, exclude={"host"})
     out["by_host"] = _by_host(host_q)
     return out
@@ -587,6 +599,7 @@ def scan_findings(scan_id: uuid.UUID, response: Response,
                   search: str | None = None,
                   host: str | None = None,
                   has_cve: bool | None = None,
+                  full_mode: bool | None = None,
                   cve: str | None = None,
                   skip: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=500),
                   db: Session = Depends(get_db), user: User = Depends(require_permission("findings.view"))):
@@ -596,7 +609,7 @@ def scan_findings(scan_id: uuid.UUID, response: Response,
     require_visible(db, scan, user, detail="Scan not found")
     q = _apply_filters(db.query(VulnerabilityFinding), scan_id=scan_id,
                        severity=severity, search=search, source=source,
-                       host=host, has_cve=has_cve, cve=cve, db=db, user=user)
+                       host=host, has_cve=has_cve, cve=cve, full_mode=full_mode, db=db, user=user)
     return _list(response, q, skip, limit, db)
 
 
@@ -607,6 +620,7 @@ def device_findings(device_id: uuid.UUID, response: Response,
                     search: str | None = None,
                     host: str | None = None,
                     has_cve: bool | None = None,
+                  full_mode: bool | None = None,
                     cve: str | None = None,
                     skip: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=500),
                     db: Session = Depends(get_db), user: User = Depends(require_permission("findings.view"))):
@@ -617,5 +631,5 @@ def device_findings(device_id: uuid.UUID, response: Response,
     # still scoped by their owning scan (1.21.0, D3).
     q = _apply_filters(db.query(VulnerabilityFinding), device_id=device_id,
                        severity=severity, search=search, source=source,
-                       host=host, has_cve=has_cve, cve=cve, db=db, user=user)
+                       host=host, has_cve=has_cve, cve=cve, full_mode=full_mode, db=db, user=user)
     return _list(response, q, skip, limit, db)

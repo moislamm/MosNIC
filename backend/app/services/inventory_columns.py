@@ -367,24 +367,27 @@ def compute_aggregates(db: Session, device_ids, permissions) -> dict[str, dict]:
 def latest_arp_by_ip(db: Session, ips: list[str]) -> dict[str, dict]:
     """Latest arp_entries row per IP (by last_seen_at), with the
     source name (§6.2): {ip: {source, last_seen_at, interface}}.
-    One query for the entries, one for the source names — never N+1."""
+    1.35.3: one max-per-IP join returning only the winning rows
+    (was: every ARP row for the page's IPs, newest-first, deduped
+    in Python) with the source name joined in the same query."""
     out: dict[str, dict] = {}
-    if not ips:
+    uniq = list(dict.fromkeys(ip for ip in (ips or []) if ip))
+    if not uniq:
         return out
-    rows = (db.query(ArpEntry)
-            .filter(ArpEntry.ip.in_(ips))
-            .order_by(ArpEntry.last_seen_at.desc()).all())
-    source_ids = {r.source_id for r in rows}
-    names = {}
-    if source_ids:
-        names = {s.id: s.name for s in
-                 db.query(ArpSource).filter(ArpSource.id.in_(source_ids)).all()}
-    for r in rows:
-        if r.ip in out:
-            continue
-        out[r.ip] = {
-            "source": names.get(r.source_id),
-            "last_seen_at": r.last_seen_at,
-            "interface": r.interface,
-        }
+    from sqlalchemy import func
+    latest = (db.query(ArpEntry.ip.label("ip"),
+                       func.max(ArpEntry.last_seen_at).label("mx"))
+              .filter(ArpEntry.ip.in_(uniq))
+              .group_by(ArpEntry.ip).subquery())
+    rows = (db.query(ArpEntry.ip, ArpEntry.last_seen_at,
+                     ArpEntry.interface, ArpSource.name)
+            .join(latest, (ArpEntry.ip == latest.c.ip)
+                  & (ArpEntry.last_seen_at == latest.c.mx))
+            .outerjoin(ArpSource, ArpSource.id == ArpEntry.source_id)
+            .all())
+    for ip, last_seen_at, interface, source_name in rows:
+        if ip in out:
+            continue  # exact-timestamp tie: first wins (as before)
+        out[ip] = {"source": source_name, "last_seen_at": last_seen_at,
+                   "interface": interface}
     return out

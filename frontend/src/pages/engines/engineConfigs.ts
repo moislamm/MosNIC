@@ -792,41 +792,83 @@ export const bannerConfig: EngineConfig = {
   resultKinds: ['ssh', 'http'],
 }
 
+export const FIREWALL_VENDORS = [
+  { value: 'opnsense', label: 'OPNsense' }, { value: 'paloalto', label: 'Palo Alto PAN-OS' }, { value: 'fortios', label: 'Fortinet FortiOS' }, { value: 'asa', label: 'Cisco ASA' }, { value: 'ftd', label: 'Cisco FTD (FMC)' }, { value: 'srx', label: 'Juniper SRX' }, { value: 'checkpoint', label: 'Check Point' }, { value: 'sophos', label: 'Sophos Firewall' }, { value: 'sonicwall', label: 'SonicWall SonicOS' }, { value: 'watchguard', label: 'WatchGuard Firebox' }, { value: 'meraki', label: 'Meraki MX' }, { value: 'pfsense', label: 'pfSense' },
+]
+
 export const firewallConfig: EngineConfig = {
   slug: 'firewall',
   title: 'Firewall',
-  subtitle: 'Firewall discovery — OPNsense only, read-only',
+  subtitle: 'Firewall discovery — 12 vendors, read-only',
   description:
-    'Firewall Discovery fingerprints OPNsense firewalls and pulls rules, NAT, objects and VPN tunnels read-only — API first, then SNMP, then read-only SSH. MosNIC NEVER pushes, edits, deletes or reorders a rule in this release. Rule contents are senior/manager/superadmin only; junior sees only that a firewall exists, its interfaces and up/down status.',
-  versionNote: 'Deep Discovery 1.27.0 · OPNsense only in v1',
+    'Firewall Discovery fingerprints the vendor you pick (OPNsense, Palo Alto, FortiOS, ASA, FTD, SRX, Check Point, Sophos, SonicWall, WatchGuard, Meraki MX, pfSense) and pulls rules, NAT, objects and VPN tunnels read-only — API first, then SNMP, then read-only SSH where the vendor supports it. MosNIC NEVER pushes, edits, deletes or reorders a rule. Rule contents are senior/manager/superadmin only; junior sees only that a firewall exists, its interfaces and up/down status.',
+  versionNote: 'Multi-vendor firewall 1.31.0 · read-only',
   isScanEngine: false,
   targetLabel: 'Firewall host',
   targetPlaceholder: '192.168.1.1',
-  targetHelp: 'An OPNsense firewall on your own network. Needs a read-only API credential from the vault.',
+  targetHelp: 'A firewall (or its manager: FMC / Check Point management / WatchGuard Cloud / Meraki) on your own network. Needs a read-only credential from the vault.',
   fields: [
+    {
+      key: 'vendor',
+      label: 'Vendor',
+      kind: 'select',
+      help: 'You pick the vendor per box. MosNIC fingerprints first and collects nothing if the fingerprint disagrees with your pick.',
+      defaultValue: 'opnsense',
+      options: [
+        { value: 'opnsense', label: 'OPNsense' },
+        { value: 'paloalto', label: 'Palo Alto PAN-OS' },
+        { value: 'fortios', label: 'Fortinet FortiOS' },
+        { value: 'asa', label: 'Cisco ASA' },
+        { value: 'ftd', label: 'Cisco FTD (FMC)' },
+        { value: 'srx', label: 'Juniper SRX' },
+        { value: 'checkpoint', label: 'Check Point' },
+        { value: 'sophos', label: 'Sophos Firewall' },
+        { value: 'sonicwall', label: 'SonicWall SonicOS' },
+        { value: 'watchguard', label: 'WatchGuard Firebox' },
+        { value: 'meraki', label: 'Meraki MX' },
+        { value: 'pfsense', label: 'pfSense' },
+      ],
+    },
     {
       key: 'credential_set_id',
       label: 'Credential set',
       kind: 'credential_set',
-      // 1.28.1: only firewall_api rows — the picker offers the
-      // OPNsense API credential, never a Prowler/SSH row.
-      credentialKinds: ['firewall_api'],
-      help: 'The read-only OPNsense API credential, from Settings → Credentials. Every use is audit-logged.',
+      // 1.31.0: only the picked vendor's credential kind.
+      credentialKinds: ['firewall_api', 'firewall_paloalto', 'firewall_fortios', 'firewall_asa', 'firewall_ftd', 'firewall_srx', 'firewall_checkpoint', 'firewall_sophos', 'firewall_sonicwall', 'firewall_watchguard', 'firewall_meraki', 'firewall_pfsense'],
+      credentialKindsByField: {
+        field: 'vendor',
+        map: {
+          opnsense: ['firewall_api'],
+          paloalto: ['firewall_paloalto'],
+          fortios: ['firewall_fortios'],
+          asa: ['firewall_asa'],
+          ftd: ['firewall_ftd'],
+          srx: ['firewall_srx'],
+          checkpoint: ['firewall_checkpoint'],
+          sophos: ['firewall_sophos'],
+          sonicwall: ['firewall_sonicwall'],
+          watchguard: ['firewall_watchguard'],
+          meraki: ['firewall_meraki'],
+          pfsense: ['firewall_pfsense'],
+        },
+      },
+      help: 'The read-only credential for the picked vendor, from Settings → Credentials. Leave blank to use the scoped vault credential (device > group > engine > global). Every use is audit-logged.',
     },
     {
       key: 'collection',
       label: 'Collection methods',
       kind: 'text',
       placeholder: 'api,snmp,ssh',
-      help: 'Tried in order: API, then SNMP, then read-only SSH.',
+      help: 'Tried in order where the vendor supports them: API, then SNMP, then read-only SSH. Meraki/WatchGuard are cloud APIs; pfSense is SSH-first.',
       defaultValue: 'api,snmp,ssh',
     },
   ],
   notes: [
-    'OPNsense only in v1. Other vendors (pfSense, FortiGate, Palo Alto and the rest) are a future list, not a setting.',
-    'Overly permissive, shadowed, unused and unlogged rules are flagged as findings with a link to the exact rule.',
+    'Read-only always: MosNIC never pushes, edits, deletes or reorders a rule on any vendor.',
+    'WatchGuard policies need WatchGuard Cloud; a locally-managed Firebox reports rules as not collected. FTD is read via FMC in this release (FDM is a follow-on).',
+    'Overly permissive, shadowed, unused (where the vendor reports hit counts) and unlogged rules are flagged as findings.',
   ],
-  importHelp: 'Import an OPNsense firewall export (JSON, 10 MB max).',
+  importHelp: 'Import a firewall export (JSON, 10 MB max).',
   importAccept: '.json',
   handoffs: 'none',
   wordlists: false,
@@ -877,6 +919,89 @@ export const sshConfig: EngineConfig = {
   resultKinds: ['os', 'package', 'service', 'config', 'finding'],
 }
 
+export const netexecConfig: EngineConfig = {
+  slug: 'netexec',
+  title: 'NetExec',
+  subtitle: 'Windows / Active Directory auditor — plain-language checks, no command line',
+  description:
+    'NetExec is the Windows / Active Directory auditor: it fingerprints Windows services, lists what a login can see (shares, users, sessions), and proves whether weak logins work — all against your own network only, and all through plain-language checks instead of a command line. Check reads only; Prove tries the one login you supply; Full can also check for weak / common passwords and can lock accounts, so it needs confirmation. It never dumps credentials, never runs code on a computer, and never writes to one.',
+  versionNote: 'NetExec 1.32.0 · off by default',
+  isScanEngine: false,
+  targetLabel: 'Computers',
+  targetPlaceholder: '192.168.1.45, DESKTOP-PC',
+  targetHelp: 'Your own network only. Pick computers, pick what you want to find out, and supply a login once if a check needs one.',
+  // The run form is the dedicated three-step NetExecRunForm (wired
+  // in NetExec.tsx); there are no generic fields — in particular no
+  // protocol, module or flag field anywhere.
+  fields: [],
+  notes: [
+    'A typed login is used for one run only: it is never stored, logged, shown back, or put in a report or export.',
+    'Checking for weak passwords can lock an account if it guesses wrong too many times — use a test account, not a real one. The safety limits are defaults you can raise in Advanced, with the warning shown.',
+    'NetExec never dumps credentials, never runs code on a target, never forces a computer to give up a login, and never writes to a target — in any tier.',
+  ],
+  importHelp: 'Import a saved NetExec output log (.txt / .log, 10 MB max). A file containing passwords or hashes is refused — MosNIC never imports credentials.',
+  importAccept: '.txt,.log',
+  handoffs: 'osint',
+  wordlists: false,
+  resultKinds: ['host', 'share', 'user', 'group', 'session', 'login', 'finding'],
+}
+
+export const bloodhoundConfig: EngineConfig = {
+  slug: 'bloodhound',
+  title: 'BloodHound',
+  subtitle: 'Active Directory map — who can become Domain Admin, in plain language',
+  description:
+    'BloodHound maps your Active Directory domain: it collects who can do what to whom, then answers plain-language questions such as “Who can become Domain Admin, and how?” as a list of steps. It is read-only — it never changes the domain, never tries logins, and never dumps credentials — but the map it builds is sensitive, so sensitive answers need a senior role and executive reports carry counts only.',
+  versionNote: 'MosNIC 1.33.0 · BloodHound CE · off by default',
+  isScanEngine: false,
+  targetLabel: 'Domain',
+  targetPlaceholder: 'corp.example.com',
+  targetHelp: 'Your own domain only. Pick a domain, pick what you want to find out, and supply a read-only login once.',
+  // The run form is the dedicated three-step BloodHoundRunForm
+  // (wired in BloodHound.tsx); there are no generic fields — in
+  // particular no collection-method, query or flag field anywhere.
+  fields: [],
+  notes: [
+    'A plain domain user is enough to collect — never use a Domain Admin login. A typed login is used for one run only: it is never stored, logged, shown back, or put in a report or export.',
+    'The collected map shows who can become Domain Admin. Treat it as sensitive: sensitive questions need the bloodhound.query.sensitive permission, and executive reports never contain account names or full paths.',
+    'BloodHound never writes to the domain, never dumps credentials or hashes, and never collects a domain that is not in the domains list. Azure is not in this version.',
+  ],
+  importHelp: 'Import a SharpHound or bloodhound-python ZIP (10 MB max). A ZIP for a domain that is not in the domains list is refused.',
+  importAccept: '.zip',
+  handoffs: 'none',
+  wordlists: false,
+  resultKinds: ['domain', 'principal', 'path', 'answer', 'finding'],
+}
+
+export const tracerouteConfig: EngineConfig = {
+  slug: 'traceroute',
+  title: 'Traceroute',
+  subtitle: 'Visual path — live geo map, hop by hop, with provider, place, latency and loss (sends probe packets)',
+  description:
+    'Traceroute shows the forward path packets take from this MosNIC server towards one destination, hop by hop: who operates each visible router, roughly where it is, and where delay or probe-reply loss appears. It sends probe packets (ICMP, UDP, TCP, HTTP, HTTPS or DNS presets) but does not log in, exploit anything or fetch a web page. A hop that does not reply is shown honestly as *, never invented.',
+  versionNote: 'MosNIC 1.34.0 · off by default',
+  isScanEngine: false,
+  targetLabel: 'Destination',
+  targetPlaceholder: '192.168.1.1 or example.com',
+  targetHelp: 'One destination. Pick a probe type; Advanced holds port, hops, probes and timing.',
+  // The run form is the dedicated TracerouteRunForm (wired in
+  // Traceroute.tsx); there are no generic fields.
+  fields: [],
+  notes: [
+    'This is the forward path from the selected MosNIC node. Replies may return by a different route, and a hop that does not reply is not necessarily down.',
+    'Loss at a middle hop that does not continue to later hops is usually probe rate-limiting, not lost user traffic. City locations for provider routers are approximate (IP Geolocation by DB-IP).',
+    'HTTP/HTTPS here means TCP probes to ports 80/443 — MosNIC does not fetch the web page as part of the path probe. Public destinations need the Settings switch and the traceroute.run.public permission.',
+  ],
+  importHelp: 'Import saved traceroute text output or a MosNIC traceroute JSON export. Imported runs are marked as imported; their source is only what the file states.',
+  importAccept: '.txt,.log,.json',
+  handoffs: 'none',
+  wordlists: false,
+  resultKinds: ['hop'],
+  resultsReplaceGeneric: true,
+  hideGraphTab: true,
+  resultsPageSize: 200,
+}
+
 export const ENGINE_CONFIGS: Record<string, EngineConfig> = {
   harvester: harvesterConfig,
   masscan: masscanConfig,
@@ -897,4 +1022,7 @@ export const ENGINE_CONFIGS: Record<string, EngineConfig> = {
   zeroconf: zeroconfConfig,
   banner: bannerConfig,
   firewall: firewallConfig,
+  netexec: netexecConfig,
+  bloodhound: bloodhoundConfig,
+  traceroute: tracerouteConfig,
 }

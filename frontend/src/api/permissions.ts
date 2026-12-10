@@ -62,6 +62,7 @@ export const PERMISSION_LABELS: Record<string, { label: string; description: str
   'inventory.delete': { label: 'Delete devices', description: 'Permanently delete devices.' },
   'findings.view': { label: 'View vulnerability findings', description: 'See Nuclei, ZAP, Metasploit and default-credential findings.' },
   'vuln.run': { label: 'Run vulnerability scans', description: 'Include the Nuclei vulnerability scan in a scan.' },
+  'vuln.nuclei.full': { label: 'Run Nuclei Full mode', description: 'Include intrusive Nuclei templates (can disrupt). Confirmation required, own LAN only.' },
   'pentest.zap': { label: 'Run ZAP website checks', description: 'Check discovered websites with OWASP ZAP.' },
   'pentest.metasploit.check': { label: 'Run Metasploit checks (safe probe)', description: 'Probe whether a weakness exists, changing nothing on the target.' },
   'pentest.metasploit.prove': { label: 'Run Metasploit prove tests', description: 'Attempt safe exploitation to confirm a weakness is real.' },
@@ -184,6 +185,73 @@ export const PERMISSION_LABELS: Record<string, { label: string; description: str
   // truth — these labels are only the offline fallback.
   'traffic.view': { label: 'View traffic (NetFlow / sFlow / IPFIX)', description: 'See traffic rollups — top talkers, applications, domains, unidentified devices — and Traffic reports.' },
   'traffic.manage': { label: 'Manage traffic collectors and rollups', description: 'Create and rotate collector tokens, run aggregation now, ignore unidentified devices, delete rollup rows. Superadmin only.' },
+  // 1.30.11 Master Scan: view for all roles incl. junior; run/cancel/
+  // restart/export/archive/delete at senior (bulk delete is
+  // superadmin-only on top of masterscan.delete). The server
+  // catalogue is the source of truth — these labels are only the
+  // offline fallback.
+  'masterscan.view': { label: 'View master scans', description: 'See master scans, their stages and the rules that fired.' },
+  'masterscan.run': { label: 'Run master scans', description: 'Start master scans that chain every tool in turn.' },
+  'masterscan.cancel': { label: 'Cancel master scans', description: 'Stop a running master scan (completed stages keep their results).' },
+  'masterscan.restart': { label: 'Restart master scans', description: 'Re-run a finished master scan from the same plan.' },
+  'masterscan.export': { label: 'Export master scan results', description: 'Export a master scan’s combined results and report.' },
+  'masterscan.archive': { label: 'Archive master scans', description: 'Archive (and restore) master scans.' },
+  'masterscan.delete': { label: 'Delete master scans', description: 'Permanently delete master scans (bulk delete is superadmin only).' },
+  // 1.32.0 NetExec: uniform 7 + 3 tier keys (catalogue 219 -> 229).
+  // Junior: view + check. Senior/manager: all 10. The server
+  // catalogue is the source of truth — these are the offline fallback.
+  'netexec.view': { label: 'View NetExec runs', description: 'List NetExec runs and view hosts, shares, users and login results.' },
+  'netexec.run': { label: 'Run NetExec checks', description: 'Run NetExec checks against your own computers (the tier keys below decide how far a run may go).' },
+  'netexec.cancel': { label: 'Cancel NetExec runs', description: 'Cancel a pending or running NetExec run.' },
+  'netexec.import': { label: 'Import NetExec files', description: 'Import saved NetExec output logs (never credential files).' },
+  'netexec.export': { label: 'Export NetExec results', description: 'Export a NetExec run as CSV or JSON (never contains a password).' },
+  'netexec.archive': { label: 'Archive NetExec runs', description: 'Archive (and restore) NetExec runs.' },
+  'netexec.delete': { label: 'Delete NetExec runs', description: 'Permanently delete NetExec runs.' },
+  'pentest.netexec.check': { label: 'Run NetExec Check tier (reads only)', description: 'Read-only Windows checks — no supplied login is tried.' },
+  'pentest.netexec.prove': { label: 'Run NetExec Prove tier (tries a login)', description: 'Try the one supplied login and list what it can see. Confirmation required.' },
+  'pentest.netexec.full': { label: 'Run NetExec Full tier (weak-password check)', description: 'Check for weak / common passwords. Can lock accounts — confirmation required.' },
+  // 1.33.0 BloodHound: uniform 7 + collect.scoped/full +
+  // query.sensitive (catalogue 229 -> 239). Junior: view only.
+  // Senior/manager: all 10. The server catalogue is the source of
+  // truth — these are the offline fallback.
+  'bloodhound.view': { label: 'View BloodHound runs', description: 'List BloodHound runs and view domains, answers and findings.' },
+  'bloodhound.run': { label: 'Run BloodHound collects', description: 'Run BloodHound collects against your own domain (the collect keys below decide how much is collected).' },
+  'bloodhound.cancel': { label: 'Cancel BloodHound runs', description: 'Cancel a pending or running BloodHound collect.' },
+  'bloodhound.import': { label: 'Import BloodHound files', description: 'Import a SharpHound or bloodhound-python ZIP for a listed domain.' },
+  'bloodhound.export': { label: 'Export BloodHound results', description: 'Export a BloodHound run as CSV or JSON (never contains a password or a full directory list).' },
+  'bloodhound.archive': { label: 'Archive BloodHound runs', description: 'Archive (and restore) BloodHound runs.' },
+  'bloodhound.delete': { label: 'Delete BloodHound runs', description: 'Permanently delete BloodHound runs.' },
+  'bloodhound.collect.scoped': { label: 'Collect a domain (domain controllers / standard)', description: 'Collect from the domain controllers, or standard scope with sessions and local groups.' },
+  'bloodhound.collect.full': { label: 'Collect a domain (deep)', description: 'Deep collect: every computer plus certificate services. Noisy — confirmation required.' },
+  'bloodhound.query.sensitive': { label: 'Ask sensitive BloodHound questions', description: 'See attack-path answers, such as who can become Domain Admin.' },
+  // 1.34.0 Traceroute: uniform 7 + run.public (8 keys). Junior:
+  // view + run (LAN). Senior: + public/cancel/import/export/
+  // archive. Delete is manager/superadmin only.
+  'traceroute.view': { label: 'View Traceroute runs', description: 'List traceroute runs and view paths, hops and comparisons.' },
+  'traceroute.run': { label: 'Run Traceroute', description: 'Run traceroute to destinations on your own network.' },
+  'traceroute.run.public': { label: 'Run Traceroute to public destinations', description: 'Run traceroute to public internet destinations (also needs the public-destination setting on).' },
+  'traceroute.cancel': { label: 'Cancel Traceroute runs', description: 'Cancel a pending or running traceroute.' },
+  'traceroute.import': { label: 'Import Traceroute files', description: 'Import a saved traceroute result file.' },
+  'traceroute.export': { label: 'Export Traceroute results', description: 'Export a traceroute run as CSV or JSON.' },
+  'traceroute.archive': { label: 'Archive Traceroute runs', description: 'Archive (and restore) traceroute runs.' },
+  'traceroute.delete': { label: 'Delete Traceroute runs', description: 'Permanently delete traceroute runs.' },
+  // 1.35.0 NetBox write-back (catalogue 248 -> 252).
+  'netbox.view': { label: 'View NetBox write-back status, runs and unresolved queue', description: 'See write-back status, dry-run diffs, sync history and unresolved items.' },
+  'netbox.sync': { label: 'Run NetBox write-back dry-runs and apply approved diffs', description: 'Run preflight/dry-run and apply an approved write-back diff to NetBox.' },
+  'netbox.resolve': { label: 'Resolve NetBox write-back queue items', description: 'Map, ignore or otherwise resolve unresolved/conflicting write-back items.' },
+  'netbox.configure': { label: 'Configure NetBox write-back', description: 'Change write-back mode, tag, defaults, mapping rules and the separate write token.' },
+  // RADIUS server (1.37.0; catalogue 252 -> 256).
+  'radius_server.view': { label: 'View RADIUS server status, clients, users, policies and sessions', description: 'See the managed FreeRADIUS service, NAS clients, network users, groups, policies, certificates and accounting sessions (secrets masked).' },
+  'radius_server.manage': { label: 'Manage RADIUS server clients, users, groups, policies and certificates', description: 'Create, edit and delete RADIUS clients/users/groups/policies/certificates, enable/disable the service and promote or roll back generated config.' },
+  'radius_server.secrets': { label: 'Create or rotate RADIUS shared secrets and passwords', description: 'Set or rotate NAS shared secrets and network-user passwords (shown once, then masked).' },
+  'radius_server.test': { label: 'Run RADIUS test authentication and policy simulation', description: 'Run local-harness test authentication and the policy simulator without sending a live request.' },
+  'tacacs.view': { label: 'View TACACS+ server status, users, clients and policies', description: 'See the managed tac_plus-ng service, device-admin users/groups, device clients, AV profiles and command policies (secrets masked).' },
+  'tacacs.manage_users': { label: 'Manage TACACS+ users and groups', description: 'Create, edit and delete TACACS+ device-admin users/groups and set their passwords.' },
+  'tacacs.manage_clients': { label: 'Manage TACACS+ device clients and shared secrets', description: 'Create, edit and delete TACACS+ device clients/groups; shared secrets shown once, then masked.' },
+  'tacacs.manage_policies': { label: 'Manage TACACS+ command policies and AV profiles', description: 'Create, edit and delete per-command authorisation policies and privilege/AV-pair profiles.' },
+  'tacacs.manage_service': { label: 'Enable TACACS+ service and promote/roll back config', description: 'Enable/disable the TACACS+ service, promote or roll back generated daemon config, run harness test-auth and purge old accounting.' },
+  'tacacs.view_accounting': { label: 'View TACACS+ authentication/accounting logs', description: 'Search TACACS+ auth, authorisation and accounting/command logs (sensitive operational data).' },
+  'tacacs.export_accounting': { label: 'Export TACACS+ accounting logs', description: 'Export filtered TACACS+ accounting/auth logs as CSV.' },
 }
 
 export function permissionLabel(key: string): string {
@@ -199,10 +267,12 @@ export function permissionDescription(key: string): string {
 export const PERMISSION_GROUP_ORDER = [
   'Dashboard & System',
   'Scans',
+  'Master Scan',
   'Inventory',
   'Vulnerabilities & pen testing',
   'Reports',
   'Integrations',
+  'RADIUS server',
   'Schedules & profiles',
   'Notifications',
   'Settings',
@@ -221,6 +291,13 @@ export const PERMISSION_GROUP_ORDER = [
   'ARP sync',
   // 1.12.0 syslog / SIEM
   'SIEM / syslog',
+  // 1.32.0 NetExec
+  'Windows / AD — NetExec',
+  // 1.33.0 BloodHound
+  'Windows / AD — BloodHound',
+  // 1.34.0 Traceroute
+  'Passive Discovery — Traceroute',
+  'NetBox write-back',
 ]
 
 /** Fallback catalogue built from the labels above (same grouping as the
@@ -243,6 +320,14 @@ export const FALLBACK_CATALOGUE: PermissionGroup[] = [
     })),
   },
   {
+    group: 'Master Scan',
+    permissions: ['masterscan.view', 'masterscan.run', 'masterscan.cancel', 'masterscan.restart', 'masterscan.export', 'masterscan.archive', 'masterscan.delete'].map((key) => ({
+      key,
+      label: permissionLabel(key),
+      description: permissionDescription(key),
+    })),
+  },
+  {
     group: 'Inventory',
     permissions: ['inventory.view', 'inventory.edit', 'inventory.rescan', 'inventory.archive', 'inventory.delete'].map((key) => ({
       key,
@@ -252,7 +337,7 @@ export const FALLBACK_CATALOGUE: PermissionGroup[] = [
   },
   {
     group: 'Vulnerabilities & pen testing',
-    permissions: ['findings.view', 'vuln.run', 'pentest.zap', 'pentest.metasploit.check', 'pentest.metasploit.prove', 'pentest.metasploit.full'].map((key) => ({
+    permissions: ['findings.view', 'vuln.run', 'vuln.nuclei.full', 'pentest.zap', 'pentest.metasploit.check', 'pentest.metasploit.prove', 'pentest.metasploit.full'].map((key) => ({
       key,
       label: permissionLabel(key),
       description: permissionDescription(key),
@@ -403,6 +488,34 @@ export const FALLBACK_CATALOGUE: PermissionGroup[] = [
       key, label: permissionLabel(key), description: permissionDescription(key),
     })),
   },
+  // 1.32.0 NetExec (uniform 7 + 3 tier keys; catalogue 219 -> 229).
+  {
+    group: 'Windows / AD — NetExec',
+    permissions: ['netexec.view', 'netexec.run', 'netexec.cancel', 'netexec.import', 'netexec.export', 'netexec.archive', 'netexec.delete', 'pentest.netexec.check', 'pentest.netexec.prove', 'pentest.netexec.full'].map((key) => ({
+      key, label: permissionLabel(key), description: permissionDescription(key),
+    })),
+  },
+  // 1.33.0 BloodHound (uniform 7 + 3 scope/sensitivity keys;
+  // catalogue 229 -> 239).
+  {
+    group: 'Windows / AD — BloodHound',
+    permissions: ['bloodhound.view', 'bloodhound.run', 'bloodhound.cancel', 'bloodhound.import', 'bloodhound.export', 'bloodhound.archive', 'bloodhound.delete', 'bloodhound.collect.scoped', 'bloodhound.collect.full', 'bloodhound.query.sensitive'].map((key) => ({
+      key, label: permissionLabel(key), description: permissionDescription(key),
+    })),
+  },
+  // 1.34.0 Traceroute (uniform 7 + run.public).
+  {
+    group: 'Passive Discovery — Traceroute',
+    permissions: ['traceroute.view', 'traceroute.run', 'traceroute.run.public', 'traceroute.cancel', 'traceroute.import', 'traceroute.export', 'traceroute.archive', 'traceroute.delete'].map((key) => ({
+      key, label: permissionLabel(key), description: permissionDescription(key),
+    })),
+  },
+  {
+    group: 'NetBox write-back',
+    permissions: ['netbox.view', 'netbox.sync', 'netbox.resolve', 'netbox.configure'].map((key) => ({
+      key, label: permissionLabel(key), description: permissionDescription(key),
+    })),
+  },
 ]
 
 /** Every permission key in the contract (the superadmin set). */
@@ -438,6 +551,17 @@ const JUNIOR_PERMISSIONS = [
   'syslog.view',
   // 1.30.5 NetFlow traffic analysis: view for all roles incl. junior.
   'traffic.view',
+  // 1.30.11 Master Scan: view for all roles incl. junior.
+  'masterscan.view',
+  // 1.32.0 NetExec: view + Check tier for junior (brief §5).
+  'netexec.view',
+  'pentest.netexec.check',
+  // 1.33.0 BloodHound: view only for junior (brief §5) — no
+  // collect key, no sensitive-question key.
+  'bloodhound.view',
+  // 1.34.0 Traceroute: junior view + LAN run.
+  'traceroute.view', 'traceroute.run',
+  'netbox.view',
 ]
 
 const SENIOR_EXTRA = [
@@ -473,9 +597,24 @@ const SENIOR_EXTRA = [
   'arpsync.manage', 'arpsync.sync',
   // 1.12.0 syslog / SIEM: manage at senior.
   'syslog.manage',
+  // 1.30.11 Master Scan: run/cancel/restart/export/archive/delete at senior.
+  'masterscan.run', 'masterscan.cancel', 'masterscan.restart', 'masterscan.export', 'masterscan.archive', 'masterscan.delete',
+  // 1.32.0 NetExec: senior/manager hold all 7 + Prove/Full (brief §5).
+  'netexec.run', 'netexec.cancel', 'netexec.import', 'netexec.export', 'netexec.archive', 'netexec.delete',
+  'pentest.netexec.prove', 'pentest.netexec.full',
+  // 1.33.0 BloodHound: senior/manager hold all 7 + collect/sensitive.
+  'bloodhound.run', 'bloodhound.cancel', 'bloodhound.import', 'bloodhound.export', 'bloodhound.archive', 'bloodhound.delete',
+  'bloodhound.collect.scoped', 'bloodhound.collect.full', 'bloodhound.query.sensitive',
+  // 1.34.0 Traceroute: senior adds public/cancel/import/export/
+  // archive — delete stays manager/superadmin.
+  'traceroute.run.public', 'traceroute.cancel', 'traceroute.import', 'traceroute.export', 'traceroute.archive',
+  'netbox.sync',
 ]
 
 const MANAGER_EXTRA = [
+  // 1.34.0 Traceroute delete is manager/superadmin only.
+  'traceroute.delete',
+  'netbox.resolve',
   'reports.delete',
   'inventory.delete',
   'notifications.manage',
@@ -485,6 +624,7 @@ const MANAGER_EXTRA = [
   'scans.purge',
   'pentest.metasploit.prove',
   'pentest.metasploit.full',
+  'vuln.nuclei.full',
   'settings.view',
 ]
 

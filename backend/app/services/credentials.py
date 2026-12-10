@@ -80,8 +80,16 @@ _SCOPE_RANK = {"device": 0, "group": 1, "engine": 2, "global": 3}
 LEGACY_SNMP_SETTINGS = ("snmp_communities", "snmp_community")
 LEGACY_WMI_SETTINGS = ("wmi_username", "wmi_password", "wmi_domain")
 
+# 1.31.0 multi-vendor firewall: one vault kind per vendor family
+# (OPNsense keeps firewall_api). Registry: scanner/firewall_vendors.
+FIREWALL_VENDOR_KINDS = (
+    "firewall_api", "firewall_paloalto", "firewall_fortios",
+    "firewall_asa", "firewall_ftd", "firewall_srx",
+    "firewall_checkpoint", "firewall_sophos", "firewall_sonicwall",
+    "firewall_watchguard", "firewall_meraki", "firewall_pfsense")
+
 DISCOVERY_KINDS = ("snmp_v1v2c", "snmp_v3", "wmi", "ssh", "firewall_api",
-                   "ssh_password")
+                   "ssh_password", "netexec", "bloodhound") + FIREWALL_VENDOR_KINDS[1:]
 
 # Identifiers each discovery kind expects in EngineCredential.identifiers.
 KIND_IDENTIFIERS: dict[str, tuple[str, ...]] = {
@@ -94,7 +102,27 @@ KIND_IDENTIFIERS: dict[str, tuple[str, ...]] = {
     # (0038) and stays for rows created before 1.28.0; new SSH
     # password rows use ssh_password.
     "ssh_password": ("username",),
+    # 1.32.0 NetExec saved credential set: username required;
+    # domain / local_auth are optional identifiers kept by the API
+    # validator — the password is the encrypted secret.
+    "netexec": ("username",),
+    # 1.33.0 BloodHound saved credential set: username required;
+    # domain is an optional identifier kept by the API validator.
+    "bloodhound": ("username",),
     "firewall_api": ("username",),
+    # 1.31.0: identifiers each vendor kind carries (extras such as
+    # domain / manager / network_ids are kept by the API validator).
+    "firewall_paloalto": ("username", "base_url"),
+    "firewall_fortios": ("base_url",),
+    "firewall_asa": ("username",),
+    "firewall_ftd": ("username", "base_url"),
+    "firewall_srx": ("username",),
+    "firewall_checkpoint": ("username", "base_url"),
+    "firewall_sophos": ("username", "base_url"),
+    "firewall_sonicwall": ("username", "base_url"),
+    "firewall_watchguard": ("username", "account_id", "api_key", "base_url"),
+    "firewall_meraki": ("organization_id",),
+    "firewall_pfsense": ("username",),
 }
 
 

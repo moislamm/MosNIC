@@ -2,7 +2,8 @@
 
 Design notes:
 - No schema change: RADIUS users are auto-provisioned as ordinary User
-  rows (there is no auth_source column). A provisioned account gets an
+  rows (auth_source records the method since 1.36.0). A provisioned
+  account gets an
   Argon2 hash of a random 64-char secret, so it can never be logged into
   locally by guessing a password.
 - The shared secret and the user's password are NEVER logged.
@@ -30,6 +31,7 @@ from sqlalchemy.orm import Session
 from ..config import get_settings
 from ..models import Setting
 from ..permissions import BASE_ROLES, LEGACY_ROLE_MAP
+from .secrets import decrypt_secret_or_legacy
 
 logger = logging.getLogger("mosnic.radius")
 
@@ -80,7 +82,7 @@ class RadiusResult:
     detail: str = ""
 
 
-def load_radius_config(db: Session | None = None) -> RadiusConfig:
+def load_radius_config(db: Session | None = None, rows: dict | None = None) -> RadiusConfig:
     """Effective RADIUS config: env vars (config.py) as the fallback,
     overridden by any rows stored in the settings table."""
     env = get_settings()
@@ -93,10 +95,23 @@ def load_radius_config(db: Session | None = None) -> RadiusConfig:
         "radius_retries": str(env.RADIUS_RETRIES),
         "radius_role_map": env.RADIUS_ROLE_MAP,
     }
-    if db is not None:
+    stored_secret = None
+    if rows is not None:
+        for key, value in rows.items():
+            if key in values and value is not None:
+                values[key] = value
+                if key == "radius_secret":
+                    stored_secret = value
+    elif db is not None:
         for row in db.query(Setting).filter(Setting.key.like("radius_%")).all():
             if row.key in values and row.value is not None:
                 values[row.key] = row.value
+                if row.key == "radius_secret":
+                    stored_secret = row.value
+    if stored_secret:
+        # Fernet at rest since 1.36.0; legacy plaintext still works
+        # and is re-encrypted on the next settings save.
+        values["radius_secret"] = decrypt_secret_or_legacy(stored_secret)
     role_map: dict = {}
     try:
         parsed = json.loads(values["radius_role_map"] or "{}")

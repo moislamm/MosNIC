@@ -620,7 +620,7 @@ def test_ssh_engine_registry():
     assert engine_result_model("ssh").__tablename__ == "ssh_results"
 
 
-def test_rbac_catalogue_201_after_ssh_and_patch_keys():
+def test_rbac_catalogue_219_after_master_scan():
     # 193 at 1.27.2 + 7 ssh.* (this build) + 1 patch.view (the
     # parallel matching-engine build) = 201. Junior gains ssh.view
     # and patch.view (35 -> 37); senior gains those plus the 5 ssh
@@ -631,13 +631,16 @@ def test_rbac_catalogue_201_after_ssh_and_patch_keys():
     # those plus config.approve (190 -> 197); superadmin gains all 8
     # (201 -> 209). config.delete stays superadmin-only.
     # ssh.delete stays superadmin-only (the 0038 wmi precedent).
+    # 1.30.11 adds 7 Master Scan keys (212 -> 219): junior gains
+    # masterscan.view (39 -> 40); senior gains all 7 (185 -> 192);
+    # manager likewise (198 -> 205); superadmin gains all 7 (212 -> 219).
     from backend.app.permissions import ALL_PERMISSIONS, BASE_ROLES, has_permission
     from types import SimpleNamespace
-    assert len(ALL_PERMISSIONS) == 212, len(ALL_PERMISSIONS)
-    assert len(BASE_ROLES["junior"]["permissions"]) == 39  # + traffic.view (1.30.5)
-    assert len(BASE_ROLES["senior"]["permissions"]) == 185  # + traffic.view (1.30.5)
-    assert len(BASE_ROLES["manager"]["permissions"]) == 198  # + traffic.view (1.30.5)
-    assert len(BASE_ROLES["superadmin"]["permissions"]) == 212
+    assert len(ALL_PERMISSIONS) == 263, len(ALL_PERMISSIONS)
+    assert len(BASE_ROLES["junior"]["permissions"]) == 48  # + traffic.view (1.30.5), masterscan.view (1.30.11)
+    assert len(BASE_ROLES["senior"]["permissions"]) == 225  # + traffic.view (1.30.5), masterscan.* (1.30.11)
+    assert len(BASE_ROLES["manager"]["permissions"]) == 246  # + traffic.view (1.30.5), masterscan.* (1.30.11)
+    assert len(BASE_ROLES["superadmin"]["permissions"]) == 263
     for key in ("ssh.view", "ssh.run", "ssh.cancel", "ssh.import",
                 "ssh.export", "ssh.archive", "ssh.delete"):
         assert key in ALL_PERMISSIONS
@@ -651,13 +654,14 @@ def test_rbac_catalogue_201_after_ssh_and_patch_keys():
     assert not has_permission(senior, "ssh.delete")
 
 
-def test_migration_head_is_0041_with_0039_ssh():
+def test_migration_head_is_0048_with_0039_ssh():
     from pathlib import Path
     versions = sorted((Path(__file__).resolve().parents[1]
                        / "backend/alembic/versions").glob("*.py"))
     heads = [p.name.split("_")[0] for p in versions]
-    # Head is 0047 (1.30.6 traffic RBAC backfill, down_revision
-    # 0046). 0046 was the 1.30.5 NetFlow migration, down_revision
+    # Head is 0048 (1.30.11 Master Scan, down_revision 0047).
+    # 0047 was the 1.30.6 traffic RBAC backfill, down_revision
+    # 0046. 0046 was the 1.30.5 NetFlow migration, down_revision
     # 0045. 0045 was the 1.30.3 Default executive backfill,
     # down_revision 0044.
     # 0044 was the 1.30.1 audit follow-up D4, down_revision 0043.
@@ -667,7 +671,7 @@ def test_migration_head_is_0041_with_0039_ssh():
     # parallel matching-engine build's patch.view backfill,
     # down_revision 0039 — the brief §6 rule: whichever build
     # lands first takes 0039, the other takes 0040.
-    assert max(heads) == "0047", f"alembic head moved: {max(heads)}"
+    assert max(heads) == "0057", f"alembic head moved: {max(heads)}"
     mig39 = [p for p in versions if p.name.startswith("0039_")]
     assert len(mig39) == 1
     text = mig39[0].read_text(encoding="utf-8")

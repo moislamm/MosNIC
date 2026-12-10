@@ -1872,7 +1872,11 @@ def _finish_aggregation(db, now, started, result, max_rows) -> None:
     _check_disk_guard(db, now)
 
 
-def purge_syslog_data(db, now: datetime | None = None) -> dict:
+_PURGE_THROTTLE = timedelta(minutes=15)
+
+
+def purge_syslog_data(db, now: datetime | None = None,
+                      force: bool = False) -> dict:
     """The purge step only (§3.3): raw lines past their retention or
     over the row cap (ring — oldest first), minute/hourly rollups past
     their retention, expired DNS cache rows + the 10k cap. Never
@@ -1883,6 +1887,20 @@ def purge_syslog_data(db, now: datetime | None = None) -> dict:
     now = now or _now()
     out = {"raw_deleted": 0, "minute_deleted": 0, "hourly_deleted": 0,
            "dns_deleted": 0}
+    # 1.35.3: automatic purge (every aggregation minute) throttles
+    # to 15 min via meta; manual purge-now forces. Retention is
+    # hours/days, so a 15-minute delay changes nothing material,
+    # while the full-table deletes + counts ran 60x/hour.
+    if not force:
+        raw_meta = get_meta(db, "last_purge") or {}
+        at = raw_meta.get("at") if isinstance(raw_meta, dict) else None
+        if at:
+            try:
+                if (now - datetime.fromisoformat(str(at))) < _PURGE_THROTTLE:
+                    out["skipped"] = "throttled"
+                    return out
+            except ValueError:
+                pass
     raw_hours = get_syslog_ingest_int(db, "syslog_ingest_raw_retention_hours", 24)
     raw_cap = get_syslog_ingest_int(db, "syslog_ingest_raw_cap_rows", 500000)
     minute_days = get_syslog_ingest_int(db, "syslog_ingest_minute_retention_days", 90)
@@ -1917,25 +1935,30 @@ def purge_syslog_data(db, now: datetime | None = None) -> dict:
             SyslogHourlyRollup.hour < cutoff).delete(
             synchronize_session=False)
     # DNS cache: expired rows first (TTL is per-row, rDNS 24 h),
-    # then the 10k cap (oldest out).
-    for row in db.query(SyslogDnsCache).all():
-        try:
-            expiry = row.resolved_at + timedelta(
-                seconds=int(row.ttl_seconds or 86400))
-        except Exception:
-            expiry = None
-        if expiry is not None and expiry < now:
-            db.delete(row)
-            out["dns_deleted"] += 1
+    # then the 10k cap (oldest out). 1.35.3: column-only scan +
+    # set-based deletes (was ORM hydration + one delete per row).
+    expired = [ip for ip, resolved_at, ttl in db.query(
+        SyslogDnsCache.ip, SyslogDnsCache.resolved_at,
+        SyslogDnsCache.ttl_seconds).all()
+        if resolved_at is not None and (
+            resolved_at + timedelta(seconds=int(ttl or 86400))) < now]
+    if expired:
+        out["dns_deleted"] += db.query(SyslogDnsCache).filter(
+            SyslogDnsCache.ip.in_(expired)).delete(
+            synchronize_session=False)
     total_dns = db.query(SyslogDnsCache).count()
     if total_dns > 10000:
         oldest = db.query(SyslogDnsCache.ip).order_by(
-            SyslogDnsCache.resolved_at).limit(total_dns - 10000).all()
-        for (ip,) in oldest:
-            db.query(SyslogDnsCache).filter(
-                SyslogDnsCache.ip == ip).delete(synchronize_session=False)
-            out["dns_deleted"] += 1
+            SyslogDnsCache.resolved_at).limit(
+            total_dns - 10000).subquery()
+        out["dns_deleted"] += db.query(SyslogDnsCache).filter(
+            SyslogDnsCache.ip.in_(oldest)).delete(
+            synchronize_session=False)
     db.commit()
+    try:
+        set_meta(db, "last_purge", {"at": now.isoformat()})
+    except Exception:
+        pass
     return out
 
 

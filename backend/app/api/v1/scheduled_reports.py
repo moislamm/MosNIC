@@ -39,6 +39,7 @@ from ...schemas import (
 from ...services.audit import write_audit
 from ...services.reports import ALL_SECTIONS, _is_arp_type, resolve_engine_run
 from ...services.scheduled_reports import run_scheduled_report
+from .reports import _require_master_report_access
 from ...services.user_settings import get_user_setting, report_email_for
 
 router = APIRouter()
@@ -119,6 +120,21 @@ def create_scheduled_report(payload: ScheduledReportIn, request: Request,
             raise HTTPException(
                 status_code=400,
                 detail="Syslog reports do not take an engine scope")
+    # Master reports (1.30.11): dual gate (reports.schedule AND
+    # masterscan.view), and no engine scope. A pinned run must
+    # exist at creation time; NULL means "latest-master" at run time.
+    if payload.report_type == "master":
+        _require_master_report_access(db, user)
+        if payload.engine:
+            raise HTTPException(
+                status_code=400,
+                detail="Master reports do not take an engine scope")
+        if payload.master_run_id is not None:
+            from ...models import MasterRun
+            if not db.query(MasterRun).filter(
+                    MasterRun.id == payload.master_run_id).first():
+                raise HTTPException(status_code=404,
+                                    detail="Master scan not found")
     # Engine scope (1.10.1): the run must exist and belong to that
     # engine — a 404 here, at creation time, not a silently broken
     # schedule that fails on every run.
@@ -186,6 +202,9 @@ def update_scheduled_report(sched_id: uuid.UUID, payload: ScheduledReportUpdate,
     # same as the ARP block above.
     if merged_type == "syslog":
         _require_syslog_report_access(db, user)
+    # Master reports (1.30.11): the merged type decides the gate.
+    if merged_type == "master":
+        _require_master_report_access(db, user)
     if "tier" in changes and changes["tier"] not in ("executive", "senior", "junior"):
         raise HTTPException(status_code=400, detail="tier must be executive, senior or junior")
     if "format" in changes and str(changes["format"]).lower() not in ("pdf", "csv"):
@@ -218,6 +237,22 @@ def update_scheduled_report(sched_id: uuid.UUID, payload: ScheduledReportUpdate,
             resolve_engine_run(db, merged_engine, merged_run)
         except LookupError as e:
             raise HTTPException(status_code=404, detail=str(e))
+    # Master scope (1.30.11): validate the merged pin, not just the
+    # fields in this update — a master_run_id on a non-master type,
+    # or a pin to a deleted run, is a 400/404.
+    merged_master = changes.get("master_run_id", row.master_run_id)
+    if merged_master is not None:
+        if merged_type != "master":
+            raise HTTPException(
+                status_code=400,
+                detail="master_run_id is only for report_type 'master'")
+        if merged_engine is not None:
+            raise HTTPException(
+                status_code=400,
+                detail="Master reports do not take an engine scope")
+        from ...models import MasterRun
+        if not db.query(MasterRun).filter(MasterRun.id == merged_master).first():
+            raise HTTPException(status_code=404, detail="Master scan not found")
     # Re-validate the day field against the (possibly new) schedule type.
     stype = changes.get("schedule_type", row.schedule_type)
     dow = changes.get("day_of_week", row.day_of_week)
@@ -263,6 +298,9 @@ def send_now(sched_id: uuid.UUID, request: Request, db: Session = Depends(get_db
     # applies here too (brief §6.4).
     if _is_arp_type(row.report_type):
         _require_arp_report_access(db, user)
+    # Master reports: same dual gate at send-now time.
+    if row.report_type == "master":
+        _require_master_report_access(db, user)
     result = run_scheduled_report(db, row)
     write_audit(db, action="scheduled_report_sent", component="scheduled_reports",
                 description=f"Scheduled report {row.name} send-now: {result['status']}"

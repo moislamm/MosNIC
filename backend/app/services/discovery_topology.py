@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import ipaddress
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from ..models import ArpEntry, Device, DeviceNeighbour
@@ -146,13 +147,23 @@ def _optional_model(name: str):
     return getattr(_models, name, None)
 
 
-def _interface_subnets(db: Session) -> dict[str, dict]:
-    """{subnet_cidr: {'prefix': int, 'devices': {device_id: ip}}}
-    derived from interface addresses + reported masks, then from
-    route destinations + reported netmasks. Never /24 by default."""
+def _interface_subnets(db: Session):
+    subnets, _routes = _interface_subnets_and_routes(db)
+    return subnets
+
+
+def _interface_subnets_and_routes(db: Session):
+    """({subnet_cidr: {'prefix': int, 'devices': {device_id: ip}}},
+    route_rows) derived from interface addresses + reported masks,
+    then route destinations + reported netmasks. Never /24 by
+    default. 1.35.3: column-only queries (no ORM hydration of every
+    interface/route row) and the route rows are returned so
+    discovery_edges() computes subnets ONCE instead of re-querying
+    interfaces+routes for the L3 pass."""
     DeviceInterface = _optional_model("DeviceInterface")
     DeviceRoute = _optional_model("DeviceRoute")
     subnets: dict[str, dict] = {}
+    routes: list = []
 
     def _add(ip: str, prefix: int | None, device_id):
         cidr = subnet_of(ip, prefix)
@@ -162,8 +173,10 @@ def _interface_subnets(db: Session) -> dict[str, dict]:
         entry["devices"][device_id] = ip
 
     if DeviceInterface is not None:
-        for row in db.query(DeviceInterface).all():
-            for item in (row.ip_addresses or []):
+        for device_id, ip_addresses in db.query(
+                DeviceInterface.device_id,
+                DeviceInterface.ip_addresses).all():
+            for item in (ip_addresses or []):
                 if isinstance(item, dict):
                     ip = item.get("ip") or item.get("address")
                     prefix = netmask_to_prefix(
@@ -172,22 +185,26 @@ def _interface_subnets(db: Session) -> dict[str, dict]:
                 else:
                     ip, prefix = parse_ip_prefix(str(item))
                 if ip:
-                    _add(ip, prefix, row.device_id)
+                    _add(ip, prefix, device_id)
     if DeviceRoute is not None:
-        for row in db.query(DeviceRoute).all():
-            prefix = netmask_to_prefix(row.netmask)
-            if row.destination:
-                _add(row.destination, prefix, row.device_id)
-    return subnets
+        routes = db.query(
+            DeviceRoute.device_id, DeviceRoute.destination,
+            DeviceRoute.netmask, DeviceRoute.gateway,
+            DeviceRoute.interface, DeviceRoute.protocol).all()
+        for device_id, destination, netmask, *_rest in routes:
+            if destination:
+                _add(destination, netmask_to_prefix(netmask), device_id)
+    return subnets, routes
 
 
-def _device_subnet_map(db: Session, devices) -> dict:
+def _device_subnet_map(db: Session, devices, subnets=None) -> dict:
     """{device_id: subnet_cidr} — a device's subnet from its own
     interface/route evidence, or from its IP falling inside a subnet
     derived from another device's reported mask. Devices with no
     mask evidence anywhere map to their own /32 and so belong to no
     shared subnet."""
-    subnets = _interface_subnets(db)
+    if subnets is None:
+        subnets = _interface_subnets(db)
     networks = []
     for cidr in subnets:
         try:
@@ -255,39 +272,54 @@ def discovery_edges(db: Session, devices, view: str = "combined",
         edges.append(edge)
 
     # --- L2: neighbour advertisements (CONFIRMED) -------------------
-    if view in ("l2", "combined") and include_neighbour:
-        for nb in db.query(DeviceNeighbour).all():
-            if nb.protocol not in ("cdp", "lldp"):
+    if view in ("l2", "combined") and include_neighbour and by_id:
+        # 1.35.3: scoped to the node set + column-only.
+        nb_cols = [DeviceNeighbour.device_id, DeviceNeighbour.protocol,
+                   DeviceNeighbour.neighbour_ip,
+                   DeviceNeighbour.local_port,
+                   DeviceNeighbour.neighbour_port]
+        if hasattr(DeviceNeighbour, "link_type"):
+            nb_cols.append(DeviceNeighbour.link_type)
+        for row in (db.query(*nb_cols)
+                    .filter(DeviceNeighbour.device_id.in_(list(by_id)),
+                            DeviceNeighbour.protocol.in_(("cdp", "lldp")))
+                    .all()):
+            device_id, protocol, neighbour_ip, local_port, neighbour_port = row[:5]
+            link_type = row[5] if len(row) > 5 else None
+            src = by_id.get(device_id)
+            if src is None or not neighbour_ip:
                 continue
-            src = by_id.get(nb.device_id)
-            if src is None or not nb.neighbour_ip:
-                continue
-            dst_id = by_ip.get(nb.neighbour_ip)
+            dst_id = by_ip.get(neighbour_ip)
             if not dst_id or dst_id == str(src.id):
                 continue
-            link_type = getattr(nb, "link_type", None) or "confirmed"
+            link_type = link_type or "confirmed"
             confidence = "confirmed" if link_type == "confirmed" else "inferred"
             style = "solid" if confidence == "confirmed" else "dashed"
-            label = (f"neighbour ({nb.protocol.upper()})"
-                     + (f" {nb.local_port or ''} → {nb.neighbour_port or ''}".strip())
-                     if (nb.local_port or nb.neighbour_port) else
-                     f"neighbour ({nb.protocol.upper()})")
+            label = (f"neighbour ({protocol.upper()})"
+                     + (f" {local_port or ''} → {neighbour_port or ''}".strip())
+                     if (local_port or neighbour_port) else
+                     f"neighbour ({protocol.upper()})")
             _add("neighbour", label, str(src.id), dst_id, confidence,
-                 style, {nb.protocol},
-                 protocol=nb.protocol,
-                 extra={"local_port": nb.local_port,
-                        "remote_port": nb.neighbour_port})
+                 style, {protocol},
+                 protocol=protocol,
+                 extra={"local_port": local_port,
+                        "remote_port": neighbour_port})
 
     # --- ARP evidence (for INFERRED edges) --------------------------
     arp_ips: set[str] = set()
     try:
-        for row in db.query(ArpEntry).all():
-            if row.ip:
-                arp_ips.add(row.ip)
+        # 1.35.3: distinct IPs for the node set only — the old load
+        # hydrated every ARP row estate-wide to build a set.
+        if by_ip:
+            arp_ips = {r[0] for r in db.query(ArpEntry.ip).distinct()
+                       .filter(ArpEntry.ip.in_(list(by_ip))).all() if r[0]}
     except Exception:
         arp_ips = set()
 
-    device_subnets = _device_subnet_map(db, devices)
+    # 1.35.3: subnets+routes computed once, shared by the inferred
+    # (L2) and subnet-node (L3) passes below.
+    subnets, route_rows = _interface_subnets_and_routes(db)
+    device_subnets = _device_subnet_map(db, devices, subnets=subnets)
 
     # --- L2 inferred: same derived subnet + ARP only -----------------
     if view in ("l2", "combined"):
@@ -312,7 +344,6 @@ def discovery_edges(db: Session, devices, view: str = "combined",
 
     # --- L3: subnet nodes + membership / gateway / route edges ------
     if view in ("l3", "combined"):
-        subnets = _interface_subnets(db)
         for cidr, entry in subnets.items():
             subnet_nodes.append({"id": subnet_node_id(cidr), "type": "subnet",
                                  "label": cidr, "subnet": cidr,
@@ -326,40 +357,46 @@ def discovery_edges(db: Session, devices, view: str = "combined",
         # Gateway + route links: a route's gateway that is a known
         # device is a link; a route destination that is a known
         # subnet is a link to that subnet node.
-        DeviceRoute = _optional_model("DeviceRoute")
-        if DeviceRoute is not None:
-            for row in db.query(DeviceRoute).all():
-                src = by_id.get(row.device_id)
-                if src is None:
-                    continue
-                if row.gateway and row.gateway in by_ip:
-                    _add("gateway", f"gateway via {row.gateway}",
-                         str(src.id), by_ip[row.gateway], "confirmed",
-                         "solid", {"route"}, protocol=(row.protocol or "route"),
-                         extra={"interface": row.interface})
-                if row.destination:
-                    prefix = netmask_to_prefix(row.netmask)
-                    cidr = subnet_of(row.destination, prefix)
-                    if cidr and any(n["id"] == subnet_node_id(cidr)
-                                    for n in subnet_nodes):
-                        _add("route", f"route to {cidr} ({row.protocol or 'static'})",
-                             str(src.id), subnet_node_id(cidr), "confirmed",
-                             "solid", {"route"}, protocol=(row.protocol or "route"),
-                             extra={"gateway": row.gateway})
+        subnet_node_ids = {n["id"] for n in subnet_nodes}
+        for device_id, destination, netmask, gateway, interface, protocol in route_rows:
+            src = by_id.get(device_id)
+            if src is None:
+                continue
+            if gateway and gateway in by_ip:
+                _add("gateway", f"gateway via {gateway}",
+                     str(src.id), by_ip[gateway], "confirmed",
+                     "solid", {"route"}, protocol=(protocol or "route"),
+                     extra={"interface": interface})
+            if destination:
+                prefix = netmask_to_prefix(netmask)
+                cidr = subnet_of(destination, prefix)
+                if cidr and subnet_node_id(cidr) in subnet_node_ids:
+                    _add("route", f"route to {cidr} ({protocol or 'static'})",
+                         str(src.id), subnet_node_id(cidr), "confirmed",
+                         "solid", {"route"}, protocol=(protocol or "route"),
+                         extra={"gateway": gateway})
 
     # --- Flow edges (OBSERVED only, never upgrade, never create) ----
     if view in ("l3", "combined"):
         FlowRecord = _optional_model("FlowRecord")
-        if FlowRecord is not None:
-            for row in db.query(FlowRecord).all():
-                a = by_ip.get(row.src_ip)
-                b = by_ip.get(row.dst_ip)
-                if not a or not b or a == b:
-                    continue  # unknown IP: listed as unknown flow
-                    # source elsewhere, never a device, never an edge.
-                _add("flow", "observed traffic", a, b, "observed",
-                     "dotted", {"flow"}, protocol="flow",
-                     extra={"flow_version": row.flow_version})
+        if FlowRecord is not None and by_ip:
+            # 1.35.1: aggregate in SQL. flow_records is a raw ring
+            # (761k rows live) while only distinct pairs between
+            # known devices can become edges (41 live). Loading every
+            # ORM row here ballooned the backend to its 512 MiB cap
+            # and restarted it; unknown IPs never become edges.
+            known_ips = list(by_ip)
+            rows = (db.query(FlowRecord.src_ip, FlowRecord.dst_ip,
+                             func.min(FlowRecord.flow_version))
+                    .filter(FlowRecord.src_ip.in_(known_ips),
+                            FlowRecord.dst_ip.in_(known_ips),
+                            FlowRecord.src_ip != FlowRecord.dst_ip)
+                    .group_by(FlowRecord.src_ip, FlowRecord.dst_ip)
+                    .all())
+            for src_ip, dst_ip, flow_version in rows:
+                _add("flow", "observed traffic", by_ip[src_ip],
+                     by_ip[dst_ip], "observed", "dotted", {"flow"},
+                     protocol="flow", extra={"flow_version": flow_version})
 
     return edges, subnet_nodes
 

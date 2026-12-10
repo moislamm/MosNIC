@@ -15,7 +15,7 @@
 export type ReportType = 'inventory' | 'scan' | 'vulnerability' | 'executive' | 'ports' | 'port-changes'
   | 'arp-inventory' | 'arp-changes' | 'arp-conflicts' | 'arp-sources' | 'syslog'
   | 'topology' | 'device-detail' | 'change' | 'correlation'
-  | 'firewall-rules' | 'firewall-nat' | 'firewall-security' | 'patch' | 'config_drift' | 'traffic'
+  | 'firewall-rules' | 'firewall-nat' | 'firewall-security' | 'patch' | 'config_drift' | 'traffic' | 'master'
 
 export const REPORT_TYPES: { value: ReportType; label: string; desc: string }[] = [
   { value: 'inventory', label: 'Inventory', desc: 'Every device on the network, with its open ports and services.' },
@@ -46,6 +46,8 @@ export const REPORT_TYPES: { value: ReportType; label: string; desc: string }[] 
   // 1.30.5 NetFlow traffic analysis (brief §5.3/§7): rollups only —
   // top talkers, apps, domains, unidentified devices, IOC matches.
   { value: 'traffic', label: 'Traffic', desc: 'NetFlow / sFlow / IPFIX traffic over a date range — top talkers, applications, domains, unidentified devices and known-bad addresses seen in traffic.' },
+  // 1.30.11 Master Scan: the combined report for one master run.
+  { value: 'master', label: 'Master Scan', desc: 'One master scan end to end — what each stage found, the funnel from targets to findings, and what to do next.' },
   { value: 'firewall-rules', label: 'Firewall rules', desc: 'All firewall rules in order, with hit counts and the permissive/shadowed/unused flags.' },
   { value: 'firewall-nat', label: 'Firewall NAT', desc: 'NAT rules with their matching firewall rule — or the “no matching rule” flag.' },
   { value: 'firewall-security', label: 'Firewall security summary', desc: 'Executive summary — how many any-any rules, management exposed to WAN, VPNs down. No rule contents in the Executive tier by design.' },

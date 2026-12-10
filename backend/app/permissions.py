@@ -100,6 +100,9 @@ PERMISSION_GROUPS = [
              "description": "View patch status per device (versions judged against NVD advisories and distro trackers)."},
             {"key": "vuln.run", "label": "Run vulnerability scans (Nuclei and Nmap scripts)",
              "description": "Run Nuclei / NSE vulnerability scan stages."},
+            # 1.33.1 Nuclei Full mode: manager + superadmin only.
+            {"key": "vuln.nuclei.full", "label": "Run Full Nuclei scans",
+             "description": "Run the Nuclei Full (disruptive) mode — all templates including DoS, brute-force and intrusive checks. Needs confirmation."},
             {"key": "pentest.zap", "label": "Run web pen tests (OWASP ZAP)",
              "description": "Run OWASP ZAP web scans as part of a scan."},
             {"key": "pentest.metasploit.check", "label": "Run Metasploit safe checks",
@@ -130,6 +133,21 @@ PERMISSION_GROUPS = [
         "permissions": [
             {"key": "integrations.manage", "label": "Manage integrations (webhooks)",
              "description": "Create and manage webhooks and other integrations."},
+        ],
+    },
+    # 1.35.0 NetBox write-back: view junior, sync senior, resolve
+    # manager, configure superadmin only (migration 0053 backfills).
+    {
+        "group": "NetBox write-back",
+        "permissions": [
+            {"key": "netbox.view", "label": "View NetBox write-back status, runs and unresolved queue",
+             "description": "See write-back status, dry-run diffs, sync history and unresolved items."},
+            {"key": "netbox.sync", "label": "Run NetBox write-back dry-runs and apply approved diffs",
+             "description": "Run preflight/dry-run and apply an approved write-back diff to NetBox."},
+            {"key": "netbox.resolve", "label": "Resolve NetBox write-back queue items",
+             "description": "Map, ignore or otherwise resolve unresolved/conflicting write-back items."},
+            {"key": "netbox.configure", "label": "Configure NetBox write-back",
+             "description": "Change write-back mode, tag, defaults, mapping rules and the separate write token."},
         ],
     },
     {
@@ -592,7 +610,7 @@ PERMISSION_GROUPS = [
             {"key": "firewall.rules", "label": "View firewall rules, NAT and VPN detail",
              "description": "View firewall rules, NAT, objects and VPN tunnels (senior/manager/superadmin only — junior never sees rule contents)."},
             {"key": "firewall.run", "label": "Run firewall discovery",
-             "description": "Run read-only OPNsense firewall discovery."},
+             "description": "Run read-only multi-vendor firewall discovery."},
             {"key": "firewall.cancel", "label": "Cancel a running firewall run",
              "description": "Cancel a pending or running firewall run."},
             {"key": "firewall.import", "label": "Import firewall result files",
@@ -710,26 +728,146 @@ PERMISSION_GROUPS = [
         ],
     },
     {
-        # 1.30.0 audit G11: masterscan.view is catalogued so the
-        # Roles editor and search can reference it, but UNGRANTED —
-        # Master Scan has not landed, and no role (not even
-        # superadmin) holds the key until it does. It is deliberately
-        # kept out of ALL_PERMISSIONS below, so "superadmin holds
-        # every permission" and the /features master_scan flag (any
-        # masterscan.* key in ALL_PERMISSIONS) both stay honest.
+        # 1.30.11 Master Scan (brief §8.1): the 7-key engine pattern —
+        # view for junior, run/cancel/restart/export/archive/delete
+        # at senior. masterscan.view was catalogued-but-ungranted
+        # since the 1.30.0 audit (G11); Master Scan has now landed,
+        # so it is granted like every other engine's view key.
         "group": "Master Scan",
         "permissions": [
-            {"key": "masterscan.view", "label": "View Master Scan progress",
-             "description": "See Master Scan progress (ungranted — Master Scan has not landed yet)."},
+            {"key": "masterscan.view", "label": "View master scans and results",
+             "description": "View master scans, their stages and their results."},
+            {"key": "masterscan.run", "label": "Run master scans",
+             "description": "Create and run master scans."},
+            {"key": "masterscan.cancel", "label": "Cancel a running master scan",
+             "description": "Cancel a running master scan (completed stages keep their results)."},
+            {"key": "masterscan.restart", "label": "Re-run a finished master scan",
+             "description": "Re-run a finished master scan from the same plan (a new run)."},
+            {"key": "masterscan.export", "label": "Export master scan results",
+             "description": "Export master scan results as CSV or JSON."},
+            {"key": "masterscan.archive", "label": "Archive master scans",
+             "description": "Archive (and restore) master scans."},
+            {"key": "masterscan.delete", "label": "Delete master scans",
+             "description": "Permanently delete master scans (bulk delete is superadmin only)."},
+        ],
+    },
+    {
+        # 1.32.0 NetExec (netexec-brief.md §5): uniform 7 keys plus
+        # the 3 tier keys pentest.netexec.check/prove/full (219 ->
+        # 229). Junior: view + check only. Senior/manager: all 10.
+        # The uniform netexec.run key alone never authorises a
+        # login tier — the factory checks pentest.netexec.<tier>.
+        "group": "Windows / AD — NetExec",
+        "permissions": [
+            {"key": "netexec.view", "label": "View NetExec runs and results",
+             "description": "List NetExec runs and view Windows/AD results."},
+            {"key": "netexec.run", "label": "Run NetExec checks",
+             "description": "Run NetExec presets (the tier key for the chosen tier is also required)."},
+            {"key": "netexec.cancel", "label": "Cancel a running NetExec run",
+             "description": "Cancel a pending or running NetExec run."},
+            {"key": "netexec.import", "label": "Import NetExec result files",
+             "description": "Import a saved nxc stdout log (credential exports are refused)."},
+            {"key": "netexec.export", "label": "Export NetExec run results",
+             "description": "Export a NetExec run as CSV or JSON (never contains a credential)."},
+            {"key": "netexec.archive", "label": "Archive NetExec runs",
+             "description": "Archive (and restore) NetExec runs."},
+            {"key": "netexec.delete", "label": "Delete NetExec runs",
+             "description": "Permanently delete NetExec runs."},
+            {"key": "pentest.netexec.check", "label": "Run NetExec safe checks",
+             "description": "Run NetExec check-tier presets (read-only, no supplied login)."},
+            {"key": "pentest.netexec.prove", "label": "Run NetExec prove-it tests",
+             "description": "Run NetExec prove-tier presets (tries the supplied login; needs confirmation)."},
+            {"key": "pentest.netexec.full", "label": "Run full NetExec weak-password checks",
+             "description": "Run NetExec full-tier weak-password spraying (can lock accounts; needs confirmation)."},
+        ],
+    },
+    {
+        # 1.33.0 BloodHound CE (bloodhound-brief.md §5): uniform 7
+        # keys plus collect.scoped / collect.full / query.sensitive
+        # (229 -> 239). Junior: view only (a collect enumerates the
+        # whole directory — even dc_only builds the map). Senior/
+        # manager: all 10. The uniform bloodhound.run key alone
+        # never authorises a collect or a sensitive question.
+        "group": "Passive Discovery — BloodHound",
+        "permissions": [
+            {"key": "bloodhound.view", "label": "View BloodHound runs and results",
+             "description": "List BloodHound domains, runs and plain-language answers (sensitive answers need bloodhound.query.sensitive)."},
+            {"key": "bloodhound.run", "label": "Run BloodHound collects",
+             "description": "Create BloodHound collect runs (the collect key for the chosen scope is also required)."},
+            {"key": "bloodhound.cancel", "label": "Cancel a running BloodHound run",
+             "description": "Cancel a pending or running BloodHound collect."},
+            {"key": "bloodhound.import", "label": "Import BloodHound collector ZIPs",
+             "description": "Import a SharpHound / bloodhound-ce-python ZIP for a configured domain."},
+            {"key": "bloodhound.export", "label": "Export BloodHound run results",
+             "description": "Export a BloodHound run as CSV or JSON (top answers only — never a credential or full directory dump)."},
+            {"key": "bloodhound.archive", "label": "Archive BloodHound runs",
+             "description": "Archive (and restore) BloodHound runs."},
+            {"key": "bloodhound.delete", "label": "Delete BloodHound runs",
+             "description": "Permanently delete BloodHound runs."},
+            {"key": "bloodhound.collect.scoped", "label": "Collect a domain (dc_only / standard)",
+             "description": "Run dc_only and standard BloodHound collects against a configured domain."},
+            {"key": "bloodhound.collect.full", "label": "Collect a domain (deep)",
+             "description": "Run deep BloodHound collects (contacts every computer; needs confirmation naming the domain)."},
+            {"key": "bloodhound.query.sensitive", "label": "Ask sensitive BloodHound questions",
+             "description": "Ask and read sensitive questions (paths to Domain Admin, DCSync, sessions and similar)."},
+        ],
+    },
+    # RADIUS server (FreeRADIUS), 1.37.0: view junior, test senior,
+    # manage manager, secrets superadmin-only (migration 0056 backfills).
+    {
+        "group": "RADIUS server",
+        "permissions": [
+            {"key": "radius_server.view", "label": "View RADIUS server status, clients, users, policies and sessions",
+             "description": "See the managed FreeRADIUS service, NAS clients, network users, groups, policies, certificates and accounting sessions (secrets masked)."},
+            {"key": "radius_server.manage", "label": "Manage RADIUS server clients, users, groups, policies and certificates",
+             "description": "Create, edit and delete RADIUS clients/users/groups/policies/certificates, enable/disable the service and promote or roll back generated config."},
+            {"key": "radius_server.secrets", "label": "Create or rotate RADIUS shared secrets and passwords",
+             "description": "Set or rotate NAS shared secrets and network-user passwords (shown once, then masked)."},
+            {"key": "radius_server.test", "label": "Run RADIUS test authentication and policy simulation",
+             "description": "Run local-harness test authentication and the policy simulator without sending a live request."},
+        ],
+    },
+    # TACACS+ server (tac_plus-ng) — 1.38.0, renumber at
+    # rebase: view junior, accounting senior, manage manager,
+    # manage_service superadmin-only (migration placeholder 0056).
+    {
+        "group": "TACACS+ server",
+        "permissions": [
+            {"key": "tacacs.view", "label": "View TACACS+ server status, users, clients and policies",
+             "description": "See the managed tac_plus-ng service, device-admin users/groups, device clients, AV profiles and command policies (secrets masked)."},
+            {"key": "tacacs.manage_users", "label": "Manage TACACS+ users and groups",
+             "description": "Create, edit and delete TACACS+ device-admin users/groups and set their passwords."},
+            {"key": "tacacs.manage_clients", "label": "Manage TACACS+ device clients and shared secrets",
+             "description": "Create, edit and delete TACACS+ device clients/groups; shared secrets shown once, then masked."},
+            {"key": "tacacs.manage_policies", "label": "Manage TACACS+ command policies and AV profiles",
+             "description": "Create, edit and delete per-command authorisation policies and privilege/AV-pair profiles."},
+            {"key": "tacacs.manage_service", "label": "Enable TACACS+ service and promote/roll back config",
+             "description": "Enable/disable the TACACS+ service, promote or roll back generated daemon config, run harness test-auth and purge old accounting."},
+            {"key": "tacacs.view_accounting", "label": "View TACACS+ authentication/accounting logs",
+             "description": "Search TACACS+ auth, authorisation and accounting/command logs (sensitive operational data)."},
+            {"key": "tacacs.export_accounting", "label": "Export TACACS+ accounting logs",
+             "description": "Export filtered TACACS+ accounting/auth logs as CSV."},
+        ],
+    },
+    {
+        "group": "Passive Discovery — Traceroute",
+        "permissions": [
+            {"key": "traceroute.view", "label": "View Traceroute runs and hops", "description": "List traceroute runs, paths and hop measurements."},
+            {"key": "traceroute.run", "label": "Run Traceroute to private destinations", "description": "Send bounded traceroute probes to private/LAN destinations."},
+            {"key": "traceroute.run.public", "label": "Run Traceroute to public destinations", "description": "Send bounded traceroute probes to a confirmed public destination when public destinations are enabled."},
+            {"key": "traceroute.cancel", "label": "Cancel a running Traceroute run", "description": "Cancel a pending or running traceroute."},
+            {"key": "traceroute.import", "label": "Import Traceroute result files", "description": "Import saved traceroute text output."},
+            {"key": "traceroute.export", "label": "Export Traceroute run results", "description": "Export traceroute hops as CSV or JSON."},
+            {"key": "traceroute.archive", "label": "Archive Traceroute runs", "description": "Archive (and restore) traceroute runs."},
+            {"key": "traceroute.delete", "label": "Delete Traceroute runs", "description": "Permanently delete traceroute runs."},
         ],
     },
 ]
 
-# 1.30.0 audit G11: masterscan.view is catalogued but ungranted —
-# see the "Master Scan" group above. It stays out of ALL_PERMISSIONS
-# (and therefore out of every BASE_ROLES set and out of the roles
-# API's grantable set) until Master Scan lands.
-_UNGRANTED_KEYS = frozenset({"masterscan.view"})
+# 1.30.11: no ungranted keys remain — masterscan.view was the only
+# one and Master Scan has landed. The set is kept (empty) so the
+# ALL_PERMISSIONS filter below keeps working.
+_UNGRANTED_KEYS = frozenset()
 
 ALL_PERMISSIONS: list[str] = [
     p["key"] for g in PERMISSION_GROUPS for p in g["permissions"]
@@ -778,6 +916,22 @@ _JUNIOR = [
     # incl. junior (the same per-engine pattern; traffic.manage is
     # superadmin-only, so it is NOT here).
     "traffic.view",
+    # 1.30.11 Master Scan: masterscan.view for all roles incl. junior
+    # (the same per-engine pattern; the other 6 keys are senior).
+    "masterscan.view",
+    # 1.32.0 NetExec: view + check tier only for junior.
+    "netexec.view", "pentest.netexec.check",
+    # 1.33.0 BloodHound: view only for junior (no collect, no
+    # sensitive questions — brief §5, deliberate).
+    "bloodhound.view",
+    # 1.34.0 Traceroute: junior view + private/LAN run only.
+    "traceroute.view", "traceroute.run",
+    # 1.35.0 NetBox write-back: view only for junior.
+    "netbox.view",
+    # RADIUS server (1.37.0): view only for junior.
+    "radius_server.view",
+    # TACACS+ server (1.38.0): view only for junior.
+    "tacacs.view",
 ]
 _SENIOR_EXTRA = [
     "scans.restart", "scans.archive", "scans.delete", "inventory.edit",
@@ -845,17 +999,57 @@ _SENIOR_EXTRA = [
     # manager-only (brief §8.2), so it is NOT here.
     "config_drift.run", "config_drift.cancel", "config_drift.import",
     "config_drift.export", "config_drift.archive",
+    # 1.30.11 Master Scan: run/cancel/restart/export/archive/delete
+    # at senior (bulk delete is superadmin-only on top of delete,
+    # the scans A1 pattern).
+    "masterscan.run", "masterscan.cancel", "masterscan.restart",
+    "masterscan.export", "masterscan.archive", "masterscan.delete",
+    # 1.32.0 NetExec: senior (and manager, who inherits senior)
+    # holds all 10 keys — the other 6 uniform keys plus prove/full
+    # (view + check already come from _JUNIOR).
+    "netexec.run", "netexec.cancel", "netexec.import",
+    "netexec.export", "netexec.archive", "netexec.delete",
+    "pentest.netexec.prove", "pentest.netexec.full",
+    # 1.33.0 BloodHound: senior (and manager, who inherits senior)
+    # holds all 10 keys — the other 6 uniform keys plus the collect
+    # and sensitivity keys (view already comes from _JUNIOR).
+    "bloodhound.run", "bloodhound.cancel", "bloodhound.import",
+    "bloodhound.export", "bloodhound.archive", "bloodhound.delete",
+    "bloodhound.collect.scoped", "bloodhound.collect.full",
+    "bloodhound.query.sensitive",
+    # 1.34.0 Traceroute senior: public/cancel/import/export/archive.
+    "traceroute.run.public", "traceroute.cancel", "traceroute.import",
+    "traceroute.export", "traceroute.archive",
+    # 1.35.0 NetBox write-back: senior may dry-run/apply approved diffs.
+    "netbox.sync",
+    # RADIUS server (1.37.0): senior may test/simulate.
+    "radius_server.test",
+    # TACACS+ server (1.38.0): senior may view accounting.
+    "tacacs.view_accounting",
 ]
 _MANAGER_EXTRA = [
     "reports.delete", "inventory.delete", "notifications.manage",
     "users.view", "users.manage", "purge.run", "scans.purge",
     "pentest.metasploit.prove", "pentest.metasploit.full", "settings.view",
+    # 1.33.1 Nuclei Full mode (manager + superadmin only).
+    "vuln.nuclei.full",
     # 1.27.0 Deep Discovery: merge + polling at manager.
     "correlation.merge", "discovery.polling",
     # 1.29.0 Config drift: baseline/restore approval + credential
     # management at manager (brief §8.2 — approving a baseline is
     # accepting a config as correct, a manager decision).
     "config.approve",
+    # 1.34.0 Traceroute delete: manager + superadmin.
+    "traceroute.delete",
+    # 1.35.0 NetBox write-back: manager may resolve the queue.
+    "netbox.resolve",
+    # RADIUS server (1.37.0): manager may manage; secrets stay
+    # superadmin-only.
+    "radius_server.manage",
+    # TACACS+ server (1.38.0): manager manages users/clients/
+    # policies + export; service enable stays superadmin-only.
+    "tacacs.manage_users", "tacacs.manage_clients",
+    "tacacs.manage_policies", "tacacs.export_accounting",
 ]
 
 BASE_ROLES: dict[str, dict] = {

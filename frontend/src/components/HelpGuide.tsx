@@ -20,19 +20,40 @@ import {
   type ReactNode,
 } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
-import { GUIDE_SECTION_HEADINGS, getGuide, guideIdForPath, type GuideEntry } from '../help/guides'
+import { GUIDE_SECTION_HEADINGS, GUIDE_TITLES, guideIdForPath } from '../help/guideMeta'
+import type { GuideEntry } from '../help/guides'
+
+/* 1.35.3: the full guide prose (~135 kB + engine configs) is a
+ * lazy chunk, fetched only when a drawer opens (preloaded on
+ * link hover/focus). The shell carries guideMeta only. A failed
+ * load clears the cached promise so the next click retries. */
+let guidesPromise: Promise<typeof import('../help/guides')> | null = null
+function loadGuides(): Promise<typeof import('../help/guides')> {
+  if (!guidesPromise) {
+    guidesPromise = import('../help/guides').catch((e) => {
+      guidesPromise = null
+      throw e
+    })
+  }
+  return guidesPromise
+}
+function preloadGuides() {
+  void loadGuides().catch(() => undefined)
+}
 
 const HelpGuideContext = createContext<{ openGuide: (id: string) => void } | null>(null)
 
 export function HelpGuideLink({ guideId }: { guideId: string }) {
   const ctx = useContext(HelpGuideContext)
-  const guide = getGuide(guideId)
-  if (!guide || !ctx) return null
+  const title = GUIDE_TITLES[guideId]
+  if (!title || !ctx) return null
   return (
     <button
       type="button"
       onClick={() => ctx.openGuide(guideId)}
-      aria-label={`Help guide for ${guide.title}`}
+      onPointerEnter={preloadGuides}
+      onFocus={preloadGuides}
+      aria-label={`Help guide for ${title}`}
       className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
     >
       <span
@@ -136,18 +157,36 @@ function HelpGuideDrawer({ guide, onClose }: { guide: GuideEntry; onClose: () =>
 
 export function HelpGuideProvider({ children }: { children: ReactNode }) {
   const [openId, setOpenId] = useState<string | null>(null)
+  const [guide, setGuide] = useState<GuideEntry | undefined>(undefined)
   const triggerRef = useRef<HTMLElement | null>(null)
   const location = useLocation()
   const navigate = useNavigate()
 
   const openGuide = useCallback((id: string) => {
-    if (!getGuide(id)) return
+    if (!GUIDE_TITLES[id]) return
     triggerRef.current = document.activeElement as HTMLElement | null
     setOpenId(id)
   }, [])
 
+  // Fetch the lazy guide chunk for the open drawer.
+  useEffect(() => {
+    if (!openId) return
+    let alive = true
+    loadGuides()
+      .then((m) => {
+        if (alive) setGuide(m.getGuide(openId))
+      })
+      .catch(() => {
+        if (alive) setOpenId(null)
+      })
+    return () => {
+      alive = false
+    }
+  }, [openId])
+
   const closeGuide = useCallback(() => {
     setOpenId(null)
+    setGuide(undefined)
     triggerRef.current?.focus?.()
     triggerRef.current = null
   }, [])
@@ -187,14 +226,13 @@ export function HelpGuideProvider({ children }: { children: ReactNode }) {
   // back does not reopen it.
   useEffect(() => {
     const state = location.state as { openGuide?: string } | null
-    if (state?.openGuide && getGuide(state.openGuide)) {
+    if (state?.openGuide && GUIDE_TITLES[state.openGuide]) {
       openGuide(state.openGuide)
       navigate(location.pathname, { replace: true, state: {} })
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [location.pathname, location.state])
 
-  const guide = openId ? getGuide(openId) : undefined
 
   return (
     <HelpGuideContext.Provider value={{ openGuide }}>

@@ -42,15 +42,16 @@ def _drift_worst_by_device(db: Session, user: User) -> dict:
     never reflects nightly findings they cannot see. `user` is
     required — a drift query without a user context fails closed
     (the caller raises) rather than leaking unscoped counts."""
-    q = db.query(ConfigDriftFinding).filter(ConfigDriftFinding.status == "open")
+    q = db.query(ConfigDriftFinding.device_id,
+                 ConfigDriftFinding.severity).filter(
+        ConfigDriftFinding.status == "open",
+        ConfigDriftFinding.device_id.isnot(None))
     q = apply_owner_scope(q, ConfigDriftFinding, db, user)
     worst: dict = {}
-    for f in q.all():
-        if not f.device_id:
-            continue
-        cur = worst.get(f.device_id)
-        if cur is None or _DRIFT_SEVERITY_RANK.get(f.severity, 99) < _DRIFT_SEVERITY_RANK.get(cur, 99):
-            worst[f.device_id] = f.severity
+    for device_id, severity in q.all():
+        cur = worst.get(device_id)
+        if cur is None or _DRIFT_SEVERITY_RANK.get(severity, 99) < _DRIFT_SEVERITY_RANK.get(cur, 99):
+            worst[device_id] = severity
     return worst
 
 
@@ -103,18 +104,23 @@ def _apply_patch_state_filter(q, db: Session, patch_state: str,
     return q.filter(Device.id.in_(ids))
 
 
-def _open_port_counts(db: Session) -> dict:
-    """{device_id: count of currently-open ports} — one aggregate query,
-    not N+1 per device."""
-    rows = (db.query(Port.device_id, func.count(Port.id))
-            .filter(Port.state == "open").group_by(Port.device_id).all())
-    return dict(rows)
+def _open_port_counts(db: Session, device_ids=None) -> dict:
+    """{device_id: count of currently-open ports} — one aggregate
+    query, not N+1 per device. 1.35.3: scoped to the page's devices
+    when given (was an estate-wide GROUP BY for a 50-row page)."""
+    q = db.query(Port.device_id, func.count(Port.id)).filter(
+        Port.state == "open")
+    if device_ids is not None:
+        if not device_ids:
+            return {}
+        q = q.filter(Port.device_id.in_(list(device_ids)))
+    return dict(q.group_by(Port.device_id).all())
 
 
 def _to_device_out(db: Session, devices, counts: dict | None = None,
                    patch_states: dict | None = None) -> list[DeviceOut]:
-    counts = counts if counts is not None else _open_port_counts(db)
     ids = [d.id for d in devices]
+    counts = counts if counts is not None else _open_port_counts(db, ids)
     # Tag names + class names in bulk (one query each, not N+1).
     tag_map = tag_names_for_devices(db, ids)
     class_ids = {d.asset_class_id for d in devices if d.asset_class_id} | \

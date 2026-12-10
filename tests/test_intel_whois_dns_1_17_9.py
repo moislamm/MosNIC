@@ -857,15 +857,16 @@ def test_migration_0041_and_config_drift_rbac_keys():
     # (NetFlow: 4 tables + 2 keys, traffic.view/.manage).
     # 1.30.6 moves it to 0047 (traffic RBAC backfill — the 1.30.5
     # defect fix; no RBAC change, the keys were already
-    # catalogued in 1.30.5).
-    # The current state is the 212-key grantable catalogue
-    # (213 catalogued — masterscan.view is catalogued but
-    # UNGRANTED, so it is not in ALL_PERMISSIONS).
-    # (201 at 1.28.2 + 8 config.* + 1 updates.manage + 2 traffic.*;
+    # catalogued in 1.30.5). 1.30.11 moves it to 0048 (Master Scan:
+    # 7 keys, 212 -> 219 grantable).
+    # The current state is the 229-key grantable catalogue
+    # (219 catalogued — masterscan.view is granted now that Master
+    # Scan has landed).
+    # (201 at 1.28.2 + 8 config.* + 1 updates.manage + 2 traffic.* + 7 masterscan.*;
     from backend.app.permissions import ALL_PERMISSIONS
     versions = sorted((ROOT / "backend/alembic/versions").glob("*.py"))
     heads = [p.name.split("_")[0] for p in versions]
-    assert max(heads) == "0047", f"alembic head moved: {max(heads)}"
+    assert max(heads) == "0057", f"alembic head moved: {max(heads)}"
     # 1.17.12 added inventory.customise (127 -> 128); 1.18.0 adds
     # migration 0036 (8 syslog ingest tables) + 9 keys (128 -> 137);
     # 1.27.0 adds migration 0038 (Deep Discovery) + 56 keys (137 -> 193);
@@ -880,8 +881,9 @@ def test_migration_0041_and_config_drift_rbac_keys():
     # either). 1.30.5 adds migration 0046 (NetFlow: 4 tables) +
     # traffic.view/.manage (210 -> 212 grantable). 1.30.6 adds
     # migration 0047 (traffic RBAC backfill, no RBAC change —
-    # the keys were already catalogued in 1.30.5).
-    assert len(ALL_PERMISSIONS) == 212
+    # the keys were already catalogued in 1.30.5). 1.30.11 adds
+    # migration 0048 (Master Scan: 7 keys, 212 -> 219 grantable).
+    assert len(ALL_PERMISSIONS) == 263
     assert "intel.view" not in ALL_PERMISSIONS
     main = (ROOT / "backend/app/main.py").read_text(encoding="utf-8")
     assert "intel.router" in main

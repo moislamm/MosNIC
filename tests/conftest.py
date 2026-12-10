@@ -67,3 +67,36 @@ def admin_token(client):
 @pytest.fixture()
 def auth_headers(admin_token):
     return {"Authorization": f"Bearer {admin_token}"}
+
+
+@pytest.fixture(autouse=True)
+def _clear_perf_caches():
+    """1.35.3 in-process response caches (topology/overview/docker)
+    must not leak across tests — each test gets a fresh DB, so a
+    cached payload from the previous test would be stale data."""
+    def _clear():
+        try:
+            from backend.app.api.v1 import syslog_ingest as _si
+            _si._OVERVIEW_CACHE.clear()
+        except Exception:
+            pass
+        try:
+            from backend.app.api.v1 import topology as _topo
+            _topo._TOPOLOGY_CACHE.clear()
+            _topo._MAP_CACHE.clear()
+        except Exception:
+            pass
+        try:
+            from backend.app.api.v1 import traffic as _tr
+            _tr._OVERVIEW_CACHE.clear()
+        except Exception:
+            pass
+        try:
+            from backend.app.services import docker_stats as _ds
+            _ds._COLLECT_CACHE.clear()
+            _ds._INSPECT_CACHE.clear()
+        except Exception:
+            pass
+    _clear()
+    yield
+    _clear()

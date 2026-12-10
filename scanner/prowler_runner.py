@@ -619,7 +619,7 @@ def run_prowler_run(run_id: str, *, db_factory=None, secrets: dict | None = None
                 f"({r['extra'].get('provider')}:{r['extra'].get('account_id')})"),
             "module": "prowler",
         } for r in rows]
-        store_findings_for_engine(db, findings, "prowler")
+        store_findings_for_engine(db, findings, "prowler", engine_run_id=run.id)
         version = _prowler_version()
         record_engine_version(
             db, "prowler", version,

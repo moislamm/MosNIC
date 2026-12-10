@@ -43,12 +43,23 @@ KIND_COLORS = {
     "account": "#7c3aed",
     "check": "#dc2626",
     "resource": "#d97706",
+    # 1.32.0 NetExec.
+    "share": "#0891b2",
+    # 1.33.0 BloodHound.
+    "answer": "#0891b2",
+    "principal": "#db2777",
+    "computer": "#2563eb",
+    "user": "#db2777",
+    "group": "#7c3aed",
+    "device": "#2563eb",
 }
 
 KIND_RADIUS = {"domain": 26, "host": 16, "ip": 14, "email": 12, "url": 12,
                "technology": 14, "finding": 12, "path": 12, "param": 12,
                "vhost": 14, "community": 14, "oid": 10, "port": 12,
-               "account": 26, "check": 14, "resource": 12}
+               "account": 26, "check": 14, "resource": 12,
+               "share": 12, "user": 12, "group": 14, "device": 16,
+               "answer": 14, "principal": 12, "computer": 14}
 
 
 def _node(kind: str, value: str, *, sublabel: str | None = None,
@@ -65,7 +76,7 @@ def _edge(frm: str, to: str, kind: str, label: str) -> dict:
             "kind": kind, "label": label}
 
 
-def build_engine_graph(engine: str, run, rows: list) -> dict:
+def build_engine_graph(engine: str, run, rows: list, db=None) -> dict:
     """Derive nodes/edges from stored result rows at request time —
     no separate graph table, no stored positions (positions are
     ephemeral sim state; the JSON export captures them client-side).
@@ -129,6 +140,191 @@ def build_engine_graph(engine: str, run, rows: list) -> dict:
                 "account; check → resource: the affected resource. "
                 "PASS results are counted, not stored, so only failing "
                 "checks appear. No invented links."),
+        }
+
+
+    # 1.32.0 NetExec: host -> share / host -> user, and
+    # user -> host ("can log on to") for successful logins only
+    # (brief §2.6). A host matching a device IP becomes a device
+    # node when db is supplied. Honest edges only: every edge
+    # comes from a stored row naming that host.
+    if engine == "netexec":
+        device_ips: set[str] = set()
+        if db is not None:
+            try:
+                from backend.app.models import Device
+                device_ips = {d.ip for d in db.query(Device.ip).all()}
+            except Exception:
+                device_ips = set()
+
+        def _host_node(host: str) -> str:
+            kind = "device" if host in device_ips else "host"
+            add(_node(kind, host))
+            return f"{kind}:{host}"
+
+        for row in rows:
+            extra = dict(row.extra or {})
+            host = str(extra.get("host") or extra.get("ip") or "").strip()
+            if row.kind == "host":
+                _host_node(str(row.value))
+            elif row.kind == "share" and host:
+                hid = _host_node(host)
+                add(_node("share", str(row.value),
+                          sublabel=str(extra.get("access") or "") or None,
+                          source=row.source))
+                edges.append(_edge(hid, f"share:{row.value}", "share",
+                                   f"share ({extra.get('access') or 'checked'})"))
+            elif row.kind == "user":
+                add(_node("user", str(row.value), source=row.source))
+                if host:
+                    hid = _host_node(host)
+                    edges.append(_edge(hid, f"user:{row.value}", "user",
+                                       "user enumerated"))
+            elif row.kind == "group":
+                add(_node("group", str(row.value), source=row.source))
+                if host:
+                    hid = _host_node(host)
+                    edges.append(_edge(hid, f"group:{row.value}", "group",
+                                       "group enumerated"))
+                for member in extra.get("members") or []:
+                    add(_node("user", str(member)))
+                    edges.append(_edge(f"user:{member}",
+                                       f"group:{row.value}", "member",
+                                       "member of"))
+            elif row.kind == "session" and host:
+                hid = _host_node(host)
+                user = str(extra.get("user") or "").strip()
+                if user:
+                    add(_node("user", user, source=row.source))
+                    edges.append(_edge(hid, f"user:{user}", "session",
+                                       "logged on"))
+            elif row.kind == "login" and host:
+                hid = _host_node(host)
+                user = str(extra.get("user") or "").strip()
+                if user and extra.get("success"):
+                    add(_node("user", user, source=row.source))
+                    edges.append(_edge(
+                        f"user:{user}", hid, "can_log_on",
+                        "can log on to"
+                        + (" (admin)" if extra.get("admin") else "")))
+            elif row.kind == "finding":
+                _host_node(str(extra.get("host") or row.value))
+        # Dedupe identical edges (same user/host from two presets).
+        seen_edges: set[str] = set()
+        unique_edges = []
+        for e in edges:
+            if e["id"] not in seen_edges:
+                seen_edges.add(e["id"])
+                unique_edges.append(e)
+        edges = unique_edges
+        total_nodes = len(nodes)
+        total_edges = len(edges)
+        truncated = total_nodes > GRAPH_LIMIT
+        if truncated:
+            nodes = nodes[:GRAPH_LIMIT]
+            keep = {n["id"] for n in nodes}
+            edges = [e for e in edges if e["from"] in keep and e["to"] in keep]
+        return {
+            "nodes": nodes, "edges": edges,
+            "total_nodes": total_nodes, "total_edges": total_edges,
+            "truncated": truncated,
+            "edge_meaning": (
+                "host → share: share enumerated on that host; "
+                "host → user: user enumerated / logged on there; "
+                "user → host: that login works on that host "
+                "('can log on to'). No invented links."),
+        }
+
+
+    # 1.33.0 BloodHound: domain root -> answer nodes -> mentioned
+    # principals, plus the stored top path steps as plain-word
+    # edges. Only stored top answers/paths/principals render —
+    # never the whole domain (brief §5). Sensitivity filtering
+    # happens in the factory before this builder runs.
+    if engine == "bloodhound":
+        root_id = f"domain:{target}"
+        add(_node("domain", target,
+                  sublabel=f"bloodhound run {str(run.id)[:8]}"))
+        device_names: set[str] = set()
+        if db is not None:
+            try:
+                from backend.app.models import Device
+                for d in db.query(Device).all():
+                    if d.hostname:
+                        device_names.add(d.hostname.lower())
+                    if d.ip:
+                        device_names.add(d.ip)
+            except Exception:
+                device_names = set()
+
+        def _principal_node(name: str, ptype: str = "") -> str:
+            short = name.split("@")[0].rstrip("$").lower()
+            if ptype == "computer" and (
+                    short in device_names or name.lower() in device_names):
+                add(_node("device", name))
+                return f"device:{name}"
+            kind = ptype if ptype in ("user", "group", "computer") \
+                else "principal"
+            add(_node(kind, name))
+            return f"{kind}:{name}"
+
+        for row in rows:
+            extra = dict(row.extra or {})
+            if row.kind == "answer":
+                qid = str(extra.get("question") or row.value)
+                add(_node("answer", qid,
+                          sublabel=str(extra.get("summary") or "")[:80]
+                          or None, source=row.source))
+                edges.append(_edge(root_id, f"answer:{qid}", "answer",
+                                   str(extra.get("title") or qid)))
+                for item in (extra.get("top") or [])[:5]:
+                    name = str(item.get("principal") or "").strip()
+                    if not name:
+                        continue
+                    pid = _principal_node(
+                        name, str(item.get("type") or ""))
+                    edges.append(_edge(f"answer:{qid}", pid, "answer",
+                                       "in top answers"))
+            elif row.kind == "principal":
+                _principal_node(str(row.value),
+                                str(extra.get("type") or ""))
+            elif row.kind == "path":
+                for step in extra.get("steps") or []:
+                    src = _principal_node(str(step.get("from") or ""))
+                    dst = _principal_node(str(step.get("to") or ""))
+                    if src and dst:
+                        edges.append(_edge(
+                            src, dst, str(step.get("relation") or "path"),
+                            str(step.get("label") or "can reach")))
+            elif row.kind == "finding":
+                add(_node("finding", str(extra.get("name") or row.value),
+                          sublabel=str(extra.get("severity") or "")
+                          or None, source=row.source))
+        seen_edges: set[str] = set()
+        unique_edges = []
+        for e in edges:
+            if e["id"] not in seen_edges:
+                seen_edges.add(e["id"])
+                unique_edges.append(e)
+        edges = unique_edges
+        total_nodes = len(nodes)
+        total_edges = len(edges)
+        truncated = total_nodes > GRAPH_LIMIT
+        if truncated:
+            nodes = nodes[:GRAPH_LIMIT]
+            keep = {n["id"] for n in nodes}
+            edges = [e for e in edges if e["from"] in keep and e["to"] in keep]
+        return {
+            "nodes": nodes, "edges": edges,
+            "total_nodes": total_nodes, "total_edges": total_edges,
+            "truncated": truncated,
+            "edge_meaning": (
+                "domain → answer: one plain-language question from "
+                "this collect; answer → principal: in that "
+                "question's top answers; principal → principal: one "
+                "stored path step in plain words. Only the top "
+                "answers/paths are drawn — never the whole domain. "
+                "No invented links."),
         }
 
     root_kind = "domain" if engine in ("harvester", "amass", "gobuster", "subfinder") else "host"

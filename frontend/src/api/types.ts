@@ -62,6 +62,8 @@ export interface Scan {
   progress_note?: string | null
   /** Nuclei stage on (ScanOut echoes it; also implied by scan_type vuln). */
   vulnerability_scan?: boolean
+  nuclei_full_mode?: boolean
+  nuclei_full_confirmed?: boolean
   /** Default-credential stage on (ScanOut echoes it). On by default for
    *  vulnerability scans, off otherwise (backend resolves it). */
   default_creds_check?: boolean
@@ -194,6 +196,8 @@ export interface ScanCreate {
   /** Run Nuclei vulnerability checks as part of the scan. Implied when
    *  scan_type is 'vulnerability' (and by the 'vuln' NSE scan type). */
   vulnerability_scan?: boolean
+  nuclei_full_mode?: boolean
+  nuclei_full_confirmed?: boolean
   /** Run the default-credential check (max 3 attempts per service, on
    *  services this scan discovered open). On by default for
    *  vulnerability scans, off otherwise — the backend resolves an
@@ -270,6 +274,7 @@ export interface Finding {
   /** Real backend field (FindingOut.source, default 'nuclei').
    *  Rows without a source are treated as 'nuclei'. */
   source?: string | null
+  full_mode?: boolean
   template_id: string
   name: string
   severity: FindingSeverity
@@ -332,6 +337,7 @@ export interface FindingsSummary {
   metasploit?: number
   /** Findings carrying a CVE id (reference/description match). */
   with_cve?: number
+  full_mode?: number
   /** Top hosts by finding count (at most 10), for the host filter cards. */
   by_host?: { host: string; device_id: string | null; count: number }[]
 }
@@ -526,6 +532,40 @@ export interface TopologyNode {
    *  drift never feeds the posture score. */
   drift_open?: number
   drift_worst?: string | null
+  // 1.35.11 flexible display enrichment (bounded server aggregates).
+  type?: string
+  mac_address?: string | null
+  vendor?: string | null
+  manufacturer?: string | null
+  first_seen?: string | null
+  last_seen?: string | null
+  last_discovery_at?: string | null
+  discovery_status?: string | null
+  site?: string | null
+  site_source?: string | null
+  ports?: { port: number; protocol?: string; service_name?: string | null;
+            service_product?: string | null; service_version?: string | null }[]
+  ports_truncated?: boolean
+  services?: string[]
+  services_truncated?: boolean
+  interface_count?: number
+  vlans?: number[]
+  sources?: string[]
+  scans?: { id: string; scan_type?: string | null; status?: string | null;
+            profile?: string | null; started_at?: string | null;
+            completed_at?: string | null; observed_at?: string | null }[]
+  latest_scan_id?: string | null
+  latest_scan_type?: string | null
+  latest_scan_profile?: string | null
+  latest_scan_at?: string | null
+  vulnerability_count?: number
+  vulnerability_counts?: Record<string, number>
+  vulnerability_worst?: string | null
+  cve_ids?: string[]
+  cve_ids_truncated?: boolean
+  kev_available?: boolean
+  kev_count?: number
+  kev_cve_ids?: string[]
 }
 
 /** Device types the backend classifier returns (plus 'unknown'). */
@@ -551,14 +591,28 @@ export const DEVICE_TYPE_LABELS: Record<DeviceType, string> = {
 export interface TopologyEdge {
   from: string | number
   to: string | number
-  kind: 'subnet' | 'service'
+  kind: 'subnet' | 'service' | 'neighbour' | 'flow' | string
   label: string
+}
+
+export interface TopologyDisplayFacet {
+  values: { value: string; count: number }[]
+  total_values: number
+  truncated: boolean
 }
 
 export interface TopologyResponse {
   nodes: TopologyNode[]
   edges: TopologyEdge[]
   edge_meaning: string
+  view?: string
+  display?: {
+    facets: Record<string, TopologyDisplayFacet>
+    totals: { devices: number; edges: number; vulnerable_devices: number;
+              kev_devices: number; kev_available: boolean }
+    caps: Record<string, number>
+    truncated: Record<string, boolean>
+  }
 }
 
 export interface PostureBreakdownItem {

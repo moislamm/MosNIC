@@ -961,7 +961,7 @@ def test_run_create_limits_are_per_engine():
     from backend.app.ratelimit import limiter
     keys = list(limiter._route_limits)
     table_slugs = [s for s, spec in ENGINE_SPECS.items() if spec["kind"] == "table"]
-    assert len(table_slugs) == 17  # 10 + 6 Deep Discovery table engines (1.27.0) + ssh (1.28.0)
+    assert len(table_slugs) == 20  # 10 + 6 Deep Discovery table engines (1.27.0) + ssh (1.28.0)
     for slug in table_slugs:
         matches = [k for k in keys if k.endswith(f".create_run_{slug}")]
         assert len(matches) == 1, keys

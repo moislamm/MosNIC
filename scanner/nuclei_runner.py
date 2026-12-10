@@ -35,8 +35,12 @@ Template selection (home LAN, safe by default):
     default-login — tries common credentials; lockout risk on LAN gear.
   No exploit templates are enabled: Nuclei templates are detection
   checks, not exploits, and the excluded tags above remove the
-  disruptive ones. There is no user-facing way to re-admit an excluded
-  tag (no -itags flag is ever passed).
+  disruptive ones. Safe mode never passes -itags. Full mode
+  (1.33.1, separate confirmed opt-in) omits -etags and passes
+  -itags with all seven tags: proven against the real v3.11.1
+  binary on 2026-12-07 with disposable localhost templates —
+  omitting -etags alone re-admitted only intrusive/default-login,
+  while -itags re-admitted all seven.
 - `-duc` (disable-update-check) on every scan run: template download
   happens only at container start (scanner/entrypoint.sh) or on the
   first run when the templates directory is empty — never in the
@@ -67,7 +71,8 @@ CLI flags verified against the REAL Nuclei v3.11.1 binary's `nuclei -h`
 output (2026-11-28, binary downloaded and run on the build environment — not
 from memory or web snippets):
   -l/-list, -u/-target, -jsonl/-j, -o/-output, -silent, -nc/-no-color,
-  -etags/-exclude-tags, -ut/-update-templates, -ud/-update-template-dir,
+  -etags/-exclude-tags, -itags/-include-tags,
+  -ut/-update-templates, -ud/-update-template-dir,
   -duc/-disable-update-check, -timeout, -retries, -rate-limit/-rl,
   -omit-raw/-or, -omit-template/-ot. If the pinned version changes,
   re-run `nuclei -h` and re-verify before changing argv.
@@ -280,7 +285,8 @@ def parse_nuclei_jsonl_line(line: str) -> dict | None:
 
 def build_nuclei_args(*, targets_file: str, output_file: str,
                       templates: str | None = None,
-                      exclude_tags: tuple[str, ...] = DEFAULT_EXCLUDE_TAGS) -> list[str]:
+                      exclude_tags: tuple[str, ...] = DEFAULT_EXCLUDE_TAGS,
+                      full_mode: bool = False) -> list[str]:
     """Build the Nuclei argv (list, no shell). Flags verified against
     Nuclei v3.11.1 — see module docstring; re-verify with `nuclei -h`
     if the pinned version changes."""
@@ -290,7 +296,10 @@ def build_nuclei_args(*, targets_file: str, output_file: str,
         "-jsonl", "-silent", "-nc",
         "-o", output_file,
         "-ud", templates or templates_dir(),
-        "-etags", ",".join(exclude_tags),
+        # Safe: explicit exclusions. Full: no -etags, and -itags is
+        # required to override .nuclei-ignore (proven, see docstring).
+        *(["-itags", ",".join(DEFAULT_EXCLUDE_TAGS)] if full_mode
+          else ["-etags", ",".join(exclude_tags)]),
         "-timeout", str(NUCLEI_REQUEST_TIMEOUT),
         "-retries", str(NUCLEI_RETRIES),
         "-rate-limit", str(NUCLEI_RATE_LIMIT),
@@ -339,7 +348,8 @@ def ensure_templates(*, timeout: int = 600) -> None:
 
 
 def run_nuclei_stage(db, scan, hosts: list[dict], *,
-                     outdir: str | None = None) -> dict:
+                     outdir: str | None = None,
+                     full_mode: bool | None = None) -> dict:
     """Run the Nuclei stage for one scan and persist findings.
 
     db: SQLAlchemy session; scan: the Scan row (already upserted by
@@ -354,10 +364,15 @@ def run_nuclei_stage(db, scan, hosts: list[dict], *,
     _ensure_project_root()
     from backend.app.models import Device, VulnerabilityFinding
 
+    if full_mode is None:
+        full_mode = bool(getattr(scan, "nuclei_full_mode", False))
     targets = build_nuclei_targets(hosts)
     if not targets:
         scan.stage = "vulnerability"
-        scan.progress_note = "Nuclei: no hosts/ports discovered — nothing to target"
+        scan.progress_note = (
+            "Nuclei (Full mode): no hosts/ports discovered — nothing to target"
+            if full_mode else
+            "Nuclei: no hosts/ports discovered — nothing to target")
         db.commit()
         return {"targets": 0, "findings": 0, "skipped_lines": 0}
     # Allowlist check BEFORE any Nuclei invocation — no packet is sent
@@ -365,6 +380,19 @@ def run_nuclei_stage(db, scan, hosts: list[dict], *,
     # validation context (creator + stored confirmation) so a
     from backend.app.services.scope import scan_validation_kwargs
     validate_nuclei_targets(targets, **scan_validation_kwargs(db, scan))
+    if full_mode:
+        # Execution-time own-LAN re-check on discovered hosts, before
+        # any Nuclei packet. Never silently downgrade to Safe.
+        from backend.app.services.scope import (
+            enforce_private_lan_targets, ip_is_private_lan)
+        discovered = sorted({str(h.get("ip")) for h in hosts or []
+                             if h.get("ip")})
+        bad = [ip for ip in discovered if not ip_is_private_lan(ip)]
+        if bad:
+            raise TargetValidationError(
+                "Nuclei Full mode only runs against your own LAN; "
+                f"discovered target(s) outside it: {', '.join(bad)}")
+        enforce_private_lan_targets(discovered, db=db)
     ensure_templates()
 
     outdir = outdir or os.environ.get("SCAN_OUTPUT_DIR", "/tmp/mosnic/scans")
@@ -375,10 +403,13 @@ def run_nuclei_stage(db, scan, hosts: list[dict], *,
         f.write("\n".join(targets) + "\n")
 
     scan.stage = "vulnerability"
-    scan.progress_note = f"Nuclei: scanning {len(targets)} target(s)"
+    scan.progress_note = (
+        f"Nuclei (Full mode): scanning {len(targets)} target(s)"
+        if full_mode else f"Nuclei: scanning {len(targets)} target(s)")
     db.commit()
 
-    argv = build_nuclei_args(targets_file=targets_file, output_file=output_file)
+    argv = build_nuclei_args(targets_file=targets_file,
+                             output_file=output_file, full_mode=full_mode)
     logger.info("Running Nuclei for scan %s: %d targets", scan.id, len(targets))
     try:
         proc = subprocess.run(argv, capture_output=True, text=True,
@@ -416,13 +447,16 @@ def run_nuclei_stage(db, scan, hosts: list[dict], *,
     # carry no plain_summary/module/session_id (detection only — no
     # session proves a Nuclei finding).
     from scanner.nmap_runner import _store_findings
+    for row in rows:
+        row["full_mode"] = bool(full_mode)
     findings = _store_findings(db, scan, rows, source="nuclei")
     db.commit()
     logger.info("Nuclei stage for scan %s: %d findings (%d skipped lines)",
                 scan.id, findings, skipped)
     return {"targets": len(targets), "findings": findings, "skipped_lines": skipped,
             "progress_note": (
-                f"Nuclei: {len(targets)} target(s), {findings} finding(s)"
+                f"Nuclei{' (Full mode)' if full_mode else ''}: "
+                f"{len(targets)} target(s), {findings} finding(s)"
                 + (f", {skipped} malformed line(s) skipped" if skipped else ""))}
 
 

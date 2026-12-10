@@ -39,7 +39,7 @@ _CVE_IN_TEXT_RE = re.compile(r"CVE-\d{4}-\d{4,7}", re.IGNORECASE)
 
 # ---------------------------------------------------------------------------
 # Page registry — a copy of frontend/src/components/Layout.tsx NAV_ITEMS
-# (55 entries) + /profile + the 14 dashboard-tab routes (1.17.7, below),
+# (64 entries) + /profile + the 14 dashboard-tab routes (1.17.7, below),
 # with the group label each entry belongs to (NAV_GROUP_DEFS; Dashboard,
 # My settings and Help index are top-level).
 # ---------------------------------------------------------------------------
@@ -52,6 +52,21 @@ PAGE_REGISTRY: list[dict] = [
     {"to": "/scans/new", "label": "New Scan", "group": "Scans", "perm": "scans.create"},
     {"to": "/scans", "label": "Live Scans", "group": "Scans", "perm": "scans.view"},
     {"to": "/history", "label": "Scan History", "group": "Scans", "perm": "scans.view"},
+    # 1.30.11 Master Scan: Discovery-group page. The nav hides it
+    # while masterscan_enabled is off; search parity metadata does
+    # not hide pages for being off (see header note).
+    {"to": "/master-scans", "label": "Master Scan", "group": "Discovery", "perm": "masterscan.view"},
+    # 1.30.12 engine re-arrangement: mode entries (distinct routes
+    # rendering New Scan pre-selected). The perm is the mode's own
+    # permission, matching NAV_ITEMS — search never offers a mode
+    # the user cannot run.
+    {"to": "/nuclei-safe", "label": "Nuclei (Safe)", "group": "Passive Discovery", "perm": "vuln.run"},
+    {"to": "/nuclei-full", "label": "Nuclei (Full)", "group": "Active Discovery", "perm": "vuln.nuclei.full"},
+    {"to": "/zap-active", "label": "ZAP (Active scan)", "group": "Active Discovery", "perm": "pentest.zap"},
+    {"to": "/metasploit-check", "label": "Metasploit (Check)", "group": "Passive Discovery", "perm": "pentest.metasploit.check"},
+    {"to": "/metasploit-prove", "label": "Metasploit (Prove)", "group": "Active Discovery", "perm": "pentest.metasploit.prove"},
+    {"to": "/metasploit-full", "label": "Metasploit (Full)", "group": "Active Discovery", "perm": "pentest.metasploit.full"},
+    {"to": "/default-creds", "label": "Default credentials", "group": "Active Discovery", "perm": "vuln.run"},
     {"to": "/inventory", "label": "Inventory", "group": "Discovery", "perm": "inventory.view"},
     {"to": "/tags", "label": "Tags & classes", "group": "Discovery", "perm": "inventory.view"},
     {"to": "/ports", "label": "Port Explorer", "group": "Discovery", "perm": "inventory.view"},
@@ -66,59 +81,77 @@ PAGE_REGISTRY: list[dict] = [
     # matching "Patch tracking" NAV_ITEMS entry in frontend
     # Layout.tsx — until that lands, the parity test fails on this
     # entry alone.
-    {"to": "/patches", "label": "Patch tracking", "group": "Discovery", "perm": "patch.view", "disabled_when_setting_off": "patch_tracking_enabled"},
+    {"to": "/patches", "label": "Patch tracking", "group": "Passive Discovery", "perm": "patch.view", "disabled_when_setting_off": "patch_tracking_enabled"},
     {"to": "/exposure", "label": "External Exposure", "group": "Discovery", "perm": "findings.view"},
-    {"to": "/nmap", "label": "Nmap", "group": "Discovery", "perm": "scans.create"},
-    {"to": "/harvester", "label": "theHarvester", "group": "Discovery", "perm": "harvester.view", "disabled_when_off": "harvester"},
-    {"to": "/masscan", "label": "Masscan", "group": "Discovery", "perm": "masscan.view", "disabled_when_off": "masscan"},
-    {"to": "/amass", "label": "Amass", "group": "Discovery", "perm": "amass.view", "disabled_when_off": "amass"},
-    {"to": "/whatweb", "label": "WhatWeb", "group": "Discovery", "perm": "whatweb.view", "disabled_when_off": "whatweb"},
-    {"to": "/nikto", "label": "Nikto", "group": "Discovery", "perm": "nikto.view", "disabled_when_off": "nikto"},
-    {"to": "/gobuster", "label": "Gobuster", "group": "Discovery", "perm": "gobuster.view", "disabled_when_off": "gobuster"},
-    {"to": "/ffuf", "label": "ffuf", "group": "Discovery", "perm": "ffuf.view", "disabled_when_off": "ffuf"},
-    {"to": "/snmp", "label": "SNMP", "group": "Deep Discovery", "perm": "snmp.view", "disabled_when_off": "snmp"},
-    {"to": "/zmap", "label": "ZMap", "group": "Discovery", "perm": "zmap.view", "disabled_when_off": "zmap"},
+    # 1.30.13 CVE watch: the full feed page (findings.view, like
+    # Vulnerabilities/External Exposure; independent of ioc_enabled).
+    {"to": "/cve-watch", "label": "CVE watch", "group": "Discovery", "perm": "findings.view",
+     "keywords": ["cve", "filter", "published", "date", "keyword", "severity", "cvss", "unread", "vendor"]},
+    {"to": "/nmap", "label": "Nmap", "group": "Passive Discovery", "perm": "scans.create"},
+    {"to": "/harvester", "label": "theHarvester", "group": "Passive Discovery", "perm": "harvester.view", "disabled_when_off": "harvester"},
+    {"to": "/masscan", "label": "Masscan", "group": "Passive Discovery", "perm": "masscan.view", "disabled_when_off": "masscan"},
+    {"to": "/amass", "label": "Amass", "group": "Passive Discovery", "perm": "amass.view", "disabled_when_off": "amass"},
+    {"to": "/whatweb", "label": "WhatWeb", "group": "Passive Discovery", "perm": "whatweb.view", "disabled_when_off": "whatweb"},
+    {"to": "/nikto", "label": "Nikto", "group": "Passive Discovery", "perm": "nikto.view", "disabled_when_off": "nikto"},
+    {"to": "/gobuster", "label": "Gobuster", "group": "Active Discovery", "perm": "gobuster.view", "disabled_when_off": "gobuster"},
+    {"to": "/ffuf", "label": "ffuf", "group": "Active Discovery", "perm": "ffuf.view", "disabled_when_off": "ffuf"},
+    {"to": "/snmp", "label": "SNMP", "group": "Passive Discovery", "perm": "snmp.view", "disabled_when_off": "snmp"},
+    {"to": "/zmap", "label": "ZMap", "group": "Passive Discovery", "perm": "zmap.view", "disabled_when_off": "zmap"},
     # 1.27.0 Deep Discovery: one page per method, each in the Deep
     # Discovery nav group (SNMP moved there too — same entry,
     # extended in place). disabledWhenOff mirrors Layout.tsx NAV_ITEMS;
     # correlation follows correlation_enabled instead (no engine toggle).
-    {"to": "/neighbours", "label": "Neighbours", "group": "Deep Discovery", "perm": "neighbours.view", "disabled_when_off": "neighbours"},
-    {"to": "/wmi", "label": "WMI", "group": "Deep Discovery", "perm": "wmi.view", "disabled_when_off": "wmi"},
+    {"to": "/neighbours", "label": "Neighbours", "group": "Passive Discovery", "perm": "neighbours.view", "disabled_when_off": "neighbours"},
+    {"to": "/wmi", "label": "WMI", "group": "Passive Discovery", "perm": "wmi.view", "disabled_when_off": "wmi"},
     # 1.28.0 SSH collector (parallel agent's page; the frontend nav
     # row already exists — this entry is the backend half the parity
     # test requires). Label/perm/disabledWhenOff/group copied from
     # Layout.tsx NAV_ITEMS.
-    {"to": "/ssh", "label": "SSH", "group": "Deep Discovery", "perm": "ssh.view", "disabled_when_off": "ssh"},
-    {"to": "/sweep", "label": "LAN sweep", "group": "Deep Discovery", "perm": "sweep.view", "disabled_when_off": "sweep"},
-    {"to": "/zeroconf", "label": "mDNS / SSDP", "group": "Deep Discovery", "perm": "zeroconf.view", "disabled_when_off": "zeroconf"},
-    {"to": "/banner", "label": "Banner", "group": "Deep Discovery", "perm": "banner.view", "disabled_when_off": "banner"},
-    {"to": "/flow", "label": "Flow", "group": "Deep Discovery", "perm": "flow.view", "disabled_when_off": "flow"},
-    {"to": "/correlation", "label": "Correlation", "group": "Deep Discovery", "perm": "correlation.view", "disabled_when_setting_off": "correlation_enabled"},
-    {"to": "/firewall", "label": "Firewall", "group": "Deep Discovery", "perm": "firewall.view", "disabled_when_off": "firewall"},
-    {"to": "/prowler", "label": "Prowler", "group": "Discovery", "perm": "prowler.view", "disabled_when_off": "prowler"},
-    {"to": "/massdns", "label": "massdns", "group": "Discovery", "perm": "massdns.view", "disabled_when_off": "massdns"},
-    {"to": "/subfinder", "label": "subfinder", "group": "Discovery", "perm": "subfinder.view", "disabled_when_off": "subfinder"},
+    {"to": "/ssh", "label": "SSH", "group": "Passive Discovery", "perm": "ssh.view", "disabled_when_off": "ssh"},
+    {"to": "/sweep", "label": "LAN sweep", "group": "Passive Discovery", "perm": "sweep.view", "disabled_when_off": "sweep"},
+    {"to": "/zeroconf", "label": "mDNS / SSDP", "group": "Passive Discovery", "perm": "zeroconf.view", "disabled_when_off": "zeroconf"},
+    {"to": "/banner", "label": "Banner", "group": "Passive Discovery", "perm": "banner.view", "disabled_when_off": "banner"},
+    {"to": "/flow", "label": "Flow", "group": "Passive Discovery", "perm": "flow.view", "disabled_when_off": "flow"},
+    {"to": "/correlation", "label": "Correlation", "group": "Passive Discovery", "perm": "correlation.view", "disabled_when_setting_off": "correlation_enabled"},
+    {"to": "/firewall", "label": "Firewall", "group": "Passive Discovery", "perm": "firewall.view", "disabled_when_off": "firewall"},
+    {"to": "/prowler", "label": "Prowler", "group": "Passive Discovery", "perm": "prowler.view", "disabled_when_off": "prowler"},
+    {"to": "/massdns", "label": "massdns", "group": "Passive Discovery", "perm": "massdns.view", "disabled_when_off": "massdns"},
+    {"to": "/subfinder", "label": "subfinder", "group": "Passive Discovery", "perm": "subfinder.view", "disabled_when_off": "subfinder"},
+    # 1.32.0 NetExec: Active Discovery (it tries logins above the
+    # check tier), disabled_when_off mirrors the nav.
+    {"to": "/netexec", "label": "NetExec", "group": "Active Discovery", "perm": "netexec.view", "disabled_when_off": "netexec"},
+    # 1.33.0 BloodHound CE: Passive Discovery (read-only mapping),
+    # disabled_when_off mirrors the nav.
+    {"to": "/bloodhound", "label": "BloodHound", "group": "Passive Discovery", "perm": "bloodhound.view", "disabled_when_off": "bloodhound"},
+    # 1.34.0 Traceroute: Passive Discovery per brief §2 (diagnostic
+    # probing — it sends probe packets; the nav desc says so),
+    # disabled_when_off mirrors the nav.
+    {"to": "/traceroute", "label": "Traceroute", "group": "Passive Discovery", "perm": "traceroute.view", "disabled_when_off": "traceroute"},
     {"to": "/reports", "label": "Reports", "group": "Reports", "perm": "reports.view"},
     {"to": "/reports/branding", "label": "Report Branding", "group": "Reports", "perm": "reports.view"},
     {"to": "/reports/scheduled", "label": "Scheduled Reports", "group": "Reports", "perm": "reports.view"},
     {"to": "/integrations", "label": "API", "group": "Administration", "perm": "dashboard.view"},
     {"to": "/netbox", "label": "NetBox", "group": "Discovery", "perm": "inventory.view"},
+    # RADIUS server (1.37.0): Administration, like the nav.
+    {"to": "/radius-server", "label": "RADIUS server", "group": "Administration", "perm": "radius_server.view"},
+    # TACACS+ server (1.38.0): Administration, like the nav.
+    {"to": "/tacacs-server", "label": "TACACS+ server", "group": "Administration", "perm": "tacacs.view"},
     {"to": "/arp-sync", "label": "ARP sync", "group": "Discovery", "perm": "arpsync.view"},
     # 1.29.0 Config drift (parallel agent's page; the frontend nav row
     # already exists — this entry is the backend half the parity test
     # requires). Label/perm/disabledWhenOff/group copied from Layout.tsx
     # NAV_ITEMS. Like /patches, a Discovery-group page with a desc but
     # no subgroup in the nav.
-    {"to": "/config-drift", "label": "Config drift", "group": "Discovery", "perm": "config_drift.view", "disabled_when_off": "config_drift"},
+    {"to": "/config-drift", "label": "Config drift", "group": "Passive Discovery", "perm": "config_drift.view", "disabled_when_off": "config_drift"},
     {"to": "/syslog", "label": "Syslog / SIEM", "group": "Administration", "perm": "syslog.view"},
-    {"to": "/syslog-ingest", "label": "Syslog ingest", "group": "Logs", "perm": "syslog_ingest.view", "disabled_when_off": "syslog_ingest"},
-    # 1.30.5 NetFlow traffic analysis: the Traffic page, in the Logs
-    # group next to Syslog ingest (both are ingest/analysis engines).
+    {"to": "/syslog-ingest", "label": "Syslog ingest", "group": "Passive Discovery", "perm": "syslog_ingest.view", "disabled_when_off": "syslog_ingest"},
+    # 1.30.5 NetFlow traffic analysis: the Traffic page. 1.30.12:
+    # Passive Discovery (observed traffic only), with Syslog ingest.
     # disabled_when_setting_off reads the single traffic_enabled
     # toggle directly — there is no "traffic" ENGINE_SPECS slug
     # (only traffic.view/traffic.manage keys exist by design, so no
     # engine row would ever resolve a disabledWhenOff slug).
-    {"to": "/traffic", "label": "Traffic", "group": "Logs", "perm": "traffic.view", "disabled_when_setting_off": "traffic_enabled"},
+    {"to": "/traffic", "label": "Traffic", "group": "Passive Discovery", "perm": "traffic.view", "disabled_when_setting_off": "traffic_enabled"},
     {"to": "/schedules", "label": "Scheduled Scans", "group": "Scans", "perm": "schedules.manage"},
     {"to": "/profiles", "label": "Scan Profiles", "group": "Scans", "perm": "profiles.manage"},
     {"to": "/notifications", "label": "Notifications", "group": "Administration", "perm": "notifications.manage"},
@@ -155,6 +188,9 @@ PAGE_REGISTRY: list[dict] = [
     {"to": "/dashboard/ffuf", "label": "ffuf dashboard", "group": "Dashboard", "perm": "ffuf.view"},
     {"to": "/dashboard/snmp", "label": "SNMP dashboard", "group": "Dashboard", "perm": "snmp.view"},
     {"to": "/dashboard/prowler", "label": "Prowler dashboard", "group": "Dashboard", "perm": "prowler.view", "hide_when_off": "prowler"},
+    {"to": "/dashboard/netexec", "label": "NetExec dashboard", "group": "Dashboard", "perm": "netexec.view", "hide_when_off": "netexec"},
+    {"to": "/dashboard/bloodhound", "label": "BloodHound dashboard", "group": "Dashboard", "perm": "bloodhound.view", "hide_when_off": "bloodhound"},
+    {"to": "/dashboard/traceroute", "label": "Traceroute dashboard", "group": "Dashboard", "perm": "traceroute.view", "hide_when_off": "traceroute"},
     {"to": "/dashboard/deep-discovery", "label": "Deep Discovery dashboard", "group": "Dashboard", "perm": "dashboard.view"},
 ]
 
@@ -242,9 +278,9 @@ SETTINGS_REGISTRY: list[dict] = [
               "traffic_raw_retention_hours", "traffic_raw_cap_rows", "traffic_ioc_matching"],
      "keywords": ["traffic", "netflow", "sflow", "ipfix", "flow", "listener", "collector", "rollup", "retention", "ports", "ioc"]},
     {"id": "engine-firewall", "title": "Firewall", "page": "/settings", "perm": "settings.view",
-     "keys": ["firewall_enabled", "firewall_vendor", "firewall_collection", "firewall_unused_days",
+     "keys": ["firewall_enabled", "firewall_vendor", "firewall_vendor_by_device", "firewall_collection", "firewall_unused_days",
               "firewall_poll_minutes"],
-     "keywords": ["firewall", "opnsense", "rules", "nat", "vpn", "objects", "collection", "unused", "poll"]},
+     "keywords": ["firewall", "opnsense", "palo alto", "fortios", "asa", "ftd", "srx", "checkpoint", "sophos", "sonicwall", "watchguard", "meraki", "pfsense", "rules", "nat", "vpn", "objects", "collection", "unused", "poll"]},
     # 1.28.0 SSH collector (parallel agent's section; the frontend
     # SECTION_KEYS['engine-ssh'] already exists — this entry is the
     # backend half the parity test requires). Keys copied from the
@@ -282,6 +318,39 @@ SETTINGS_REGISTRY: list[dict] = [
     {"id": "engine-prowler", "title": "Prowler", "page": "/settings", "perm": "settings.view",
      "keys": ["prowler_enabled", "prowler_default_severity", "prowler_providers", "prowler_timeout_seconds"],
      "keywords": ["prowler", "cloud", "security", "aws", "azure", "gcp", "providers", "severity"]},
+    {"id": "engine-netexec", "title": "NetExec", "page": "/settings", "perm": "settings.view",
+     # Keys mirror the frontend SECTION_KEYS['engine-netexec']
+     # exactly (parity test); spray fail-limit/jitter are run-form
+     # options, not settings-section fields.
+     "keys": ["netexec_enabled", "netexec_default_tier", "netexec_default_threads",
+              "netexec_timeout_seconds", "netexec_spray_gfail_limit",
+              "netexec_spray_ufail_limit", "netexec_wordlist"],
+     "keywords": ["netexec", "nxc", "windows", "active directory", "smb", "shares",
+                  "weak password", "spray", "tier", "threads", "timeout", "wordlist"]},
+    {"id": "engine-bloodhound", "title": "BloodHound", "page": "/settings", "perm": "settings.view",
+     "keys": ["bloodhound_enabled", "bloodhound_default_scope",
+              "bloodhound_schedule", "bloodhound_neo4j_heap",
+              "bloodhound_timeout_seconds",
+              "bloodhound_collect_throttle_ms"],
+     "keywords": ["bloodhound", "active directory", "domain admin",
+                  "kerberoast", "dcsync", "neo4j", "attack path",
+                  "delegation", "scope", "schedule", "heap"]},
+    {"id": "engine-traceroute", "title": "Traceroute", "page": "/settings", "perm": "settings.view",
+     # Keys mirror the frontend SECTION_KEYS['engine-traceroute']
+     # exactly (parity test); brief §9.3 settings.
+     "keys": ["traceroute_enabled", "traceroute_public_enabled",
+              "traceroute_default_probe_type",
+              "traceroute_default_max_hops",
+              "traceroute_default_probes_per_hop",
+              "traceroute_default_timeout_seconds",
+              "traceroute_default_interval_ms",
+              "traceroute_default_packet_size",
+              "traceroute_paris_mode", "traceroute_reverse_dns"],
+     "keywords": ["traceroute", "visual traceroute", "geo map",
+                  "path map", "asn path", "whois hop", "path", "hops",
+                  "hop", "latency", "jitter", "loss", "icmp", "udp",
+                  "tcp", "https", "dns", "mtr", "paris", "asn", "geo",
+                  "public", "destination", "probe", "isp", "filters"]},
     {"id": "engine-massdns", "title": "massdns", "page": "/settings", "perm": "settings.view",
      "keys": ["massdns_enabled", "massdns_resolvers", "massdns_custom_resolvers", "massdns_record_types",
               "massdns_retries", "massdns_timeout_seconds"],
@@ -296,10 +365,19 @@ SETTINGS_REGISTRY: list[dict] = [
      "keys": [],
      "keywords": ["credentials", "cloud", "aws", "azure", "gcp", "keys", "secrets", "api",
                   "snmp", "community", "wmi", "ssh", "login", "scope", "device", "group", "tag", "engine"]},
-    {"id": "radius", "title": "RADIUS authentication", "page": "/settings", "perm": "settings.view",
-     "keys": ["radius_enabled", "radius_host", "radius_port", "radius_secret", "radius_timeout",
-              "radius_retries", "radius_role_map"],
-     "keywords": ["radius", "login", "authentication", "roles", "host", "secret"]},
+    {"id": "authentication", "title": "Authentication", "page": "/settings", "perm": "settings.view",
+     "keys": ["auth_method_order", "radius_enabled", "radius_host", "radius_port",
+              "radius_secret", "radius_timeout", "radius_retries", "radius_role_map",
+              "tacacs_enabled", "tacacs_host", "tacacs_port", "tacacs_secret",
+              "tacacs_auth_type", "tacacs_timeout", "tacacs_retries",
+              "tacacs_role_map", "tacacs_role_attr", "tacacs_priv_map",
+              "entra_enabled", "entra_tenant_id", "entra_client_id",
+              "entra_client_secret", "entra_public_base_url", "entra_role_map",
+              "totp_required_roles"],
+     "keywords": ["authentication", "login", "radius", "tacacs", "tacacs+",
+                  "entra", "sso", "microsoft", "sign in", "two-factor",
+                  "2fa", "authenticator", "totp", "roles", "host", "secret",
+                  "method order", "tenant", "redirect"]},
     {"id": "email", "title": "Email / SMTP", "page": "/settings", "perm": "settings.view",
      "keys": ["smtp_provider", "smtp_host", "smtp_port", "smtp_use_tls", "smtp_user", "smtp_password", "smtp_from"],
      "keywords": ["email", "mail", "smtp", "yahoo", "password", "provider", "host", "port", "tls"]},
@@ -307,8 +385,36 @@ SETTINGS_REGISTRY: list[dict] = [
      "keys": ["telegram_bot_token"],
      "keywords": ["notifications", "telegram", "bot", "token", "alerts"]},
     {"id": "netbox", "title": "NetBox — system default", "page": "/settings", "perm": "settings.view",
-     "keys": ["netbox_url", "netbox_token", "netbox_lookup_enabled"],
-     "keywords": ["netbox", "ipam", "lookup", "url", "token"]},
+     "keys": ["netbox_url", "netbox_token", "netbox_lookup_enabled",
+              "netbox_writeback_enabled", "netbox_writeback_mode",
+              "netbox_write_url", "netbox_write_token",
+              "netbox_writeback_tag_name", "netbox_writeback_tag_slug",
+              "netbox_writeback_default_site_name",
+              "netbox_writeback_default_site_slug",
+              "netbox_writeback_use_default_site",
+              "netbox_writeback_default_tenant_name",
+              "netbox_writeback_default_tenant_slug",
+              "netbox_writeback_default_role_name",
+              "netbox_writeback_default_role_slug",
+              "netbox_writeback_placeholder_manufacturer",
+              "netbox_writeback_placeholder_device_type",
+              "netbox_writeback_placeholder_platform",
+              "netbox_writeback_placeholder_manufacturer_slug",
+              "netbox_writeback_placeholder_device_type_slug",
+              "netbox_writeback_placeholder_platform_slug",
+              "netbox_writeback_prefix_bootstrap",
+              "netbox_writeback_neighbour_creation",
+              "netbox_writeback_cable_creation",
+              "netbox_writeback_auto_apply",
+              "netbox_writeback_object_types"],
+     "keywords": ["netbox", "ipam", "lookup", "url", "token", "write-back",
+                  "writeback", "sync", "tag", "slug", "site", "tenant",
+                  "role", "dry-run", "unresolved", "object types", "filter",
+                  "devices", "interfaces", "prefixes", "vlans", "modules",
+                  "scan inventory", "ip inventory", "scope", "subnet",
+                  "cidr", "range", "preset", "preview",
+                  "platforms", "neighbours", "cables", "slugs",
+                  "schedule", "scheduled", "cron", "auto-apply"]},
     {"id": "syslog", "title": "Syslog / SIEM", "page": "/settings", "perm": "settings.view",
      "keys": ["syslog_enabled", "syslog_hostname", "syslog_pen", "syslog_max_queued"],
      "keywords": ["syslog", "siem", "logs", "destination", "hostname", "pen", "queue"]},
@@ -317,12 +423,10 @@ SETTINGS_REGISTRY: list[dict] = [
      "keywords": ["syslog", "ingest", "logs", "receiver", "owned", "rollup", "retention", "rate", "flood", "silent", "dns", "opnsense", "suricata", "unbound", "cisco-ios", "cisco-nxos", "cisco-asa", "cisco", "paloalto", "fortigate", "fortinet", "juniper", "checkpoint", "sophos", "meraki", "aruba", "vmware", "windows", "linux"]},
     {"id": "threat-intel", "title": "Threat intelligence feeds", "page": "/settings", "perm": "settings.view",
      "keys": ["ioc_enabled", "ioc.feeds", "ioc_event_max_age_days", "ioc_allowlist", "ioc_blocklist_token",
-              "abusech_auth_key", "cve_watch_list"],
+              "abusech_auth_key", "cve_watch_list", "cve_watch_min_severity"],
      "keywords": ["threat", "intelligence", "ioc", "feeds", "circl", "botvrij", "spamhaus", "drop",
-                  "blocklist", "suricata", "cve", "watch", "allowlist", "token", "known bad"]},
-    {"id": "totp", "title": "Two-factor authentication", "page": "/settings", "perm": "settings.view",
-     "keys": ["totp_required_roles"],
-     "keywords": ["two-factor", "2fa", "authenticator", "roles", "totp"]},
+                  "blocklist", "suricata", "cve", "watch", "allowlist", "token", "known bad",
+                  "vendor", "severity", "floor", "minimum severity", "alerts"]},
     {"id": "arp-sources", "title": "ARP sources", "page": "/settings", "perm": "settings.view",
      "keys": [],
      "keywords": ["arp", "opnsense", "router", "mac", "sources", "sync"]},

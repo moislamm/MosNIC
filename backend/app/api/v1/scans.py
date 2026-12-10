@@ -42,7 +42,8 @@ from ...services.bulk import (BULK_MAX, describe_filter, describe_ids,
 from ...services.owner_scope import (apply_owner_param, apply_owner_scope,
                                      attach_owner_usernames, is_superadmin,
                                      require_visible)
-from ...services.scope import (expand_targets, http_status_for, parse_targets,
+from ...services.scope import (enforce_private_lan_targets, expand_targets,
+                              http_status_for, parse_targets,
                               validate_preview)
 
 router = APIRouter()
@@ -87,6 +88,10 @@ def create_scan(payload: ScanCreate, request: Request,
         if not has_permission(user, "vuln.run"):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
                                 detail="Requires permission 'vuln.run'")
+    if getattr(payload, "nuclei_full_mode", False) and not has_permission(
+            user, "vuln.nuclei.full"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="Requires permission 'vuln.nuclei.full'")
     if payload.zap_scan and not has_permission(user, "pentest.zap"):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
                             detail="Requires permission 'pentest.zap'")
@@ -136,6 +141,8 @@ def create_scan(payload: ScanCreate, request: Request,
     try:
         validate_targets(targets, payload.exclude or [], user=user,
                          public_confirmed=payload.public_confirmed, db=db)
+        if getattr(payload, "nuclei_full_mode", False):
+            enforce_private_lan_targets(targets, db=db)
     except TargetValidationError as e:
         if preset is not None:
             raise HTTPException(status_code=http_status_for(e),
@@ -198,6 +205,8 @@ def create_scan(payload: ScanCreate, request: Request,
         ports=payload.ports or (profile.ports if profile else None),
         profile_id=payload.profile_id, status=ScanStatus.PENDING, stage="queued",
         vulnerability_scan=payload.vulnerability_scan,
+        nuclei_full_mode=bool(payload.nuclei_full_mode),
+        nuclei_full_confirmed=bool(payload.nuclei_full_confirmed),
         default_creds_check=bool(payload.default_creds_check),
         snmp_discovery=seed["snmp_discovery"],
         cdp_discovery=seed["cdp_discovery"],
@@ -217,6 +226,12 @@ def create_scan(payload: ScanCreate, request: Request,
     write_audit(db, action="scan_created", component="scans",
                 description=f"Scan {scan.id} created ({scan.scan_type}) targets={targets}",
                 user=user, ip_address=request.client.host if request.client else None)
+    if payload.nuclei_full_mode:
+        write_audit(db, action="nuclei.full_mode", component="scans",
+                    description=(f"Full Nuclei scan {scan.id} created by "
+                                 f"{user.username} targets={targets}"),
+                    user=user,
+                    ip_address=request.client.host if request.client else None)
     if has_public:
         # The public scan is audit-logged, with the targets.
         write_audit(db, action="scan_created_public", component="scans",

@@ -301,7 +301,10 @@ def test_topology_endpoint_shape(client, auth_headers, db):
 def test_topology_empty_state(client, auth_headers, db):
     r = client.get("/api/v1/topology", headers=auth_headers)
     assert r.status_code == 200
-    assert r.json() == {"nodes": [], "edges": [],
+    body = r.json()
+    assert body["display"]["totals"]["devices"] == 0
+    assert body["display"]["facets"]["vendor"]["values"] == []
+    assert {k: body[k] for k in ("nodes", "edges", "edge_meaning")} == {"nodes": [], "edges": [],
                         # A9 (Alembic 0022): neighbour edges added —
                         # 'neighbour (CDP/LLDP)' links devices whose
                         # neighbour tables name each other (read over SNMP).

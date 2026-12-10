@@ -189,9 +189,12 @@ def test_firewall_run_resolves_credential_into_celery_secrets(
     # The Celery task got exactly the runner's contract, transiently.
     assert sent, "no Celery task was enqueued"
     assert sent[0][0][0] == "worker.celery_app.run_firewall"
-    assert sent[0][1].get("kwargs") == {"secrets": {
-        "firewall_api": {"api_key": KEY_ID, "api_secret": SECRET,
-                         "base_url": BASE_URL}}}
+    # 1.31.0: generic firewall secret + legacy firewall_api shape.
+    secrets = sent[0][1]["kwargs"]["secrets"]
+    assert secrets["firewall_api"] == {"api_key": KEY_ID, "api_secret": SECRET,
+                                       "base_url": BASE_URL}
+    assert secrets["firewall"]["vendor"] == "opnsense"
+    assert secrets["firewall"]["kind"] == "firewall_api"
 
 
 def test_firewall_run_without_credential_still_created(

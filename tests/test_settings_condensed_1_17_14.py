@@ -2,7 +2,7 @@
 
 Frontend-only build: no backend change, no migration, no new RBAC
 keys. These tests assert the CONDENSED markers are in the BUILT
-bundle (frontend/dist/assets/index-*.js) — skipped when no dist
+bundle (frontend/dist/assets/*.js, all route chunks) — skipped when no dist
 exists (e.g. a backend-only checkout) — plus source-level checks
 that the 12 engine rows keep their deep-link anchors and default
 collapsed.
@@ -38,11 +38,15 @@ ENGINE_IDS = [
 
 
 def _bundle_text() -> str:
-    """The built frontend bundle, or skip when there is no dist."""
-    matches = sorted(glob.glob(str(ROOT / "frontend/dist/assets/index-*.js")))
+    """All built JS chunks concatenated, or skip when there is no
+    dist. Route-level lazy splitting (1.35.3) moved page code out
+    of the index chunk into per-route assets/*.js files, so reading
+    only index-*.js misses the Settings markers."""
+    matches = sorted(glob.glob(str(ROOT / "frontend/dist/assets/*.js")))
     if not matches:
         pytest.skip("no built frontend bundle (run npm run build first)")
-    return Path(matches[0]).read_text(encoding="utf-8", errors="ignore")
+    return "\n".join(Path(f).read_text(encoding="utf-8", errors="ignore")
+                     for f in matches)
 
 
 # --- the Engines group + filter (brief §3.2, §3.6) -----------------------
@@ -147,7 +151,7 @@ def test_notification_rules_are_a_table():
     assert 'scope="col"' in src
 
 
-def test_rbac_catalogue_210_after_config_drift():
+def test_rbac_catalogue_219_after_master_scan():
     """1.18.0 adds migration 0036 + 9 syslog ingest keys (128 ->
     137); 1.27.0 adds migration 0038 + 56 Deep Discovery keys
     (137 -> 193); 1.28.0 adds migration 0039 + 7 ssh keys
@@ -175,15 +179,16 @@ def test_rbac_catalogue_210_after_config_drift():
     RBAC stays at 212 grantable). 1.30.10 adds no migration and
     no RBAC change (diagnostics fix: /process-metrics no longer
     traverses the 130k IOC store on every call — structural size
-    estimate instead; RBAC stays at 212 grantable). The
-    version pin tracks
-    the CURRENT version (1.30.10 now) — the file name keeps the
+    estimate instead; RBAC stays at 212 grantable). 1.30.11 adds
+    migration 0048 (Master Scan: masterscan.view granted + 6 new
+    keys — 212 -> 219 grantable). The version pin tracks
+    the CURRENT version (1.30.11 now) — the file name keeps the
     build that introduced the feature."""
     from backend.app.permissions import ALL_PERMISSIONS
     from backend.app.version import get_app_version
 
-    assert get_app_version() == "1.30.10"
-    assert len(ALL_PERMISSIONS) == 212
+    assert get_app_version() == "1.38.0"
+    assert len(ALL_PERMISSIONS) == 263
     assert "inventory.customise" in ALL_PERMISSIONS
     assert "patch.view" in ALL_PERMISSIONS
     assert "config_drift.view" in ALL_PERMISSIONS
@@ -193,9 +198,9 @@ def test_rbac_catalogue_210_after_config_drift():
 def test_version_is_current():
     from backend.app.version import get_app_version
 
-    assert get_app_version() == "1.30.10"
+    assert get_app_version() == "1.38.0"
     version_file = ROOT / "VERSION"
-    assert version_file.read_text(encoding="utf-8").strip() == "1.30.10"
+    assert version_file.read_text(encoding="utf-8").strip() == "1.38.0"
 
 
 # ----------------------------------------------------------------------
@@ -258,25 +263,19 @@ def test_mobile_overflow_min_widths():
 
 
 def test_totp_merged_card_below_grid():
-    """1.25.0 (settings-ux-brief.md D1): TOTP is ONE card with two
-    labelled halves — the roles policy ("Who has to use it", saved
-    via saveSection('totp')) and the signed-in user's own setup
-    (TotpSection bare). It sits outside the form (half of it is
-    per-user, not a system setting) and below the grid, full width;
-    the old roles-only card that packed beside Syslog is gone, and
-    the card reuses collapse id 'totp' so a stored preference for
-    the old card carries over."""
+    """1.36.0: the TOTP role policy lives in the unified
+    Authentication section (with Local/RADIUS/TACACS+/Entra); the
+    below-form card keeps only the signed-in user's own setup."""
     settings = (ROOT / "frontend/src/pages/Settings.tsx").read_text(encoding="utf-8")
-    assert 'id="section-totp"' in settings
-    assert "<h2 className=\"text-base font-semibold\">Two-factor authentication</h2>" in settings
+    assert 'id="section-totp-own"' in settings
     assert "<TotpSection bare />" in settings
-    assert "Who has to use it" in settings
-    assert "Your own setup" in settings
-    assert "1.25.0 (D1)" in settings
-    # Outside the form: the form closes before the card opens.
-    assert settings.index("</form>") < settings.index('id="section-totp"')
-    # The old roles-only card title is gone.
+    assert "Your own setup" not in settings
+    assert "Who has to use it" not in settings
+    assert settings.index("</form>") < settings.index('id="section-totp-own"')
     assert "Two-factor authentication (roles)" not in settings
-    # Collapse id 'totp' reused, in the collapse-all lists.
-    assert "toggleSection('totp')" in settings
-    assert "matchesSection('totp')" in settings
+    assert "toggleSection('totp-own')" in settings
+    assert "matchesSection('authentication')" in settings
+    assert "<SectionCard title=\"Authentication\"" in settings
+    assert "sectionProps('authentication')" in settings
+    assert "sectionProps('radius')" not in settings
+    assert "sectionProps('totp')" not in settings

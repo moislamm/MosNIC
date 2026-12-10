@@ -65,3 +65,31 @@ body { @apply bg-slate-100 text-slate-900 dark:bg-slate-950 dark:text-slate-100 
   to { transform: translateX(0); }
 }
 .help-guide-drawer { animation: help-guide-slide-in 180ms ease-out; }
+
+/* Topology world map (1.30.14): Leaflet's own panes carry z-indexes
+ * up to 1000, so the map is kept in its own stacking context below
+ * the app chrome. Dark mode filters the standard OSM tiles rather
+ * than loading a second tile set (brief §4 D3); popups and the
+ * attribution control follow the app's dark tokens. */
+.mosnic-topology-map { z-index: 0; font: inherit; }
+.mosnic-topology-map .leaflet-popup-content { margin: 12px 14px; line-height: 1.45; }
+.dark .mosnic-topology-map .leaflet-tile-pane { filter: invert(90%) hue-rotate(180deg) brightness(0.9) contrast(0.9); }
+.dark .mosnic-topology-map .leaflet-popup-content-wrapper,
+.dark .mosnic-topology-map .leaflet-popup-tip { background: #0f172a; color: #f1f5f9; }
+.dark .mosnic-topology-map .leaflet-control-attribution { background: rgba(15, 23, 42, 0.8); color: #94a3b8; }
+.dark .mosnic-topology-map .leaflet-control-attribution a { color: #5eead4; }
+.dark .mosnic-topology-map .leaflet-bar a { background: #1e293b; color: #f1f5f9; border-bottom-color: #334155; }
+
+/* CVE watch header ticker (1.35.10): CSS transform loop, pauses on
+   hover/focus, static + scrollable under prefers-reduced-motion. */
+@keyframes cve-ticker-scroll {
+  from { transform: translateX(0); }
+  to { transform: translateX(-50%); }
+}
+.cve-ticker-track { animation: cve-ticker-scroll linear infinite; will-change: transform; }
+.cve-ticker:hover .cve-ticker-track,
+.cve-ticker:focus-within .cve-ticker-track { animation-play-state: paused; }
+@media (prefers-reduced-motion: reduce) {
+  .cve-ticker { overflow-x: auto; }
+  .cve-ticker-track { animation: none; }
+}

@@ -327,7 +327,7 @@ def validate_target_lines_for_engine(lines, engine, *, user=None, role=None,
                                          "reason": str(e)})
                         continue
                 accepted.append(name)
-        elif kind in ("domain", "host"):
+        elif kind in ("domain", "host", "host_list"):
             try:
                 _enforce_once(tok)
             except TargetValidationError as e:

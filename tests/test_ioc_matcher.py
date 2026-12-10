@@ -562,7 +562,7 @@ def test_ioc_settings_validation_and_masking(client, auth_headers):
 # CVE watch step
 # ---------------------------------------------------------------------------
 
-def _nvd_payload(cve_id, summary="A bad bug"):
+def _nvd_payload(cve_id, summary="A bad bug in Cisco IOS"):
     return {"vulnerabilities": [{"cve": {
         "id": cve_id, "published": "2026-12-03T00:00:00.000",
         "descriptions": [{"lang": "en", "value": summary}],
@@ -629,7 +629,7 @@ def test_cve_watch_email_copy():
         "cve": "CVE-2026-12345", "term": "cisco", "severity": "critical",
         "score": 9.8, "published": "2026-12-03T00:00:00.000",
         "nvd_url": "https://nvd.nist.gov/vuln/detail/CVE-2026-12345",
-        "summary": "A bad bug"})
+        "summary": "A bad bug in Cisco IOS"})
     assert "CVE-2026-12345" in subject
     assert "cisco" in body
     assert "9.8" in body

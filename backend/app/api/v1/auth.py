@@ -1,16 +1,17 @@
 """Login (OAuth2 password flow), me, logout, change-password.
 Lockout after 5 failures / 15 min. All attempts are audit-logged.
-RADIUS (backend/app/services/radius.py): when radius_enabled is true the
-login tries RADIUS FIRST. Access-Accept auto-provisions the user if
-needed; Access-Reject fails like a local bad password; an unreachable
-server falls back to local DB auth, so the local admin can always log
-in even during a RADIUS outage.
+Password methods run in the auth_method_order chain (default
+["radius", "tacacs", "local"], local always last and cannot be
+removed): accept ends the chain (auto-provisioning external users),
+reject ends it with failure + lockout counting, unavailable falls
+through with an audit row, so the local admin can always log in.
+Entra ID SSO (services/entra.py) is OIDC code+PKCE with a single-use
+handoff JWT; the MosNIC JWT never travels in a URL.
 TOTP (backend/app/services/totp.py): local DB logins for TOTP-enabled
 users stop after the password check and return
 {totp_required: true, totp_token} with NO JWT; POST /auth/login/totp
-completes the login with a 6-digit code or a backup code. RADIUS
-Access-Accept logins SKIP TOTP entirely (the RADIUS server owns that
-user's second factor, if any); only the local-fallback path goes
+completes the login with a 6-digit code or a backup code. External-method logins (RADIUS/TACACS+/SSO) SKIP MosNIC TOTP
+entirely (the IdP owns the second factor); only the local path goes
 through TOTP. A role listed in the totp_required_roles setting that
 has not enabled TOTP yet gets a setup-required totp_token instead of
 a JWT and completes setup with that token."""
@@ -19,6 +20,7 @@ import secrets
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import RedirectResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer, OAuth2PasswordRequestForm
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -29,7 +31,7 @@ from ...auth import (
 )
 from ...permissions import require_permission
 from ...database import get_db
-from ...models import Role, User
+from ...models import Role, Setting, User
 from ...permissions import canonical_role_name, get_role_by_name
 from ...ratelimit import limiter
 from ...schemas import (
@@ -37,9 +39,16 @@ from ...schemas import (
     TotpStatusOut, TotpVerifySetupIn, TotpVerifySetupOut, UserOut,
 )
 from ...services.audit import write_audit
+from ...services import entra as entra_svc
+from ...services.entra import EntraError, load_entra_config
 from ...services.radius import (
-    RadiusResult, authenticate_radius, load_radius_config, resolve_role,
+    RadiusResult, authenticate_radius, load_radius_config,
 )
+from ...services.radius import resolve_role as resolve_radius_role
+from ...services.tacacs import (
+    authenticate_tacacs, load_tacacs_config,
+)
+from ...services.tacacs import resolve_role as resolve_tacacs_role
 from ...services.totp import (
     TOTP_MAX_FAILURES, backup_codes_remaining,
     consume_totp_token, create_totp_token, decrypt_totp_secret,
@@ -132,29 +141,49 @@ def login(request: Request, form: OAuth2PasswordRequestForm = Depends(),
                     severity="warning", ip_address=ip)
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                             detail="Account locked. Try again later.")
-    radius_cfg = load_radius_config(db)
-    if radius_cfg.enabled:
-        result = authenticate_radius(radius_cfg, form.username, form.password)
+    for method in _auth_method_order(db):
+        if method == "local":
+            break
+        if method == "radius":
+            cfg = load_radius_config(db)
+            if not cfg.enabled:
+                continue
+            result = authenticate_radius(cfg, form.username, form.password)
+            label, unavailable_action = "RADIUS", "login_radius_unavailable"
+            role_name = None
+            if result.status == "accept":
+                valid_roles = {r.name for r in db.query(Role).all()}
+                role_name = resolve_radius_role(result.attributes, cfg.role_map,
+                                                valid_roles=valid_roles)
+        elif method == "tacacs":
+            cfg = load_tacacs_config(db)
+            if not cfg.enabled:
+                continue
+            result = authenticate_tacacs(cfg, form.username, form.password)
+            label, unavailable_action = "TACACS+", "login_tacacs_unavailable"
+            role_name = None
+            if result.status == "accept":
+                valid_roles = {r.name for r in db.query(Role).all()}
+                role_name = resolve_tacacs_role(
+                    result.attributes, cfg.role_map, cfg.priv_map,
+                    role_attr=cfg.role_attr, valid_roles=valid_roles)
+        else:
+            continue
         if result.status == "accept":
-            return _login_radius_user(db, user, form.username, result, radius_cfg, ip)
+            return _login_external_user(db, user, form.username, role_name,
+                                        method, ip)
         if result.status == "reject":
-            # Bad credentials at the RADIUS server: count exactly like a
-            # local failure (including lockout).
-            if user:
-                user.failed_logins = (user.failed_logins or 0) + 1
-                if user.failed_logins >= MAX_FAILED_LOGINS:
-                    user.locked_until = datetime.utcnow() + timedelta(minutes=LOCKOUT_MINUTES)
-                db.commit()
+            # Reject ends the chain: count exactly like a local
+            # failure (including lockout), never fall through.
+            _count_login_failure(db, user)
             write_audit(db, action="login_failed", component="auth",
-                        description=f"RADIUS rejected credentials for {form.username}",
+                        description=f"{label} rejected credentials for {form.username}",
                         username=form.username, severity="warning", ip_address=ip)
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
-        # "unavailable" (timeout / unreachable / misconfigured): fall
-        # through to local DB auth below, so the local admin can always
-        # log in. The fallback itself is audit-logged.
-        write_audit(db, action="login_radius_unavailable", component="auth",
-                    description=f"RADIUS server unavailable ({result.detail}); "
-                                f"falling back to local authentication for {form.username}",
+        # Unavailable: audit and continue down the chain (local last).
+        write_audit(db, action=unavailable_action, component="auth",
+                    description=f"{label} server unavailable ({result.detail}); "
+                                f"continuing sign-in chain for {form.username}",
                     username=form.username, severity="warning", ip_address=ip)
     if not user or not verify_password(form.password, user.hashed_password):
         if user:
@@ -358,61 +387,210 @@ def totp_reset(user_id: str, request: Request, db: Session = Depends(get_db),
     return {"status": "ok", "username": target.username, "was_enabled": was_enabled}
 
 
-def _login_radius_user(db: Session, user: User | None, username: str, result: RadiusResult,
-                       radius_cfg, ip: str | None):
-    """Handle a RADIUS Access-Accept: auto-provision the user if there is
-    no local row yet, refresh the role from the reply's group attributes
-    on later logins, then issue a token.
+def _auth_method_order(db: Session) -> list:
+    row = db.query(Setting).filter(Setting.key == "auth_method_order").first()
+    order = None
+    if row and row.value:
+        try:
+            parsed = json.loads(row.value)
+            if isinstance(parsed, list):
+                order = [str(m) for m in parsed]
+        except ValueError:
+            order = None
+    if not order or "local" not in order:
+        order = ["radius", "tacacs", "local"]
+    # Invariant whatever is stored: known methods only, no dupes,
+    # local pinned last.
+    seen, out = set(), []
+    for m in order:
+        if m in ("radius", "tacacs") and m not in seen:
+            seen.add(m)
+            out.append(m)
+    out.append("local")
+    return out
 
-    The local admin account (username "admin") keeps its role whatever
-    RADIUS says — RADIUS must never demote or promote it. The same
-    applies to ANY superadmin account: RADIUS only ever syncs the
-    role of non-superadmin users (integration fix 2026-11-28).
-    """
-    # resolve_role() returns a current role name (legacy names
-    # translated). valid_roles extends it with any custom roles that
-    # exist, so a RADIUS group named after a custom role maps to it.
-    valid_roles = {r.name for r in db.query(Role).all()}
-    role_name = resolve_role(result.attributes, radius_cfg.role_map,
-                             valid_roles=valid_roles)
+
+def _count_login_failure(db: Session, user) -> None:
+    if user:
+        user.failed_logins = (user.failed_logins or 0) + 1
+        if user.failed_logins >= MAX_FAILED_LOGINS:
+            user.locked_until = datetime.utcnow() + timedelta(minutes=LOCKOUT_MINUTES)
+        db.commit()
+
+
+def _login_external_user(db: Session, user, username: str, role_name: str,
+                         method: str, ip: str | None, email: str | None = None):
+    """Shared RADIUS/TACACS+/SSO accept path: auto-provision if needed,
+    refresh role on later logins, issue a token. The admin account and
+    any superadmin keep their role whatever the external method says;
+    disabled accounts get 403 on every method; external logins skip
+    MosNIC TOTP (the IdP owns the second factor)."""
     role_row = db.query(Role).filter(Role.name == role_name).first()
     if role_row is None:
         role_row = get_role_by_name(db, "junior")
     canonical = role_row.name
+    auth_source = {"radius": "radius", "tacacs": "tacacs", "sso": "sso"}[method]
     if user is None:
-        # No EmailStr validation here (unlike the setup wizard, which
-        # rejects .local): the placeholder is only an identifier, never
-        # a deliverable address. The random 64-char Argon2 password
-        # means this account can never be logged into locally.
-        local_part = "".join(c if c.isalnum() or c in "._%+-" else "_" for c in username)[:200]
-        user = User(username=username, email=f"{local_part}@radius.local",
+        local_part = "".join(c if c.isalnum() or c in "._%+-" else "_"
+                             for c in username.split("@")[0])[:200]
+        placeholder = {"radius": f"{local_part}@radius.local",
+                       "tacacs": f"{local_part}@tacacs.local",
+                       "sso": f"{local_part}@entra.local"}[method]
+        user = User(username=username, email=email or placeholder,
                     hashed_password=hash_password(secrets.token_urlsafe(48)),
-                    role=role_row, is_active=True)
+                    role=role_row, is_active=True, auth_source=auth_source)
         db.add(user)
     else:
         if not user.is_active:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account disabled")
-        if (
-            _role_name(user) != "superadmin"
-            and user.username != "admin"
-            and _role_name(user) != canonical
-        ):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                                detail="Account disabled")
+        if (_role_name(user) != "superadmin" and user.username != "admin"
+                and _role_name(user) != canonical):
             user.role = role_row
+        if user.username != "admin" and _role_name(user) != "superadmin":
+            user.auth_source = auth_source
     user.failed_logins = 0
     user.locked_until = None
     user.last_login_at = datetime.utcnow()
     db.commit()
-    write_audit(db, action="login_radius", component="auth",
-                description=f"User {user.username} logged in via RADIUS (role {_role_name(user)})",
+    action = {"radius": "login_radius", "tacacs": "login_tacacs",
+              "sso": "login_sso"}[method]
+    label = {"radius": "RADIUS", "tacacs": "TACACS+", "sso": "Entra SSO"}[method]
+    write_audit(db, action=action, component="auth",
+                description=f"User {user.username} logged in via {label} "
+                            f"(role {_role_name(user)})",
                 user=user, ip_address=ip)
-    return {"access_token": create_access_token(user.username, role=_role_name(user)), "token_type": "bearer"}
+    return {"access_token": create_access_token(user.username, role=_role_name(user)),
+            "token_type": "bearer"}
+
+
+def _login_radius_user(db, user, username, result, radius_cfg, ip):
+    """Back-compat wrapper (tests / older callers)."""
+    valid_roles = {r.name for r in db.query(Role).all()}
+    role_name = resolve_radius_role(result.attributes, radius_cfg.role_map,
+                                    valid_roles=valid_roles)
+    return _login_external_user(db, user, username, role_name, "radius", ip)
+
+
+class SsoCompleteIn(BaseModel):
+    sso_token: str
+
+
+def _sso_guard(db: Session):
+    cfg = load_entra_config(db)
+    if db.query(User).count() == 0:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="Finish first-time setup first")
+    if not cfg.enabled or not cfg.tenant_id or not cfg.client_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="Microsoft sign-in is not enabled")
+    return cfg
+
+
+@router.get("/auth/entra/login")
+@limiter.limit("30/minute")
+def entra_login(request: Request, db: Session = Depends(get_db)):
+    cfg = _sso_guard(db)
+    try:
+        doc = entra_svc.discovery(cfg)
+    except EntraError as exc:
+        write_audit(db, action="login_sso_failed", component="auth",
+                    description=f"SSO login unavailable: {exc}",
+                    severity="warning",
+                    ip_address=request.client.host if request.client else None)
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
+                            detail="Sign-in service temporarily unavailable")
+    state, challenge, nonce = entra_svc.create_login_state()
+    return RedirectResponse(
+        entra_svc.authorize_url(cfg, doc, state, challenge, nonce),
+        status_code=status.HTTP_302_FOUND)
+
+
+@router.get("/auth/entra/callback")
+@limiter.limit("10/minute")
+def entra_callback(request: Request, code: str | None = None,
+                   state: str | None = None, error: str | None = None,
+                   db: Session = Depends(get_db)):
+    ip = request.client.host if request.client else None
+    cfg = _sso_guard(db)
+    if error:
+        write_audit(db, action="login_sso_failed", component="auth",
+                    description=f"SSO sign-in returned error {error}",
+                    severity="warning", ip_address=ip)
+        detail = ("Sign-in was cancelled at Microsoft. Try again or use "
+                  "your password." if error == "access_denied"
+                  else "Microsoft sign-in failed. Try again or use your password.")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
+    stored = entra_svc.consume_login_state(state or "")
+    if stored is None or not code:
+        write_audit(db, action="login_sso_failed", component="auth",
+                    description="SSO callback with invalid, expired or reused state",
+                    severity="warning", ip_address=ip)
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
+                            detail="Sign-in link expired. Try again.")
+    try:
+        doc = entra_svc.discovery(cfg)
+        id_token = entra_svc.exchange_code(cfg, doc, code, stored["verifier"])
+        claims = entra_svc.verify_id_token(id_token, cfg, stored["nonce"], doc)
+    except EntraError as exc:
+        write_audit(db, action="login_sso_failed", component="auth",
+                    description=f"SSO sign-in failed: {exc}",
+                    severity="warning", ip_address=ip)
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
+                            detail="Microsoft sign-in failed. Try again or use your password.")
+    username = str(claims["preferred_username"]).lower()
+    email = claims.get("email") or (username if "@" in username else None)
+    if entra_svc.groups_overage(claims):
+        write_audit(db, action="login_sso_overage", component="auth",
+                    description=f"SSO groups overage for {username}: resolved as "
+                                "junior; ask a superadmin to map the role",
+                    username=username, severity="warning", ip_address=ip)
+        role_name = "junior"
+    else:
+        if "groups" not in claims:
+            write_audit(db, action="login_sso_failed", component="auth",
+                        description="SSO id_token has no groups claim "
+                                    "(set groupMembershipClaims to SecurityGroup "
+                                    "in the Entra app registration); resolved as junior",
+                        username=username, severity="warning", ip_address=ip)
+        valid_roles = {r.name for r in db.query(Role).all()}
+        role_name = entra_svc.resolve_role(claims.get("groups"), cfg.role_map,
+                                           valid_roles=valid_roles)
+    user = db.query(User).filter(User.username == username).first()
+    # Provision/link now (disabled -> 403 here, before any handoff),
+    # but hand the browser only a single-use handoff token.
+    _login_external_user(db, user, username, role_name, "sso", ip, email=email)
+    handoff = entra_svc.create_handoff(username)
+    return RedirectResponse(f"/login?sso_token={handoff}",
+                            status_code=status.HTTP_302_FOUND)
+
+
+@router.post("/auth/sso/complete")
+@limiter.limit("30/minute")
+def sso_complete(payload: SsoCompleteIn, request: Request,
+                 db: Session = Depends(get_db)):
+    username = entra_svc.consume_handoff(payload.sso_token)
+    if username is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
+                            detail="Sign-in link expired. Try again.")
+    user = db.query(User).filter(User.username == username).first()
+    if not user or not user.is_active:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="Account disabled")
+    return {"access_token": create_access_token(user.username, role=_role_name(user)),
+            "token_type": "bearer"}
 
 
 @router.get("/auth/config")
 def auth_config(db: Session = Depends(get_db)):
     """Public: what the login page needs to know (no auth required).
-    Only the enabled flag is exposed — never the host or secret."""
-    return {"radius_enabled": load_radius_config(db).enabled}
+    Only enabled flags are exposed — never a host, secret or tenant."""
+    entra_cfg = load_entra_config(db)
+    setup_complete = db.query(User).count() > 0
+    return {"radius_enabled": load_radius_config(db).enabled,
+            "tacacs_enabled": load_tacacs_config(db).enabled,
+            "sso_enabled": bool(entra_cfg.enabled and setup_complete),
+            "setup_complete": setup_complete}
 
 
 @router.get("/auth/me", response_model=UserOut)

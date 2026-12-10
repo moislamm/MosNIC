@@ -1397,6 +1397,54 @@ def enforce(targets, *, user=None, role=None, public_confirmed: bool = False,
     return entries
 
 
+_PRIVATE_LAN_NETS = _RFC1918 + (_CGNAT, _ULA)
+
+
+def ip_is_private_lan(value) -> bool:
+    """True only for RFC1918, CGNAT/tailnet or IPv6 ULA addresses."""
+    try:
+        ip = ipaddress.ip_address(str(value).strip())
+    except ValueError:
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    return any(ip.version == net.version and ip in net
+               for net in _PRIVATE_LAN_NETS)
+
+
+def enforce_private_lan_targets(targets, *, db=None, dns=None,
+                                resolver=None, ct_fetcher=None):
+    """Nuclei Full mode scope (1.33.1): every parsed target interval
+    and every resolved address must be private-LAN only. This is
+    deliberately stricter than general scan scope, whose public
+    checks were removed in 2026-11-29."""
+    if dns is None and db is not None:
+        dns = dns_config_for_scope(load_scope(db))
+    entries = parse_targets(targets, dns=dns, resolver=resolver,
+                            ct_fetcher=ct_fetcher)
+    for entry in entries:
+        for raw in entry.resolved or []:
+            if not ip_is_private_lan(raw):
+                raise _fail(
+                    "Nuclei Full mode only runs against your own LAN; "
+                    f"target {entry.input!r} resolves outside it ({raw})")
+        for start, end, version in entry.intervals or []:
+            first = ipaddress.ip_address(start)
+            last = ipaddress.ip_address(end)
+            if not any(first.version == net.version
+                       and first in net and last in net
+                       for net in _PRIVATE_LAN_NETS):
+                raise _fail(
+                    "Nuclei Full mode only runs against your own LAN; "
+                    f"target {entry.input!r} is outside it")
+        if not entry.resolved and not entry.intervals:
+            raise _fail(
+                "Nuclei Full mode only runs against your own LAN; "
+                f"target {entry.input!r} could not be verified")
+    return entries
+
+
 def validate_preview(targets, *, user=None, role=None,
                      public_confirmed: bool = False, db=None,
                      exclude=None, dns: DNSConfig | None = None,

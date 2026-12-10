@@ -90,10 +90,12 @@ def _setting_rows(db) -> dict[str, str]:
     return {r.key: (r.value or "") for r in rows}
 
 
-def load_smtp_config(db=None) -> SmtpConfig:
+def load_smtp_config(db=None, rows: dict | None = None) -> SmtpConfig:
     """Effective SMTP config: settings rows > env vars > provider preset."""
     env = get_settings()
-    rows = _setting_rows(db)
+    rows = ({k: (v or "") for k, v in rows.items()
+             if k.startswith("smtp_")} if rows is not None
+            else _setting_rows(db))
     provider = (rows.get("smtp_provider") or DEFAULT_PROVIDER).strip().lower()
     if provider not in PROVIDERS:
         provider = "custom"

@@ -38,38 +38,38 @@ describe('HelpGuideLink', () => {
 })
 
 describe('drawer open/close', () => {
-  it('opens via the link and closes via ✕, returning focus to the link', () => {
+  it('opens via the link and closes via ✕, returning focus to the link', async () => {
     renderPage()
     const link = screen.getByRole('button', { name: /Help guide for SNMP/i })
     link.focus() // a real click focuses the button first; jsdom does not
     fireEvent.click(link)
-    expect(screen.getByRole('dialog', { name: /SNMP — Help guide/i })).toBeTruthy()
+    expect(await screen.findByRole('dialog', { name: /SNMP — Help guide/i })).toBeTruthy()
     expect(screen.getByRole('heading', { name: 'What it does' })).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: /Close help guide/i }))
     expect(screen.queryByRole('dialog')).toBeNull()
     expect(document.activeElement).toBe(link)
   })
 
-  it('closes via the scrim', () => {
+  it('closes via the scrim', async () => {
     renderPage()
     fireEvent.click(screen.getByRole('button', { name: /Help guide for SNMP/i }))
-    expect(screen.getByRole('dialog')).toBeTruthy()
+    expect(await screen.findByRole('dialog')).toBeTruthy()
     fireEvent.click(screen.getByTestId('help-guide-scrim'))
     expect(screen.queryByRole('dialog')).toBeNull()
   })
 
-  it('closes via Escape', () => {
+  it('closes via Escape', async () => {
     renderPage()
     fireEvent.click(screen.getByRole('button', { name: /Help guide for SNMP/i }))
-    expect(screen.getByRole('dialog')).toBeTruthy()
+    expect(await screen.findByRole('dialog')).toBeTruthy()
     fireEvent.keyDown(document, { key: 'Escape' })
     expect(screen.queryByRole('dialog')).toBeNull()
   })
 
-  it('opens via "?" and shows the current page’s guide', () => {
+  it('opens via "?" and shows the current page’s guide', async () => {
     renderPage('snmp', '/snmp')
     fireEvent.keyDown(document, { key: '?' })
-    expect(screen.getByRole('dialog', { name: /SNMP — Help guide/i })).toBeTruthy()
+    expect(await screen.findByRole('dialog', { name: /SNMP — Help guide/i })).toBeTruthy()
   })
 
   it('"?" does nothing on a page with no guide', () => {
@@ -86,9 +86,10 @@ describe('drawer open/close', () => {
     expect(screen.queryByRole('dialog')).toBeNull()
   })
 
-  it('pill nav scrolls to the section', () => {
+  it('pill nav scrolls to the section', async () => {
     renderPage()
     fireEvent.click(screen.getByRole('button', { name: /Help guide for SNMP/i }))
+    await screen.findByRole('dialog')
     const el = document.getElementById('help-guide-section-4')
     expect(el).toBeTruthy()
     const spy = { called: false }

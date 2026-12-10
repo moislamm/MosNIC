@@ -1526,6 +1526,74 @@ def lookup_ioc(cache, *, ip: str | None = None,
             "note": None, "cache_age_seconds": age}
 
 
+def _merged_intervals(nets):
+    """({version: [(lo, hi), ...] disjoint}, {version: [lo, ...]})
+    for bisect containment checks. Boolean verdicts only need ANY
+    containing net, so merging overlapping intervals is exact."""
+    merged: dict = {}
+    for net in nets or []:
+        if net is None:
+            continue
+        merged.setdefault(net.version, []).append(
+            (int(net.network_address), int(net.broadcast_address)))
+    starts: dict = {}
+    for version, ranges in merged.items():
+        ranges.sort()
+        disjoint = []
+        for lo, hi in ranges:
+            if disjoint and lo <= disjoint[-1][1] + 1:
+                if hi > disjoint[-1][1]:
+                    disjoint[-1] = (disjoint[-1][0], hi)
+            else:
+                disjoint.append((lo, hi))
+        merged[version] = disjoint
+        starts[version] = [lo for lo, _hi in disjoint]
+    return merged, starts
+
+
+def _in_intervals(merged, starts, parsed) -> bool:
+    import bisect as _bisect
+    ranges = merged.get(parsed.version) or []
+    idx = _bisect.bisect_right(starts.get(parsed.version) or [],
+                               int(parsed)) - 1
+    return bool(idx >= 0 and int(parsed) <= ranges[idx][1])
+
+
+def lookup_ips_bulk(cache, ips) -> dict:
+    """{ip: True if IOC-listed} for many IPs at once (1.30.16).
+
+    Same verdict semantics as lookup_ioc(ip=...) — private/DNS/
+    suppressed addresses never match — but everything is built
+    ONCE and CIDR containment is a bisect over merged intervals.
+    The per-IP path scans ~1.8k IOC CIDRs plus the warning-list
+    CIDRs for every address; over the topology map's ~4.5k
+    endpoints that blocked the backend for seconds and tripped
+    its health check (profiled live 2026-12-07)."""
+    store = _coerce_store(cache)
+    suppression = _suppression_sets_from_cache(store)
+    supp_merged, supp_starts = _merged_intervals(suppression["cidrs"])
+    ioc_merged, ioc_starts = _merged_intervals(
+        [net for net, _key in store.cidr_index or []])
+    out = {}
+    for ip in ips:
+        parsed = parse_ip(ip)
+        if parsed is None or not parsed.is_global:
+            out[ip] = False
+            continue
+        text = str(parsed)
+        if text in KNOWN_PUBLIC_DNS_IPS or text in suppression["ips"]:
+            out[ip] = False
+            continue
+        if _in_intervals(supp_merged, supp_starts, parsed):
+            out[ip] = False
+            continue
+        rec = store.records.get(text)
+        if rec is not None and rec[0] == _TYPE_CODE["ip"]:
+            out[ip] = True
+            continue
+        out[ip] = _in_intervals(ioc_merged, ioc_starts, parsed)
+    return out
+
 def feed_statuses(cache, step: dict | None = None) -> list[dict]:
     """One status row per IOC feed for GET /ioc/status and the
     Updates table. Status vocabulary is the existing one (current /
@@ -2496,16 +2564,142 @@ class _NvdRateLimited(Exception):
     pass
 
 
-def _load_cve_watch_cache() -> dict:
+# CVE watch severity vocabulary (1.30.13). ``unknown`` is the feed's
+# honest label for a CVE with no CVSS band; it is deliberately NOT a
+# valid floor value — the floor itself is one of the five bands,
+# defaulting to ``none`` (alert on everything, as before).
+CVE_WATCH_SEVERITIES = ("unknown", "none", "low", "medium", "high",
+                        "critical")
+CVE_WATCH_MIN_SEVERITIES = ("none", "low", "medium", "high", "critical")
+_CVE_WATCH_SEVERITY_RANK = {"unknown": -1, "none": 0, "low": 1,
+                            "medium": 2, "high": 3, "critical": 4}
+
+
+def normalise_cve_watch_severity(raw) -> str:
+    """A stored CVSS band as one of CVE_WATCH_SEVERITIES; anything
+    missing or unrecognised is ``unknown``, never guessed."""
+    value = str(raw or "").strip().lower()
+    return value if value in CVE_WATCH_SEVERITIES else "unknown"
+
+
+def normalise_cve_watch_min_severity(raw) -> str:
+    """The ``cve_watch_min_severity`` floor; an absent/invalid stored
+    value falls back to ``none`` (the pre-1.30.13 behaviour)."""
+    value = str(raw or "").strip().lower()
+    return value if value in CVE_WATCH_MIN_SEVERITIES else "none"
+
+
+def cve_watch_severity_meets_floor(severity, min_severity) -> bool:
+    """True when a CVE may alert under the floor. A ``none`` floor
+    alerts on everything including ``unknown``; any higher floor
+    holds back below-floor bands and ``unknown`` alike."""
+    floor = normalise_cve_watch_min_severity(min_severity)
+    if floor == "none":
+        return True
+    rank = _CVE_WATCH_SEVERITY_RANK[normalise_cve_watch_severity(severity)]
+    return rank >= _CVE_WATCH_SEVERITY_RANK[floor]
+
+
+def parse_cve_watch_timestamp(raw) -> datetime | None:
+    """An ISO-8601 timestamp as an aware UTC datetime, or None.
+    Naive values are read as UTC (the cache writer always stamps
+    UTC); a trailing ``Z`` is accepted."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _load_cve_watch_cache_with_availability() -> tuple[dict, bool]:
+    """(cache, available). ``available`` is False when the file is
+    missing, unreadable, corrupt, or not the expected shape — the
+    feed endpoint reports that honestly instead of erroring. A
+    valid-but-empty cache is available."""
     path = cve_watch_cache_path()
     try:
         with open(path) as f:
             data = json.load(f)
         if isinstance(data, dict) and isinstance(data.get("seen"), dict):
-            return data
+            return data, True
     except Exception:
         pass
-    return {"seen": {}, "updated_at": None}
+    return {"seen": {}, "updated_at": None}, False
+
+
+def _load_cve_watch_cache() -> dict:
+    return _load_cve_watch_cache_with_availability()[0]
+
+
+def cve_watch_feed_items(cache: dict, last_read_at=None) -> list[dict]:
+    """Every cache entry as a feed item, newest first by first_seen
+    (ties: newest published, then highest score, then CVE id).
+    Malformed entries are skipped, never fatal. ``unread`` is
+    first_seen after the user's last-read time; with no last-read
+    time everything is unread."""
+    last_read = parse_cve_watch_timestamp(last_read_at)
+    seen = cache.get("seen") if isinstance(cache, dict) else None
+    if not isinstance(seen, dict):
+        return []
+    items = []
+    for cve_id, entry in seen.items():
+        if not isinstance(entry, dict):
+            continue
+        cve = str(cve_id or "").strip()
+        if not cve:
+            continue
+        raw_terms = entry.get("terms")
+        if isinstance(raw_terms, str):
+            raw_terms = [raw_terms]
+        terms = ([t.strip() for t in raw_terms
+                  if isinstance(t, str) and t.strip()]
+                 if isinstance(raw_terms, list) else [])
+        score = entry.get("score")
+        if isinstance(score, bool) or not isinstance(score, (int, float)):
+            score = None
+        first_seen = entry.get("first_seen")
+        first_seen = first_seen if isinstance(first_seen, str) \
+            and first_seen.strip() else None
+        published = entry.get("published")
+        published = published if isinstance(published, str) \
+            and published.strip() else None
+        summary = entry.get("summary")
+        first_dt = parse_cve_watch_timestamp(first_seen)
+        unread = (True if last_read is None
+                  else first_dt is not None and first_dt > last_read)
+        items.append({
+            "cve": cve,
+            "severity": normalise_cve_watch_severity(entry.get("severity")),
+            "score": score,
+            "terms": terms,
+            "published": published,
+            "first_seen": first_seen,
+            "summary": summary if isinstance(summary, str) else "",
+            "cpes": [str(c) for c in entry.get("cpes", [])
+                     if isinstance(c, str)] if isinstance(entry.get("cpes"), list) else [],
+            "nvd_url": f"https://nvd.nist.gov/vuln/detail/{cve}",
+            "unread": unread,
+            "_first_dt": first_dt,
+            "_published_dt": parse_cve_watch_timestamp(published),
+        })
+    earliest = datetime.min.replace(tzinfo=timezone.utc)
+    # Stable sorts, least significant key first, so the CVE-id
+    # tie-break stays ascending while the rest descend.
+    items.sort(key=lambda i: i["cve"])
+    items.sort(key=lambda i: i["score"] if i["score"] is not None
+               else float("-inf"), reverse=True)
+    items.sort(key=lambda i: i["_published_dt"] or earliest, reverse=True)
+    items.sort(key=lambda i: i["_first_dt"] or earliest, reverse=True)
+    for item in items:
+        del item["_first_dt"], item["_published_dt"]
+    return items
 
 
 def _save_cve_watch_cache(data: dict) -> None:
@@ -2529,6 +2723,436 @@ def _save_cve_watch_cache(data: dict) -> None:
             data["seen"] = dict(newest)
     data["updated_at"] = _now_iso()
     _atomic_write_json(cve_watch_cache_path(), data)
+
+
+# CVE vendor/technology catalogue (1.35.4). Each entry has one NVD
+# search term plus aliases/CPE fragments used for local matching.
+# ``search`` is deliberately specific enough for NVD keyword search;
+# aliases are matched on word boundaries in summaries/CPE strings.
+_CVE_CATALOGUE_RAW = [
+    # id, label, category, search, aliases, cpe fragments
+    ("cisco", "Cisco", "Network & security", "Cisco", ["cisco"], ["cisco:"]),
+    ("juniper", "Juniper Networks", "Network & security", "Juniper", ["juniper", "junos"], ["juniper:"]),
+    ("arista", "Arista", "Network & security", "Arista", ["arista", "eos"], ["arista:"]),
+    ("fortinet", "Fortinet / FortiGate", "Network & security", "Fortinet", ["fortinet", "fortigate", "fortios"], ["fortinet:"]),
+    ("palo-alto", "Palo Alto Networks", "Network & security", "Palo Alto Networks", ["palo alto", "pan-os", "globalprotect"], ["paloaltonetworks:"]),
+    ("check-point", "Check Point", "Network & security", "Check Point", ["check point", "checkpoint"], ["checkpoint:"]),
+    ("sophos", "Sophos", "Network & security", "Sophos", ["sophos"], ["sophos:"]),
+    ("sonicwall", "SonicWall", "Network & security", "SonicWall", ["sonicwall", "sonicos"], ["sonicwall:"]),
+    ("watchguard", "WatchGuard", "Network & security", "WatchGuard", ["watchguard", "fireware"], ["watchguard:"]),
+    ("ubiquiti", "Ubiquiti / UniFi", "Network & security", "Ubiquiti", ["ubiquiti", "unifi"], ["ubiquiti:"]),
+    ("mikrotik", "MikroTik / RouterOS", "Network & security", "MikroTik", ["mikrotik", "routeros"], ["mikrotik:"]),
+    ("netgear", "NETGEAR", "Network & security", "NETGEAR", ["netgear"], ["netgear:"]),
+    ("tp-link", "TP-Link", "Network & security", "TP-Link", ["tp-link", "tplink"], ["tp-link:"]),
+    ("draytek", "DrayTek", "Network & security", "DrayTek", ["draytek", "vigor"], ["draytek:"]),
+    ("opnsense", "OPNsense", "Network & security", "OPNsense", ["opnsense"], ["opnsense:"]),
+    ("pfsense", "pfSense", "Network & security", "pfSense", ["pfsense"], ["netgate:pfsense"]),
+    ("f5", "F5 / BIG-IP", "Network & security", "F5 BIG-IP", ["f5", "big-ip", "bigip"], ["f5:"]),
+    ("ivanti", "Ivanti", "Network & security", "Ivanti", ["ivanti", "pulse secure"], ["ivanti:"]),
+    ("citrix-netscaler", "Citrix NetScaler", "Network & security", "Citrix NetScaler", ["netscaler", "citrix adc"], ["citrix:netscaler", "citrix:application_delivery_controller"]),
+    ("microsoft-windows", "Microsoft Windows", "Operating systems & platforms", "Microsoft Windows", ["microsoft windows", "windows"], ["microsoft:windows"]),
+    ("linux", "Linux kernel", "Operating systems & platforms", "Linux kernel", ["linux kernel"], ["linux:linux_kernel"]),
+    ("ubuntu", "Ubuntu", "Operating systems & platforms", "Ubuntu", ["ubuntu"], ["canonical:ubuntu"]),
+    ("debian", "Debian", "Operating systems & platforms", "Debian", ["debian"], ["debian:debian_linux"]),
+    ("red-hat", "Red Hat Enterprise Linux", "Operating systems & platforms", "Red Hat Enterprise Linux", ["red hat enterprise linux", "rhel"], ["redhat:enterprise_linux"]),
+    ("vmware", "VMware / ESXi / vCenter", "Operating systems & platforms", "VMware", ["vmware", "esxi", "vcenter"], ["vmware:"]),
+    ("citrix", "Citrix", "Operating systems & platforms", "Citrix", ["citrix"], ["citrix:"]),
+    ("apple", "Apple macOS / iOS", "Operating systems & platforms", "Apple", ["apple", "macos", "ios", "iphone", "ipad"], ["apple:"]),
+    ("android", "Android", "Operating systems & platforms", "Android", ["android"], ["google:android"]),
+    ("microsoft-exchange", "Microsoft Exchange", "Applications & infrastructure", "Microsoft Exchange", ["microsoft exchange", "exchange server"], ["microsoft:exchange_server"]),
+    ("microsoft-sharepoint", "Microsoft SharePoint", "Applications & infrastructure", "Microsoft SharePoint", ["sharepoint"], ["microsoft:sharepoint"]),
+    ("microsoft-sql-server", "Microsoft SQL Server", "Applications & infrastructure", "Microsoft SQL Server", ["sql server"], ["microsoft:sql_server"]),
+    ("apache", "Apache HTTP Server", "Applications & infrastructure", "Apache HTTP Server", ["apache http server", "apache httpd"], ["apache:http_server"]),
+    ("nginx", "NGINX", "Applications & infrastructure", "nginx", ["nginx"], ["nginx:nginx", "f5:nginx"]),
+    ("openssl", "OpenSSL", "Applications & infrastructure", "OpenSSL", ["openssl"], ["openssl:openssl"]),
+    ("php", "PHP", "Applications & infrastructure", "PHP", ["php"], ["php:php"]),
+    ("wordpress", "WordPress", "Applications & infrastructure", "WordPress", ["wordpress"], ["wordpress:wordpress"]),
+    ("postgresql", "PostgreSQL", "Applications & infrastructure", "PostgreSQL", ["postgresql", "postgres"], ["postgresql:postgresql"]),
+    ("mysql", "MySQL / MariaDB", "Applications & infrastructure", "MySQL", ["mysql", "mariadb"], ["oracle:mysql", "mariadb:"]),
+    ("docker", "Docker", "Applications & infrastructure", "Docker", ["docker"], ["docker:"]),
+    ("kubernetes", "Kubernetes", "Applications & infrastructure", "Kubernetes", ["kubernetes"], ["kubernetes:kubernetes"]),
+    ("gitlab", "GitLab", "Applications & infrastructure", "GitLab", ["gitlab"], ["gitlab:gitlab"]),
+    ("jenkins", "Jenkins", "Applications & infrastructure", "Jenkins", ["jenkins"], ["jenkins:jenkins"]),
+    ("atlassian", "Atlassian / Confluence / Jira", "Applications & infrastructure", "Atlassian", ["atlassian", "confluence", "jira"], ["atlassian:"]),
+    ("veeam", "Veeam", "Applications & infrastructure", "Veeam", ["veeam"], ["veeam:"]),
+    ("zabbix", "Zabbix", "Applications & infrastructure", "Zabbix", ["zabbix"], ["zabbix:zabbix"]),
+    ("synology", "Synology", "Applications & infrastructure", "Synology", ["synology", "diskstation"], ["synology:"]),
+    ("qnap", "QNAP", "Applications & infrastructure", "QNAP", ["qnap"], ["qnap:"]),
+    ("home-assistant", "Home Assistant", "Applications & infrastructure", "Home Assistant", ["home assistant"], ["home-assistant:home_assistant"]),
+]
+CVE_WATCH_CATALOGUE = tuple(
+    {"id": i, "label": label, "category": cat, "search": search,
+     "aliases": tuple(aliases), "cpe": tuple(cpe)}
+    for i, label, cat, search, aliases, cpe in _CVE_CATALOGUE_RAW)
+CVE_WATCH_CATALOGUE_BY_ID = {e["id"]: e for e in CVE_WATCH_CATALOGUE}
+CVE_WATCH_SELECTION_MAX = 40
+CVE_WATCH_CUSTOM_MAX = 20
+
+
+def parse_cve_watch_selection(raw) -> dict:
+    """Per-user selection; unconfigured preserves legacy behaviour."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return {"configured": False, "catalogue": [], "custom": []}
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+    except (ValueError, TypeError) as e:
+        raise ValueError(f"cve_watch_selection is not valid JSON: {e}")
+    if not isinstance(data, dict):
+        raise ValueError("cve_watch_selection must be an object")
+    catalogue = data.get("catalogue", [])
+    custom = data.get("custom", [])
+    if not isinstance(catalogue, list) or not isinstance(custom, list):
+        raise ValueError("cve_watch_selection catalogue/custom must be lists")
+    ids = []
+    for item in catalogue:
+        if not isinstance(item, str) or item not in CVE_WATCH_CATALOGUE_BY_ID:
+            raise ValueError(f"Unknown CVE catalogue selection: {item!r}")
+        if item not in ids:
+            ids.append(item)
+    terms = []
+    for item in custom:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError("Custom CVE terms must be non-empty strings")
+        term = item.strip()
+        if len(term) > 80:
+            raise ValueError("Custom CVE terms are at most 80 characters")
+        if term.lower() not in {t.lower() for t in terms}:
+            terms.append(term)
+    if len(ids) > CVE_WATCH_SELECTION_MAX:
+        raise ValueError(f"Select at most {CVE_WATCH_SELECTION_MAX} vendors/technologies")
+    if len(terms) > CVE_WATCH_CUSTOM_MAX:
+        raise ValueError(f"Add at most {CVE_WATCH_CUSTOM_MAX} custom CVE terms")
+    return {"configured": bool(data.get("configured", True)),
+            "catalogue": ids, "custom": terms}
+
+
+def cve_watch_selection_terms(selection: dict) -> list[str]:
+    terms = [CVE_WATCH_CATALOGUE_BY_ID[i]["search"]
+             for i in selection.get("catalogue", [])
+             if i in CVE_WATCH_CATALOGUE_BY_ID]
+    terms.extend(selection.get("custom", []))
+    return terms
+
+
+def _cve_alias_matches(alias: str, text: str) -> bool:
+    # Word-boundary-ish match that also handles hyphens/slashes in
+    # product names and avoids e.g. "ios" inside another word.
+    pattern = r"(?<![a-z0-9])" + re.escape(alias.lower()) + r"(?![a-z0-9])"
+    return re.search(pattern, text.lower()) is not None
+
+
+def cve_watch_item_matches_selection(item: dict, selection: dict) -> bool:
+    if not selection.get("configured"):
+        return True
+    terms = [str(t).lower() for t in item.get("terms", [])]
+    summary = str(item.get("summary") or "")
+    cpes = [str(c).lower() for c in item.get("cpes", [])]
+    for cid in selection.get("catalogue", []):
+        entry = CVE_WATCH_CATALOGUE_BY_ID.get(cid)
+        if not entry:
+            continue
+        if entry["search"].lower() in terms or entry["label"].lower() in terms:
+            return True
+        if any(_cve_alias_matches(a, summary) for a in entry["aliases"]):
+            return True
+        if any(fragment in cpe for fragment in entry["cpe"] for cpe in cpes):
+            return True
+    for custom in selection.get("custom", []):
+        if custom.lower() in terms or _cve_alias_matches(custom, summary):
+            return True
+        if any(custom.lower().replace(" ", "_") in cpe for cpe in cpes):
+            return True
+    return False
+
+
+def _cve_cpes(cve: dict) -> list[str]:
+    out = []
+    for config in cve.get("configurations") or []:
+        for node in config.get("nodes") or []:
+            for match in node.get("cpeMatch") or []:
+                criteria = match.get("criteria")
+                if isinstance(criteria, str) and criteria:
+                    out.append(criteria.lower())
+    return sorted(set(out))[:50]
+
+
+def _cve_payload_matches_term(term: str, summary: str, cpes: list[str]) -> bool:
+    """Verify an NVD keyword hit locally. Catalogue terms use their
+    aliases/CPE fragments; custom/global terms use boundary matching.
+    If NVD supplied no summary/CPE evidence, keep the hit rather than
+    silently dropping a potentially real CVE."""
+    if not summary and not cpes:
+        return True
+    entry = next((e for e in CVE_WATCH_CATALOGUE
+                  if e["search"].lower() == term.lower()), None)
+    if entry:
+        return (any(_cve_alias_matches(a, summary) for a in entry["aliases"])
+                or any(f in c for f in entry["cpe"] for c in cpes))
+    return (_cve_alias_matches(term, summary)
+            or term.lower().replace(" ", "_") in " ".join(cpes))
+
+
+
+# CVE watch advanced filters (1.35.6). Personal view filters only:
+# they compose with the per-user vendor selection, never affect the
+# global alert list/severity floor, and never change nightly
+# collection. The cache carries no KEV/exploit-available field, so
+# no such filter is offered (never fabricated).
+CVE_WATCH_DATE_PRESETS = ("all", "today", "24h", "7d", "30d", "90d", "custom")
+CVE_WATCH_SORTS = ("newest", "oldest", "severity", "cvss")
+CVE_WATCH_READ_STATES = ("all", "unread", "read")
+
+
+def default_cve_watch_filters() -> dict:
+    return {"q": "", "exclude": "", "term": "", "severities": [],
+            "cvss_min": None, "cvss_max": None, "date_preset": "all",
+            "published_from": None, "published_to": None,
+            "read": "all", "sort": "newest"}
+
+
+def _cve_filter_text(raw, name, limit=200):
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError(f"{name} must be text")
+    value = raw.strip()
+    if len(value) > limit:
+        raise ValueError(f"{name} is at most {limit} characters")
+    return value
+
+
+def _cve_filter_score(raw, name):
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"{name} must be a number between 0 and 10")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a number between 0 and 10")
+    if not (0 <= value <= 10):
+        raise ValueError(f"{name} must be between 0 and 10")
+    return value
+
+
+def _cve_filter_bound(raw, name, tz_offset_minutes):
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    if not isinstance(raw, str):
+        raise ValueError(f"{name} must be an ISO date/time")
+    text = raw.strip()
+    parsed = parse_cve_watch_timestamp(text)
+    if parsed is None:
+        raise ValueError(f"{name} must be a valid date/time")
+    # A naive bound is read in the caller's timezone when they gave
+    # an offset (the page sends local times), else as UTC.
+    probe = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        naive = datetime.fromisoformat(probe).tzinfo is None
+    except ValueError:
+        naive = False
+    if naive and tz_offset_minutes:
+        parsed = parsed - timedelta(minutes=tz_offset_minutes)
+    return parsed.isoformat()
+
+
+def parse_cve_watch_filters(raw, tz_offset_minutes=0) -> dict:
+    """Validate/normalise a filter set (query params or the saved
+    per-user default JSON). Raises ValueError with a clear message.
+    ``tz_offset_minutes`` is minutes east of UTC for the caller, used
+    for the 'today' preset and naive custom bounds."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return default_cve_watch_filters()
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+    except (ValueError, TypeError) as e:
+        raise ValueError(f"cve_watch filter defaults are not valid JSON: {e}")
+    if not isinstance(data, dict):
+        raise ValueError("CVE watch filters must be an object")
+    if isinstance(tz_offset_minutes, bool) or not isinstance(
+            tz_offset_minutes, int) or not (-720 <= tz_offset_minutes <= 840):
+        raise ValueError("tz_offset_minutes must be between -720 and 840")
+    out = default_cve_watch_filters()
+    out["q"] = _cve_filter_text(data.get("q"), "q")
+    out["exclude"] = _cve_filter_text(data.get("exclude"), "exclude")
+    out["term"] = _cve_filter_text(data.get("term"), "term", limit=120)
+    severities = data.get("severities") or []
+    if isinstance(severities, str):
+        severities = [s for s in severities.split(",") if s.strip()]
+    legacy = data.get("severity")
+    if isinstance(legacy, str) and legacy.strip():
+        severities = list(severities) + [legacy]
+    if not isinstance(severities, list):
+        raise ValueError("severities must be a list")
+    cleaned = []
+    for sev in severities:
+        value = str(sev or "").strip().lower()
+        if value not in CVE_WATCH_SEVERITIES:
+            raise ValueError("severity must be one of: "
+                             + ", ".join(CVE_WATCH_SEVERITIES))
+        if value not in cleaned:
+            cleaned.append(value)
+    out["severities"] = cleaned
+    out["cvss_min"] = _cve_filter_score(data.get("cvss_min"), "cvss_min")
+    out["cvss_max"] = _cve_filter_score(data.get("cvss_max"), "cvss_max")
+    if out["cvss_min"] is not None and out["cvss_max"] is not None \
+            and out["cvss_min"] > out["cvss_max"]:
+        raise ValueError("cvss_min must not be greater than cvss_max")
+    preset = str(data.get("date_preset") or "all").strip().lower()
+    if preset not in CVE_WATCH_DATE_PRESETS:
+        raise ValueError("date_preset must be one of: "
+                         + ", ".join(CVE_WATCH_DATE_PRESETS))
+    out["date_preset"] = preset
+    out["published_from"] = _cve_filter_bound(
+        data.get("published_from"), "published_from", tz_offset_minutes)
+    out["published_to"] = _cve_filter_bound(
+        data.get("published_to"), "published_to", tz_offset_minutes)
+    if preset != "custom" and (out["published_from"] or out["published_to"]):
+        raise ValueError(
+            "published_from/published_to need date_preset=custom")
+    if preset == "custom" and not (out["published_from"]
+                                    or out["published_to"]):
+        raise ValueError(
+            "Custom date range needs a from and/or to date/time")
+    if out["published_from"] and out["published_to"] and \
+            parse_cve_watch_timestamp(out["published_from"]) > \
+            parse_cve_watch_timestamp(out["published_to"]):
+        raise ValueError("published_from must not be after published_to")
+    read = str(data.get("read") or "all").strip().lower()
+    if read not in CVE_WATCH_READ_STATES:
+        raise ValueError("read must be one of: "
+                         + ", ".join(CVE_WATCH_READ_STATES))
+    out["read"] = read
+    sort = str(data.get("sort") or "newest").strip().lower()
+    if sort not in CVE_WATCH_SORTS:
+        raise ValueError("sort must be one of: "
+                         + ", ".join(CVE_WATCH_SORTS))
+    out["sort"] = sort
+    for name in ("q", "exclude"):
+        phrases = [p.strip() for p in out[name].split(",") if p.strip()]
+        if len(phrases) > 10:
+            raise ValueError(f"{name} allows at most 10 comma-separated terms")
+    return out
+
+
+def cve_watch_filters_active(filters: dict) -> bool:
+    base = default_cve_watch_filters()
+    return any(filters.get(k) != base[k] for k in base if k != "sort")
+
+
+def _cve_keyword_phrases(text: str) -> tuple[list[str], list[str]]:
+    include, exclude = [], []
+    for phrase in (text or "").split(","):
+        phrase = phrase.strip().lower()
+        if not phrase:
+            continue
+        if phrase.startswith("-") and len(phrase) > 1:
+            exclude.append(phrase[1:].strip())
+        else:
+            include.append(phrase)
+    return include, exclude
+
+
+def apply_cve_watch_filters(items: list[dict], filters: dict,
+                            tz_offset_minutes=0, now=None) -> list[dict]:
+    """Filter + sort feed items. Date presets/custom range apply to
+    the NVD *published* time; entries with no published time are
+    excluded while a date filter is active. 'today' is the caller's
+    local calendar day. Keyword phrases (comma-separated, all must
+    match; '-phrase' or the exclude field excludes) search CVE id,
+    summary, matched terms and CPEs."""
+    now = now or datetime.now(timezone.utc)
+    preset = filters.get("date_preset", "all")
+    start = end = None
+    if preset == "today":
+        local = now + timedelta(minutes=tz_offset_minutes)
+        start = (local.replace(hour=0, minute=0, second=0, microsecond=0)
+                 - timedelta(minutes=tz_offset_minutes))
+        end = start + timedelta(days=1)
+    elif preset in ("24h", "7d", "30d", "90d"):
+        delta = {"24h": timedelta(hours=24), "7d": timedelta(days=7),
+                 "30d": timedelta(days=30), "90d": timedelta(days=90)}[preset]
+        start = now - delta
+    elif preset == "custom":
+        start = parse_cve_watch_timestamp(filters.get("published_from"))
+        end = parse_cve_watch_timestamp(filters.get("published_to"))
+    include, excluded = _cve_keyword_phrases(filters.get("q", ""))
+    _, extra_excluded = _cve_keyword_phrases(filters.get("exclude", ""))
+    # The exclude field excludes every phrase in it, '-' or not.
+    excluded += [p.strip().lower().lstrip("-").strip()
+                 for p in (filters.get("exclude") or "").split(",")
+                 if p.strip()]
+    excluded = [p for p in dict.fromkeys(excluded + extra_excluded) if p]
+    term = (filters.get("term") or "").strip().lower()
+    severities = set(filters.get("severities") or [])
+    out = []
+    for item in items:
+        if term and not any(t.lower() == term for t in item["terms"]):
+            continue
+        if severities and item["severity"] not in severities:
+            continue
+        score = item.get("score")
+        if filters.get("cvss_min") is not None and \
+                (score is None or score < filters["cvss_min"]):
+            continue
+        if filters.get("cvss_max") is not None and \
+                (score is None or score > filters["cvss_max"]):
+            continue
+        if filters.get("read") == "unread" and not item["unread"]:
+            continue
+        if filters.get("read") == "read" and item["unread"]:
+            continue
+        if preset != "all":
+            published = parse_cve_watch_timestamp(item.get("published"))
+            if published is None:
+                continue
+            if start is not None and published < start:
+                continue
+            if end is not None:
+                # 'today' end is exclusive (next local midnight);
+                # a custom 'to' is inclusive.
+                if preset == "today" and published >= end:
+                    continue
+                if preset == "custom" and published > end:
+                    continue
+        if include or excluded:
+            haystack = " ".join(
+                [item["cve"], item.get("summary") or "",
+                 item.get("severity") or ""]
+                + list(item.get("terms") or [])
+                + list(item.get("cpes") or [])).lower()
+            if any(p not in haystack for p in include):
+                continue
+            if any(p in haystack for p in excluded):
+                continue
+        out.append(item)
+    earliest = datetime.min.replace(tzinfo=timezone.utc)
+
+    def published_dt(i):
+        return (parse_cve_watch_timestamp(i.get("published"))
+                or parse_cve_watch_timestamp(i.get("first_seen"))
+                or earliest)
+
+    sort = filters.get("sort", "newest")
+    if sort == "legacy":
+        # Internal only: no explicit sort requested, keep the feed's
+        # legacy newest-first_seen order exactly as before 1.35.6.
+        return out
+    out.sort(key=lambda i: i["cve"])
+    if sort == "oldest":
+        out.sort(key=published_dt)
+    elif sort == "severity":
+        out.sort(key=lambda i: i["score"] if i["score"] is not None
+                 else float("-inf"), reverse=True)
+        out.sort(key=lambda i: _CVE_WATCH_SEVERITY_RANK.get(
+            i["severity"], -1), reverse=True)
+    elif sort == "cvss":
+        out.sort(key=published_dt, reverse=True)
+        out.sort(key=lambda i: i["score"] if i["score"] is not None
+                 else float("-inf"), reverse=True)
+    else:  # newest, by published (fallback first_seen)
+        out.sort(key=published_dt, reverse=True)
+    return out
 
 
 def parse_cve_watch_list(raw) -> list[str]:
@@ -2558,14 +3182,44 @@ def run_cve_watch_step(db, *, opener=None, fetcher=None) -> dict:
     entry; the backend accepts the event today). Dedup is a seen-set
     in cve_watch_cache.json. Rate-limit-aware: unauthenticated NVD
     is 5 req/30 s, so terms are spaced 6 s apart (1 s with a key);
-    on 429/403 the run stops without caching the failure."""
+    on 429/403 the run stops without caching the failure.
+
+    1.30.13: ``cve_watch_min_severity`` floors ALERTS only — a
+    below-floor (or unknown-severity, when the floor is above
+    ``none``) CVE is still recorded in the cache and shown in the
+    feed, just never alerted; the seen-set means it is never
+    retro-alerted if the floor is later lowered."""
+    min_severity = normalise_cve_watch_min_severity(
+        _get_setting(db, "cve_watch_min_severity", "none"))
     try:
-        terms = parse_cve_watch_list(_get_setting(db, "cve_watch_list", ""))
+        global_terms = parse_cve_watch_list(
+            _get_setting(db, "cve_watch_list", ""))
     except ValueError as e:
-        return {"status": "failed", "error": str(e)[:500], "terms": {}}
+        return {"status": "failed", "error": str(e)[:500], "terms": {},
+                "min_severity": min_severity, "alerts_below_floor": 0}
+    # Per-user catalogue/custom selections are collected for those
+    # users' feeds; alerts remain governed by the global list only.
+    selection_terms: list[str] = []
+    try:
+        from backend.app.models import UserSetting
+        for row in db.query(UserSetting).filter(
+                UserSetting.key == "cve_watch_selection").all():
+            try:
+                sel = parse_cve_watch_selection(row.value)
+            except ValueError:
+                continue
+            if sel["configured"]:
+                selection_terms.extend(cve_watch_selection_terms(sel))
+    except Exception:
+        selection_terms = []
+    terms = []
+    for term in [*global_terms, *selection_terms]:
+        if term.lower() not in {t.lower() for t in terms}:
+            terms.append(term)
     if not terms:
         return {"status": "ok", "enabled": True, "terms": {},
                 "new_cves": 0, "alerts_sent": 0,
+                "min_severity": min_severity, "alerts_below_floor": 0,
                 "note": "No vendors/products watched — add terms in Settings."}
     from backend.app.services import cvss as _cvss
     from backend.app.services.notifications import deliver_event_notifications
@@ -2585,7 +3239,7 @@ def run_cve_watch_step(db, *, opener=None, fetcher=None) -> dict:
     new_cves: list[dict] = []
     rate_limited = False
     errors: dict = {}
-    for term in terms[:20]:
+    for term in terms[:60]:
         entry: dict = {"checked": True, "matched": 0, "new": 0,
                        "error": None}
         try:
@@ -2595,26 +3249,41 @@ def run_cve_watch_step(db, *, opener=None, fetcher=None) -> dict:
                 payload = _fetch_nvd_search(term, pub_start, now, api_key,
                                             opener=opener)
             vulns = payload.get("vulnerabilities") or []
-            entry["matched"] = len(vulns)
             for vuln in vulns:
                 cve = (vuln.get("cve") or {})
                 cve_id = str(cve.get("id") or "").upper()
-                if not cve_id or cve_id in seen:
+                if not cve_id:
                     continue
                 descriptions = cve.get("descriptions") or []
                 summary_text = next(
                     (d.get("value") for d in descriptions
                      if d.get("lang") == "en"), "")
+                cpes = _cve_cpes(cve)
+                if not _cve_payload_matches_term(term, summary_text or "", cpes):
+                    continue
+                entry["matched"] += 1
+                if cve_id in seen:
+                    existing = seen[cve_id]
+                    if isinstance(existing, dict):
+                        old_terms = existing.get("terms") or []
+                        if term.lower() not in {str(t).lower() for t in old_terms}:
+                            existing["terms"] = [*old_terms, term]
+                        existing["cpes"] = sorted(set(
+                            [*(existing.get("cpes") or []), *cpes]))[:50]
+                    continue
                 score, band = _cvss._score_from_nvd(
                     {"vulnerabilities": [vuln]})
                 seen[cve_id] = {"first_seen": _now_iso(), "terms": [term],
                                 "published": cve.get("published"),
                                 "summary": (summary_text or "")[:500],
+                                "cpes": cpes,
                                 "score": score, "severity": band}
                 new_cves.append({"cve": cve_id, "term": term,
                                  "published": cve.get("published"),
                                  "summary": (summary_text or "")[:500],
-                                 "score": score, "severity": band})
+                                 "score": score, "severity": band,
+                                 "alert": term.lower() in {
+                                     t.lower() for t in global_terms}})
                 entry["new"] += 1
         except _NvdRateLimited as e:
             rate_limited = True
@@ -2633,8 +3302,14 @@ def run_cve_watch_step(db, *, opener=None, fetcher=None) -> dict:
         logger.warning("CVE watch cache save failed: %s", e)
     alerts_sent = 0
     alerts_capped = False
-    if new_cves:
-        to_alert = new_cves
+    # The floor filters before the cap, so below-floor CVEs never
+    # consume one of the run's alert slots.
+    to_alert = [item for item in new_cves
+                if item.get("alert", True)
+                and cve_watch_severity_meets_floor(item.get("severity"),
+                                                  min_severity)]
+    alerts_below_floor = len(new_cves) - len(to_alert)
+    if to_alert:
         if len(to_alert) > MAX_ALERTS_PER_RUN:
             alerts_capped = True
             to_alert = to_alert[:MAX_ALERTS_PER_RUN]
@@ -2660,6 +3335,8 @@ def run_cve_watch_step(db, *, opener=None, fetcher=None) -> dict:
     return {"status": status, "enabled": True, "terms": per_term,
             "new_cves": len(new_cves), "alerts_sent": alerts_sent,
             "alerts_capped": alerts_capped,
+            "min_severity": min_severity,
+            "alerts_below_floor": alerts_below_floor,
             "rate_limited": rate_limited, "errors": errors,
             "terms_watched": len(terms),
-            "terms_skipped": max(0, len(terms) - 20)}
+            "terms_skipped": max(0, len(terms) - 60)}

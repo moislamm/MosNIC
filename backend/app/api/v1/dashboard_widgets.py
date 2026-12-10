@@ -12,9 +12,10 @@
   widget (§4.7): serves the cache while fresh, else fetches with the
   SSRF guards; a failed fetch serves the stale cache with an error
   badge, or a 502 when there is no cache.
-- GET /features — feature availability (§7.2): Master Scan has not
-  landed (false), NetBox lookup has (true when its endpoints exist
-  and the kill-switch is on).
+- GET /features — feature availability (§7.2): Master Scan has
+  landed (true; its engine toggle still defaults off), NetBox
+  lookup has (true when its endpoints exist and the kill-switch
+  is on).
 """
 from __future__ import annotations
 
@@ -33,8 +34,9 @@ from ...services.audit import write_audit
 from ...services.dashboard_widgets import (
     TAB_LABELS, TAB_ORDER, WIDGETS, default_layout, parse_custom_widgets,
     parse_dashboard_tabs, parse_layout, validate_custom_widget_instance,
-    widget_available, widget_default_display, widget_modes,
-    widget_permitted, widget_scope,
+    widget_available, widget_chart_types, widget_default_chart_type,
+    widget_default_display, widget_modes, widget_permitted,
+    widget_scope,
 )
 from ...services.feed_fetch import FeedError, fetch_feed
 from ...services.user_settings import get_user_setting
@@ -122,6 +124,8 @@ def list_dashboard_widgets(tab: str | None = None,
             "default_size": widget["default_size"],
             "modes": widget_modes(widget),
             "default_display": widget_default_display(widget),
+            "chart_types": widget_chart_types(widget),
+            "default_chart_type": widget_default_chart_type(widget),
             "available": widget_available(widget),
             "feature": widget.get("feature"),
             "engine_permissions": widget.get("engine_permissions"),
@@ -297,8 +301,9 @@ def _feed_response(cache: DashboardFeedCache, *, stale: bool,
 
 
 def _features(db: Session) -> dict:
-    """Feature availability (§7.2). Master Scan has not landed: no
-    /master-scans route, no masterscan.* keys — false. NetBox lookup
+    """Feature availability (§7.2). Master Scan landed in 1.30.11:
+    /master-scans route and masterscan.* keys exist — true (the
+    masterscan_enabled setting still defaults off). NetBox lookup
     landed in 1.11.0 (POST /netbox/lookup exists): true, plus the
     kill-switch state so the widget can tell "deployed but off"
     from "not deployed"."""

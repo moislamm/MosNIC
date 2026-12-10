@@ -102,7 +102,10 @@ REPORT_TYPES = {"inventory", "scan", "scan_summary", "vulnerability", "executive
                 # 1.28.0 authenticated deep scan: patch tracking.
                 "patch",
                 # 1.29.0 Config drift.
-                "config_drift"}
+                "config_drift",
+                # 1.30.11 Master Scan (brief §7.1): the combined
+                # master report — one section per stage + funnel.
+                "master"}
 # Deep Discovery report types (1.27.0, brief §7).
 DISCOVERY_TYPES = {"topology", "device-detail", "change", "correlation",
                    "firewall-rules", "firewall-nat", "firewall-security"}
@@ -173,7 +176,30 @@ ALL_SECTIONS = ("summary", "devices", "ports", "services", "vulnerabilities",
                 # report's own sections (whole-network scope).
                 "traffic_summary", "traffic_talkers", "traffic_apps",
                 "traffic_domains", "traffic_unidentified", "traffic_ioc",
-                "chart_runs")
+                "chart_runs",
+                # 1.30.11 Master Scan: the funnel summary (one line
+                # per stage, reconciling exactly with the stage
+                # counts) and the per-stage table.
+                "master_funnel", "master_stages",
+                # 1.32.0 NetExec: executive counts block only
+                # (guest/blank, weak-password, signing-off counts —
+                # never a username or credential).
+                "netexec_summary",
+                # 1.33.0 BloodHound: executive counts block only
+                # (paths/DCSync/Kerberoastable counts — never an
+                # account name or a path, brief §6).
+                "bloodhound_summary",
+                # 1.34.0 Traceroute: executive counts block only
+                # (runs/reached/public-destination counts — never a
+                # hop IP or a destination name, brief §10).
+                "traceroute_summary",
+                # 1.35.0 NetBox write-back: executive counts only
+                # (runs/applied/unresolved/links — no IPs or names).
+                "netbox_writeback_summary",
+                # RADIUS server (1.37.0): counts only.
+                "radius_server_summary",
+                # TACACS+ server (1.38.0): counts only.
+                "tacacs_server_summary")
 CHART_KEYS = tuple(k for k in ALL_SECTIONS if k.startswith("chart_"))
 # Plain-words caption title per chart (brief §2 "What it shows").
 CHART_TITLES = {
@@ -274,6 +300,9 @@ _EXEC_CHARTS = {
     # 1.30.5 NetFlow: the executive tier carries the one-line traffic
     # summary (inside the summary section), no charts.
     "traffic": [],
+    # 1.30.11 Master Scan: executive tier carries the funnel summary
+    # only, no charts.
+    "master": [],
 }
 # Default sections per type (tier senior/junior). Executive tier always
 # uses the executive set, whatever the type — it is a summary tier.
@@ -343,6 +372,16 @@ _TYPE_SECTIONS = {
     # Executive tier drops the detail section in _resolve_sections
     # (counts + sentences only — zero IPs, zero config text).
     "config_drift": ["summary", "config_drift_devices", "recommendations"],
+    # 1.30.11 Master Scan (brief §7.1): the funnel summary opens the
+    # report, then one section per stage in execution order, then
+    # the shared devices/ports/services/vulnerabilities tables
+    # (scoped to the run's stages) + recommendations. The executive
+    # tier drops the detail sections in _resolve_sections — the
+    # funnel lines ride in the summary block, so an executive
+    # master report is funnel + top risks + what to do next, no
+    # raw ports/CVEs.
+    "master": ["summary", "master_funnel", "master_stages", "devices",
+               "ports", "services", "vulnerabilities", "recommendations"],
 }
 _EXEC_SECTIONS = ["summary", "risks", "changes", "recommendations",
                   # 1.18.0: the executive "Log ingest" section (§10.2) —
@@ -360,7 +399,11 @@ _EXEC_SECTIONS = ["summary", "risks", "changes", "recommendations",
                   # existed in ALL_SECTIONS (unused until now);
                   # "flow_summary" is new. The syslog leg is the
                   # existing "log_ingest" section above.
-                  "config_drift_summary", "patch_summary", "flow_summary"]
+                  "config_drift_summary", "patch_summary", "flow_summary",
+                  "netexec_summary", "bloodhound_summary",
+                  "traceroute_summary", "netbox_writeback_summary",
+                  "radius_server_summary",
+                  "tacacs_server_summary"]
 # 1.30.1 D7 (Mo 2026-12-05 ~09:15: "roll up"): the three roll-up
 # sections above belong to the EXECUTIVE report type only. They are
 # listed in _EXEC_SECTIONS so the executive-type checks (charts test,
@@ -378,7 +421,11 @@ _EXEC_SECTIONS = ["summary", "risks", "changes", "recommendations",
 # _EXEC_SECTIONS above and _exec_rollup). The per-engine report types
 # keep their own executive tiers unchanged.
 _EXEC_ROLLUP_SECTIONS = ["config_drift_summary", "patch_summary",
-                         "flow_summary"]
+                         "flow_summary", "netexec_summary",
+                         "bloodhound_summary", "traceroute_summary",
+                         "netbox_writeback_summary",
+                         "radius_server_summary",
+                         "tacacs_server_summary"]
 _CVE_RE = re.compile(r"CVE-\d{4}-\d{4,7}", re.IGNORECASE)
 
 DEFAULT_OPTIONS = {
@@ -436,6 +483,11 @@ DEFAULT_OPTIONS = {
     "change_type": None,
     "conflict_type": None,
     "firewall_id": None,
+    # Master Scan scope (1.30.11, brief §7.1): the master run this
+    # report covers. MUST be here — without it the sidecar writer
+    # silently drops the option (the A10 lesson) and the report
+    # generates unscoped.
+    "master_run_id": None,
 }
 
 
@@ -513,6 +565,15 @@ def load_report_options(report: Report) -> dict:
     # sidecar (or an old sidecar) says otherwise.
     if not opts.get("scan_id") and getattr(report, "scan_id", None):
         opts["scan_id"] = str(report.scan_id)
+    # Master Scan scope (1.30.11): the Report row's master_run_id is
+    # the fallback, same pattern as scan_id above.
+    if not opts.get("master_run_id") and getattr(report, "master_run_id", None):
+        opts["master_run_id"] = str(getattr(report, "master_run_id"))
+    if opts.get("master_run_id") is not None:
+        try:
+            uuid.UUID(str(opts["master_run_id"]))
+        except (ValueError, AttributeError, TypeError):
+            opts["master_run_id"] = None
     # ARP options (1.16.0, brief §5.3): unknown values fall back to
     # the defaults, never fail the report. A sidecar written before
     # this feature (or a corrupt one) generates with the defaults.
@@ -701,10 +762,21 @@ def engine_results(db: Session, engine: str, run_id) -> list[dict]:
     model = engine_result_model(engine)
     rows = (db.query(model).filter(model.run_id == rid)
             .order_by(model.kind, model.value).all())
-    return [{"kind": r.kind, "value": r.value, "source": r.source or "",
-             "extra": dict(r.extra or {}),
-             "created_at": r.created_at.isoformat() if r.created_at else ""}
-            for r in rows]
+    out = [{"kind": r.kind, "value": r.value, "source": r.source or "",
+            "extra": dict(r.extra or {}),
+            "created_at": r.created_at.isoformat() if r.created_at else ""}
+           for r in rows]
+    if engine == "traceroute":
+        # 1.34.0: hops are a path — TTL order, not kind/value order
+        # (which would scramble the route by responder IP). Rows
+        # without a numeric ttl keep their relative order at the end.
+        def _ttl(row):
+            try:
+                return (0, int((row["extra"] or {}).get("ttl")))
+            except (TypeError, ValueError):
+                return (1, 0)
+        out.sort(key=_ttl)
+    return out
 
 
 def _engine_device_ips(engine: str, run_target: str, results: list[dict]) -> list[str]:
@@ -716,6 +788,12 @@ def _engine_device_ips(engine: str, run_target: str, results: list[dict]) -> lis
     report time for linkage); the discovered-names table in the
     report lists them separately."""
     ips: set[str] = set()
+    if engine == "traceroute":
+        # 1.34.0: intermediate hops are other people's routers —
+        # observed path evidence, never inventory linkage (brief
+        # §8.2). Only the destination itself may link to a device.
+        host = _host_from_target(run_target)
+        return [host] if _is_ip(host) else []
     for r in results:
         v = str(r["value"] or "")
         if r["kind"] == "ip" and _is_ip(v):
@@ -731,6 +809,9 @@ def _engine_device_ips(engine: str, run_target: str, results: list[dict]) -> lis
         if host and _is_ip(str(host)):
             ips.add(str(host))
         if r["kind"] in ("community",) and _is_ip(v):
+            ips.add(v)
+        # 1.32.0 NetExec: host rows name the touched host.
+        if engine == "netexec" and r["kind"] == "host" and _is_ip(v):
             ips.add(v)
     host = _host_from_target(run_target)
     if _is_ip(host):
@@ -753,6 +834,10 @@ def engine_discovered(db: Session, engine: str, run_target: str,
     # names that resolved to nothing — both belong in the discovered
     # list (the 1.10.1 harvester/Amass rule: discovered-not-in-
     # inventory, never dropped or invented).
+    if engine == "traceroute":
+        # 1.34.0: hop responders are not discovered hosts (brief
+        # §8.2) — the path table lists them; inventory does not.
+        return []
     massdns_kinds = {"a", "aaaa", "cname", "mx", "txt", "ns",
                      "nxdomain", "timeout"}
     for r in results:
@@ -798,16 +883,30 @@ def engine_discovered(db: Session, engine: str, run_target: str,
 
 def _engine_finding_hosts(engine: str, run_target: str, results: list[dict]) -> list[str]:
     """Hosts whose VulnerabilityFinding rows belong to this run, as
-    far as the stored data allows. Engine findings carry NO run id
-    (store_findings_for_engine writes scan_id NULL and no run column
-    — the runners were not changed), so attribution is by
-    (source == engine) AND (host in this set): the target host as
-    typed, its resolved IPs (best-effort, via MosNIC's own resolver),
-    and any IP the run's own results name. Two runs of the same
-    engine against the same host therefore share findings — the
-    report's scope note says so, rather than pretending per-run
-    attribution the data cannot support."""
+    far as the stored data allows. Engine findings DO carry a run id
+    since Alembic 0048 (store_findings_for_engine fills
+    engine_run_id), but the single-engine report path keeps the
+    host attribution so findings written before 0048 still appear:
+    attribution is by (source == engine) AND (host in this set):
+    the target host as typed, its resolved IPs (best-effort, via
+    MosNIC's own resolver), and any IP the run's own results name.
+    Two runs of the same engine against the same host therefore
+    share findings — the report's scope note says so, rather than
+    pretending per-run attribution the data cannot support. Master
+    reports (1.30.11) use the exact engine_run_id instead — see
+    _finding_rows."""
     hosts: set[str] = set()
+    if engine == "traceroute":
+        # 1.34.0: traceroute is diagnostic — it writes no findings
+        # and has no CVSS (brief §5.4). _finding_rows short-circuits
+        # on the slug so an empty host set never widens to all rows.
+        return []
+    if engine == "netexec":
+        # host_list target: every named host (comma/space separated).
+        import re as _re
+        for tok in _re.split(r"[\s,;]+", run_target or ""):
+            if tok.strip():
+                hosts.add(tok.strip())
     host = _host_from_target(run_target)
     if engine == "prowler":
         # Prowler findings are stored with host = "provider:account"
@@ -919,7 +1018,8 @@ def scan_device_linkage(db: Session, scan: Scan) -> tuple[list[str], str]:
 
 
 def _rows(db: Session, report: Report, options: dict, scan=None,
-          engine_info: dict | None = None) -> list[dict]:
+          engine_info: dict | None = None,
+          master_info: dict | None = None) -> list[dict]:
     """Device/port rows, scoped by report type + options.
 
     * inventory / executive / ports: all devices (or the scope below).
@@ -937,9 +1037,16 @@ def _rows(db: Session, report: Report, options: dict, scan=None,
       (_engine_device_ips); discovered hostnames with no device row
       are NOT devices and are listed separately in the report's
       engine-results section, never invented here.
+    * master (1.30.11): ONLY the devices whose IP is in the master
+      run's stage targets (expanded targets + rule-passed IPs).
     """
     q = db.query(Device)
     scope_note = "All devices in the inventory."
+    if master_info is not None:
+        ips = master_info.get("device_ips") or []
+        scope_note = (f"Devices from master scan {master_info['run_id']} — "
+                      f"{len(ips)} device IP(s) in scope.")
+        q = q.filter(Device.ip.in_(ips)) if ips else q.filter(Device.ip.in_([]))
     # A10: limit the report's devices to one asset class and/or tag
     # (names; combined = AND). A bad class name is a report error
     # (raised, not silently empty — the caller asked for something
@@ -1039,7 +1146,8 @@ def _parse_dt(value):
 
 
 def _finding_rows(db: Session, report: Report, options: dict, scan=None,
-                   allow_fetch: bool = True, engine_info: dict | None = None) -> list[dict]:
+                   allow_fetch: bool = True, engine_info: dict | None = None,
+                   master_info: dict | None = None) -> list[dict]:
     """Findings in scope, ordered by severity then host. Scoped to the
     report's scan when set, to one device when scope=device, and to the
     date range when given. Findings below min_severity are excluded.
@@ -1055,6 +1163,11 @@ def _finding_rows(db: Session, report: Report, options: dict, scan=None,
     so instead of inventing findings. Masscan/ZMap write no findings
     either — their scan_id filter below finds none, as it should.
 
+    Master scope (1.30.11): findings are attributed EXACTLY — by
+    engine_run_id (engine stages, written by
+    store_findings_for_engine since 0048) or by scan_id (Nmap
+    stages). Each row also carries its stage engine as "stage".
+
     Every row is CVE/CVSS-enriched (services/cvss.py): cve_ids,
     cvss_score/severity (NVD, cached, lazy fetch when allow_fetch),
     nvd_link, affected_software (Port join), remediation_links,
@@ -1065,12 +1178,31 @@ def _finding_rows(db: Session, report: Report, options: dict, scan=None,
     except Exception:
         return []
     try:
-        if engine_info is not None:
+        if master_info is not None:
+            from sqlalchemy import or_ as _or
+            run_ids = [uuid.UUID(str(r)) for r in
+                       (master_info.get("engine_run_ids") or [])]
+            scan_ids = [uuid.UUID(str(s)) for s in
+                        (master_info.get("scan_ids") or [])]
+            clauses = []
+            if run_ids:
+                clauses.append(VulnerabilityFinding.engine_run_id.in_(run_ids))
+            if scan_ids:
+                clauses.append(VulnerabilityFinding.scan_id.in_(scan_ids))
+            if clauses:
+                q = q.filter(_or(*clauses))
+            else:
+                q = q.filter(VulnerabilityFinding.id.in_([]))
+        elif engine_info is not None:
             if engine_info.get("scan") is not None:
                 # Scan-engine: findings stamped with this scan's id
                 # (none are written by masscan/zmap themselves, but a
                 # later stage could stamp them — read what is there).
                 q = q.filter(VulnerabilityFinding.scan_id == engine_info["scan"].id)
+            elif engine_info["engine"] == "traceroute":
+                # 1.34.0: no findings exist for a path diagnostic —
+                # match none, never every traceroute-sourced row.
+                q = q.filter(VulnerabilityFinding.id.in_([]))
             else:
                 q = q.filter(VulnerabilityFinding.source == engine_info["engine"])
                 hosts = engine_info.get("finding_hosts") or []
@@ -1114,12 +1246,24 @@ def _finding_rows(db: Session, report: Report, options: dict, scan=None,
     rows.sort(key=lambda f: (SEV_RANK.get(f.severity, 5), f.host, f.template_id))
     budget = [0]  # shared per-report NVD fetch budget (see cvss.py)
     out = []
+    # Master scope (1.30.11): each finding names its stage engine
+    # (engine_run_id -> stage, else scan_id -> stage) so the CSV
+    # carries a `stage` column and the counts re-derive.
+    stage_by_run: dict[str, str] = {}
+    stage_by_scan: dict[str, str] = {}
+    if master_info is not None:
+        for s in (master_info.get("stages") or []):
+            if s.get("run_id"):
+                stage_by_run[str(s["run_id"])] = s["engine"]
+            if s.get("scan_id"):
+                stage_by_scan[str(s["scan_id"])] = s["engine"]
     for f in rows:
         row = {
             "template_id": f.template_id,
             "name": f.name,
             "severity": f.severity,
             "source": getattr(f, "source", None) or "nuclei",
+            "full_mode": bool(getattr(f, "full_mode", False)),
             "host": f.host,
             "port": f.port,
             "protocol": f.protocol or "tcp",
@@ -1131,6 +1275,9 @@ def _finding_rows(db: Session, report: Report, options: dict, scan=None,
             "remediation": getattr(f, "remediation", None) or "",
             "module": getattr(f, "module", None) or "",
             "session_id": getattr(f, "session_id", None),
+            "stage": (stage_by_run.get(str(getattr(f, "engine_run_id", None) or ""))
+                      or stage_by_scan.get(str(getattr(f, "scan_id", None) or ""))
+                      or ""),
         }
         out.append(enrich_finding(row, db, allow_fetch=allow_fetch, _budget=budget))
     return out
@@ -2010,6 +2157,77 @@ def _traffic_build(db: Session, options: dict) -> dict:
     }
 
 
+def _traceroute_rollup(db: Session) -> dict:
+    """Traceroute executive counts (1.34.0, brief §10): runs,
+    reached / not reached, distinct public destinations, silent
+    hops and the average final-hop latency — counts and one
+    aggregate only. No hop IP and no destination name/IP ever
+    leaves this function; the destination string is read only to
+    count distinct public destinations.
+
+    Source of truth is the generic run row: status plus
+    options.summary (reached / final_avg_ms / silent_hops /
+    destination_scope, written by the runner) with the validated
+    request fields on options as fallback. A missing table (engine
+    not migrated yet) or unregistered model reads as all-zero —
+    the executive report must still render."""
+    out = {"runs_total": 0, "completed": 0, "reached": 0,
+           "not_reached": 0, "public_destinations": 0,
+           "silent_hops": 0, "avg_final_latency_ms": None}
+    try:
+        from sqlalchemy import inspect as _sa_inspect
+        bind = db.get_bind()
+        if "traceroute_runs" not in _sa_inspect(bind).get_table_names():
+            return out
+        model = engine_run_model("traceroute")
+        rows = (db.query(model.target, model.status, model.options)
+                .filter(model.archived == False).all())  # noqa: E712
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return out
+    public_dests: set = set()
+    final_avgs: list[float] = []
+    for target, status, options in rows:
+        opts = options if isinstance(options, dict) else {}
+        summary = opts.get("summary")
+        summary = summary if isinstance(summary, dict) else {}
+        out["runs_total"] += 1
+        if status == "completed":
+            out["completed"] += 1
+        reached = summary.get("reached", opts.get("reached"))
+        if reached is True:
+            out["reached"] += 1
+        elif status == "completed":
+            # A completed run that did not record reached=True did
+            # not reach its destination (partial path, brief §5.2).
+            out["not_reached"] += 1
+        scope = summary.get("destination_scope") or opts.get(
+            "destination_scope")
+        if scope == "public" or summary.get("public_destination") is True:
+            public_dests.add(str(target or ""))
+        silent = summary.get("silent_hops", opts.get("silent_hops"))
+        if isinstance(silent, (list, tuple, set)):
+            out["silent_hops"] += len(silent)
+        elif isinstance(silent, int) and not isinstance(silent, bool):
+            out["silent_hops"] += silent
+        for key in ("final_avg_ms", "final_latency_ms",
+                    "avg_final_latency_ms", "destination_avg_ms",
+                    "final_rtt_avg_ms"):
+            value = summary.get(key, opts.get(key))
+            if isinstance(value, (int, float)) and not isinstance(
+                    value, bool):
+                final_avgs.append(float(value))
+                break
+    out["public_destinations"] = len(public_dests)
+    if final_avgs:
+        out["avg_final_latency_ms"] = round(
+            sum(final_avgs) / len(final_avgs), 1)
+    return out
+
+
 def _exec_rollup(db: Session, options: dict, syslog_exec: dict | None = None) -> dict:
     """The executive roll-up (1.30.1 D7, Mo 2026-12-05 ~09:15): one
     compact counts block per engine family for the executive report
@@ -2103,9 +2321,100 @@ def _exec_rollup(db: Session, options: dict, syslog_exec: dict | None = None) ->
     from backend.app.services import traffic as traffic_svc
     traffic_rollup = traffic_svc.traffic_exec_summary(
         db, start=date_from, end=date_to)
+    # -- NetExec (1.32.0, brief §6): counts only — guest/blank
+    # access, weak passwords, signing off, readable/writable
+    # shares, admin logins. No usernames, no credentials, ever.
+    from backend.app.models import VulnerabilityFinding as _VF
+    nx_rows = db.query(_VF.template_id, _VF.host).filter(
+        _VF.source == "netexec").all()
+    def _nx_count(*templates):
+        return sum(1 for t, _h in nx_rows if t in templates)
+    netexec_rollup = {
+        "findings_total": len(nx_rows),
+        "hosts": len({h for _t, h in nx_rows if h}),
+        "guest_or_blank": _nx_count("netexec-guest-access",
+                                    "netexec-blank-password"),
+        "weak_password": _nx_count("netexec-weak-password"),
+        "signing_off": _nx_count("netexec-smb-signing-off"),
+        "smbv1": _nx_count("netexec-smbv1-enabled"),
+        "shares_exposed": _nx_count("netexec-share-readable",
+                                    "netexec-share-writable"),
+        "admin_access": _nx_count("netexec-admin-access"),
+    }
+    # -- BloodHound (1.33.0, brief §6): counts only — paths to
+    # Domain Admin, DCSync, Kerberoastable, AS-REP, unconstrained
+    # delegation, privileged sessions, stale privilege, cert
+    # templates, new privileged members/paths. No account name,
+    # no path, ever (template/host columns only, host unused
+    # beyond a distinct count).
+    bh_rows = db.query(_VF.template_id, _VF.host).filter(
+        _VF.source == "bloodhound").all()
+    def _bh_count(*templates):
+        return sum(1 for t, _h in bh_rows if t in templates)
+    bloodhound_rollup = {
+        "findings_total": len(bh_rows),
+        "hosts": len({h for _t, h in bh_rows if h}),
+        "paths_to_da": _bh_count("bloodhound-path-to-da"),
+        "dcsync": _bh_count("bloodhound-dcsync"),
+        "genericall_domain": _bh_count("bloodhound-genericall-domain"),
+        "kerberoastable": _bh_count("bloodhound-kerberoastable"),
+        "asrep_roastable": _bh_count("bloodhound-asrep-roastable"),
+        "unconstrained_delegation": _bh_count(
+            "bloodhound-unconstrained-delegation"),
+        "privileged_sessions": _bh_count(
+            "bloodhound-privileged-session"),
+        "stale_privilege": _bh_count("bloodhound-stale-privilege"),
+        "password_never_expires": _bh_count(
+            "bloodhound-password-never-expires"),
+        "cert_template_abuse": _bh_count(
+            "bloodhound-cert-template-abuse"),
+        "new_privileged_members": _bh_count(
+            "bloodhound-new-privileged-member"),
+        "new_paths_to_da": _bh_count("bloodhound-new-path-to-da"),
+    }
+    # -- Traceroute (1.34.0, brief §10): counts only — runs,
+    # reached, public destinations. No hop IP, no destination name.
+    traceroute_rollup = _traceroute_rollup(db)
+    # -- NetBox write-back (1.35.0): counts only.
+    try:
+        from .netbox_writeback import report_summary as _nb_summary
+        netbox_rollup = _nb_summary(db)
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        netbox_rollup = {"runs": 0, "applied": 0, "partial": 0,
+                         "dry_runs": 0, "unresolved_open": 0,
+                         "object_links": 0, "mapping_rules": 0}
+    # -- RADIUS server (1.37.0): counts only, no names/IPs.
+    try:
+        from .radius_server import report_summary as _radius_summary
+        radius_rollup = _radius_summary(db)
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        radius_rollup = {"enabled": False, "clients": 0, "users": 0}
+    # -- TACACS+ server (1.38.0): counts only.
+    try:
+        from .tacacs_server import report_summary as _tacacs_summary
+        tacacs_rollup = _tacacs_summary(db)
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        tacacs_rollup = {"enabled": False, "clients": 0, "users": 0}
     return {"drift": drift_rollup, "patch": patch_rollup,
             "syslog": syslog_rollup, "flow": flow_rollup,
-            "traffic": traffic_rollup}
+            "traffic": traffic_rollup, "netexec": netexec_rollup,
+            "bloodhound": bloodhound_rollup,
+            "traceroute": traceroute_rollup,
+            "netbox_writeback": netbox_rollup,
+            "radius_server": radius_rollup,
+            "tacacs_server": tacacs_rollup}
 
 
 def _arp_age_text(dt):
@@ -3119,6 +3428,58 @@ def build_report_context(db: Session, report: Report, options: dict) -> dict:
             db, engine, engine_info["target"], results)
         engine_info["finding_hosts"] = _engine_finding_hosts(
             engine, engine_info["target"], results)
+    # Master Scan scope (1.30.11, brief §7.1): resolve the master run
+    # first — a missing run is a loud failure (LookupError), never a
+    # report for another run's data. The run's stages give the exact
+    # finding attribution (engine_run_id / scan_id) and the device
+    # IPs the report covers.
+    master_info = None
+    if report_type == "master":
+        master_run_id = options.get("master_run_id") or getattr(
+            report, "master_run_id", None)
+        if not master_run_id:
+            raise ValueError("master report needs a master_run_id")
+        from ..services.master_scan import (
+            build_master_funnel, resolve_master_run, stages_of)
+        try:
+            master_run = resolve_master_run(db, master_run_id)
+        except LookupError as e:
+            raise ValueError(str(e))
+        master_stages = stages_of(db, master_run)
+        run_ids = [str(s.run_id) for s in master_stages if s.run_id]
+        scan_ids = [str(s.scan_id) for s in master_stages if s.scan_id]
+        device_ips: list[str] = []
+        for s in master_stages:
+            for t in (s.targets or []):
+                if _is_ip(str(t)) and str(t) not in device_ips:
+                    device_ips.append(str(t))
+            detail = dict(s.trigger_detail or {})
+            for key in ("ips", "hosts"):
+                for t in (detail.get(key) or []):
+                    if _is_ip(str(t)) and str(t) not in device_ips:
+                        device_ips.append(str(t))
+        for t in (master_run.expanded_targets or []):
+            if _is_ip(str(t)) and str(t) not in device_ips:
+                device_ips.append(str(t))
+        master_info = {
+            "run_id": str(master_run.id),
+            "run": master_run,
+            "stages": [{
+                "seq": s.seq, "engine": s.engine,
+                "trigger": s.trigger or "plan",
+                "status": s.status,
+                "run_id": str(s.run_id) if s.run_id else None,
+                "scan_id": str(s.scan_id) if s.scan_id else None,
+                "targets": list(s.targets or []),
+                "counts": dict(s.result_counts or {}),
+                "error": s.error,
+                "elapsed_seconds": s.elapsed_seconds,
+            } for s in master_stages],
+            "funnel": build_master_funnel(db, master_run),
+            "engine_run_ids": run_ids,
+            "scan_ids": scan_ids,
+            "device_ips": device_ips,
+        }
     scan = None
     scan_id = options.get("scan_id") or getattr(report, "scan_id", None)
     if scan_id:
@@ -3126,8 +3487,10 @@ def build_report_context(db: Session, report: Report, options: dict) -> dict:
             scan = db.query(Scan).filter(Scan.id == uuid.UUID(str(scan_id))).first()
         except ValueError:
             scan = None
-    rows, scope_note = _rows(db, report, options, scan=scan, engine_info=engine_info)
-    findings = _finding_rows(db, report, options, scan=scan, engine_info=engine_info)
+    rows, scope_note = _rows(db, report, options, scan=scan, engine_info=engine_info,
+                             master_info=master_info)
+    findings = _finding_rows(db, report, options, scan=scan, engine_info=engine_info,
+                             master_info=master_info)
     if engine_info is not None:
         if engine_info["scan"] is not None:
             # Scan-engine: port changes are the history events inside
@@ -3139,13 +3502,27 @@ def build_report_context(db: Session, report: Report, options: dict) -> dict:
             # so there are no port changes to report for them — [] and
             # an honest note, never the whole inventory's history.
             changes = []
-        if engine_info["scan"] is None:
+        if engine_info["engine"] == "traceroute":
+            scope_note += (" This is the forward path from this MosNIC "
+                           "server; replies may return by a different "
+                           "route. A hop that does not reply is not "
+                           "necessarily down, and intermediate hops are "
+                           "path evidence, not inventory devices.")
+        elif engine_info["scan"] is None:
             scope_note += (" Findings are attributed by engine and host: "
                            "the runners store no per-run id on findings, so "
                            "findings from other runs of the same engine "
                            "against the same host are included.")
     else:
         changes = _port_change_rows(db, options, scan=scan if report_type in ("scan", "port-changes") else None)
+    if master_info is not None:
+        # A master report has no single-scan window to compare
+        # against — port changes are the stages' own Port rows,
+        # already in the devices/ports tables. Never show the
+        # whole-network history here.
+        changes = []
+        prev_note = ("No previous-run comparison for master scans — "
+                     "this report lists what this run found.")
     sev_counts = {sev: 0 for sev in SEVERITIES}
     for f in findings:
         if f["severity"] in sev_counts:
@@ -3253,6 +3630,16 @@ def build_report_context(db: Session, report: Report, options: dict) -> dict:
         "changes_since_prev": changes_since_prev,
         "generated_at": datetime.utcnow().isoformat(),
     }
+    # Master Scan reports (1.30.11, brief §7.1): the master context
+    # carries the run, its stages and the funnel. The device/finding
+    # rows above are already scoped to the run's stages (see
+    # master_info); the scope note is replaced by the master one.
+    if report_type == "master" and master_info is not None:
+        ctx["master"] = master_info
+        ctx["scope_note"] = (
+            f"Master scan {master_info['run_id']} "
+            f"({master_info['run'].mode}, {master_info['run'].status}) — "
+            f"{len(master_info['stages'])} stage(s).")
     # ARP reports (1.16.0): the ARP context carries the census /
     # changes / conflicts / sources rows, the header lines and the
     # §7 empty state. The device/finding rows above are unused by
@@ -3388,6 +3775,53 @@ def _engine_result_detail(engine: str, r: dict) -> str:
     never stored (only fingerprints), so there is nothing secret to
     leak here; the fingerprint + default flag is what is shown."""
     extra = r.get("extra") or {}
+    if engine == "traceroute":
+        # 1.34.0 hop row: ttl, responder, ASN/ISP, geo, probe-reply
+        # loss and latency stats from extra — stored facts only.
+        # A silent hop says so; jitter is omitted when unmeasured
+        # (fewer than two samples), never shown as zero.
+        bits: list[str] = []
+        if extra.get("ttl") is not None:
+            bits.append(f"Hop {extra['ttl']}")
+        responder = extra.get("responder_name") or extra.get(
+            "responder_ip") or r.get("value")
+        if responder and responder != "*":
+            bits.append(str(responder))
+        elif extra.get("received") in (0, None):
+            bits.append("No reply")
+        asn = extra.get("asn_org") or extra.get("asn")
+        if asn:
+            if extra.get("asn") and extra.get("asn_org"):
+                _asn = str(extra["asn"])
+                bits.append(f"{_asn if _asn.upper().startswith('AS') else 'AS' + _asn} "
+                            f"{extra['asn_org']}")
+            else:
+                bits.append(str(asn))
+        place = ", ".join(str(extra[k]) for k in
+                          ("city", "country_name", "country_code")
+                          if extra.get(k))
+        if place:
+            bits.append(place)
+        if extra.get("sent") is not None:
+            bits.append(f"{extra.get('received', 0)}/{extra['sent']} replies")
+        if extra.get("loss_pct") is not None:
+            bits.append(f"loss {extra['loss_pct']}%")
+        for label, keys in (
+                ("avg", ("avg_ms", "avg_rtt_ms", "rtt_avg_ms", "avg")),
+                ("best", ("best_ms", "best_rtt_ms", "min_ms", "best")),
+                ("worst", ("worst_ms", "worst_rtt_ms", "max_ms", "worst")),
+                ("last", ("last_ms", "last_rtt_ms", "last")),
+                ("jitter", ("jitter_ms", "jitter"))):
+            value = next((extra[k] for k in keys
+                          if extra.get(k) is not None), None)
+            if value is not None:
+                bits.append(f"{label} {value} ms")
+        if extra.get("is_destination"):
+            bits.append("destination")
+        if extra.get("is_private") or extra.get("scope") in (
+                "private", "cgnat", "local"):
+            bits.append(str(extra.get("scope") or "private"))
+        return "; ".join(bits)
     parts: list[str] = []
     if extra.get("ips"):
         parts.append("IPs: " + ", ".join(str(i) for i in extra["ips"]))
@@ -3928,7 +4362,8 @@ def _pdf(path, ctx):
         story.append(Paragraph("Summary", styles["Heading2"]))
         story.append(Paragraph(
             f"Devices: {len(rows)} | Open ports: {ctx['total_open']} | "
-            f"Vulnerability findings: {len(findings)} | "
+            f"Vulnerability findings: {len(findings)} "
+            f"({sum(1 for f in findings if f.get('full_mode'))} Full-mode) | "
             f"Port changes in scope: {len(ctx['changes'])} "
             f"({ctx['changes_opened']} opened, {ctx['changes_closed']} closed)",
             styles["Normal"]))
@@ -3969,6 +4404,48 @@ def _pdf(path, ctx):
                              Paragraph(str(ctx["sev_counts"][sev]), body),
                              Paragraph(escape(SEV_COLOUR_WORDS[sev]), body)])
         story.append(_table(sev_data, [120, 60, 589], header_bg="#7f1d1d"))
+        story.append(Spacer(1, 4 * mm))
+
+    # -- Master Scan funnel + stages (1.30.11, brief §7.1) --------------
+    # The funnel lines ride in the summary block's flow so the
+    # executive tier (which drops the detail sections) still shows
+    # the funnel — an executive master report is funnel + top risks
+    # + what to do next. The per-stage table is a senior/junior
+    # section ("master_stages").
+    if ctx.get("master") is not None and "summary" in sections:
+        master = ctx["master"]
+        funnel = master.get("funnel") or {}
+        story.append(Paragraph("Master scan funnel", styles["Heading2"]))
+        for line in funnel.get("lines") or []:
+            story.append(Paragraph(f"\u2022 {escape(line)}", styles["Normal"]))
+        totals = funnel.get("totals") or {}
+        story.append(Paragraph(
+            f"Totals: {totals.get('hosts', 0)} hosts, {totals.get('ips', 0)} IPs, "
+            f"{totals.get('ports', 0)} open ports, "
+            f"{totals.get('results', 0)} results.",
+            styles["Normal"]))
+        story.append(Spacer(1, 4 * mm))
+    if ctx.get("master") is not None and "master_stages" in sections:
+        master = ctx["master"]
+        story.append(Paragraph(f"Stages ({len(master.get('stages') or [])})",
+                               styles["Heading2"]))
+        if not master.get("stages"):
+            story.append(Paragraph("No stages in this master run.",
+                                   styles["Normal"]))
+        else:
+            data = [_head(("Seq", "Engine", "Trigger", "Status", "Counts", "Duration"))]
+            for s in master["stages"]:
+                counts = s.get("counts") or {}
+                counts_text = "; ".join(
+                    f"{k} {v}" for k, v in counts.items()) or "—"
+                elapsed = s.get("elapsed_seconds")
+                data.append([Paragraph(str(s.get("seq", "")), body),
+                             Paragraph(escape(str(s.get("engine", ""))), body),
+                             Paragraph(escape(str(s.get("trigger", ""))), body),
+                             Paragraph(escape(str(s.get("status", ""))), body),
+                             Paragraph(escape(counts_text), body),
+                             Paragraph(f"{elapsed:.1f}s" if elapsed is not None else "—", body)])
+            story.append(_table(data, [40, 110, 110, 90, 260, 159]))
         story.append(Spacer(1, 4 * mm))
 
     # -- Report charts after the summary (1.17.16) -------------------------
@@ -5036,7 +5513,9 @@ def _pdf(path, ctx):
     # adds one small top-talkers table, max 5 rows) so the roll-up
     # stays within the executive 1–2 page budget — the budget is a
     # design budget, not enforced in code; these blocks are kept
-    # tight rather than detailed. Counts and plain words only: no
+    # tight rather than detailed (1.5 mm spacers since 1.34.0 —
+    # seven blocks must still fit the executive 2-page budget).
+    # Counts and plain words only: no
     # CVE ids, no version strings, no config text. Flow top talkers
     # carry IPs, like the log_ingest top-external table above.
     if ctx.get("exec_rollup") is not None:
@@ -5060,7 +5539,7 @@ def _pdf(path, ctx):
                     f"Low: {obs.get('low', 0)} | "
                     f"Info: {obs.get('info', 0)}.",
                     styles["Normal"]))
-            story.append(Spacer(1, 4 * mm))
+            story.append(Spacer(1, 1.5 * mm))
         if "patch_summary" in sections:
             pc = rollup["patch"]
             counts = pc["counts"]
@@ -5074,7 +5553,7 @@ def _pdf(path, ctx):
                 f"Could not be judged: {counts.get('unknown', 0)} | "
                 f"Not covered: {counts.get('not-covered', 0)}.",
                 styles["Normal"]))
-            story.append(Spacer(1, 4 * mm))
+            story.append(Spacer(1, 1.5 * mm))
         if "flow_summary" in sections:
             fl = rollup["flow"]
             story.append(Paragraph("Network flows", styles["Heading2"]))
@@ -5096,7 +5575,116 @@ def _pdf(path, ctx):
                                  Paragraph(str(t["records"]), body),
                                  Paragraph(f"{t['bytes']:,}", body)])
                 story.append(_table(data, [400, 169, 200]))
-            story.append(Spacer(1, 4 * mm))
+            story.append(Spacer(1, 1.5 * mm))
+        if "netexec_summary" in sections:
+            nx = rollup.get("netexec") or {}
+            if not nx.get("findings_total"):
+                pass  # omit empty: executive two-page budget
+            else:
+                story.append(Paragraph(
+                    f"<b>Windows / AD (NetExec):</b> "
+                    f"{nx['findings_total']} finding(s) across "
+                    f"{nx.get('hosts', 0)} computer(s). Guest/blank "
+                    f"access: {nx.get('guest_or_blank', 0)} | Weak "
+                    f"passwords: {nx.get('weak_password', 0)} | SMB "
+                    f"signing off: {nx.get('signing_off', 0)} | SMBv1 "
+                    f"on: {nx.get('smbv1', 0)} | Exposed shares: "
+                    f"{nx.get('shares_exposed', 0)} | Admin logins: "
+                    f"{nx.get('admin_access', 0)}.",
+                    styles["Normal"]))
+        if "bloodhound_summary" in sections:
+            bh = rollup.get("bloodhound") or {}
+            if not bh.get("findings_total"):
+                pass  # omit empty: executive two-page budget
+            else:
+                # Counts only — no account names, no paths
+                # (brief §6). Detail lives in the senior report.
+                story.append(Paragraph(
+                    f"<b>Active Directory (BloodHound):</b> "
+                    f"{bh['findings_total']} finding(s). Paths to "
+                    f"Domain Admin: {bh.get('paths_to_da', 0)} | "
+                    f"DCSync rights: {bh.get('dcsync', 0)} | "
+                    f"Full domain control: "
+                    f"{bh.get('genericall_domain', 0)} | "
+                    f"Kerberoastable: {bh.get('kerberoastable', 0)} "
+                    f"| AS-REP roastable: "
+                    f"{bh.get('asrep_roastable', 0)} | Unconstrained "
+                    f"delegation: "
+                    f"{bh.get('unconstrained_delegation', 0)} | "
+                    f"Privileged sessions: "
+                    f"{bh.get('privileged_sessions', 0)} | Stale "
+                    f"privilege: {bh.get('stale_privilege', 0)} | "
+                    f"Certificate template abuse: "
+                    f"{bh.get('cert_template_abuse', 0)}.",
+                    styles["Normal"]))
+        if "traceroute_summary" in sections:
+            # Compact one-paragraph roll-up (no heading/spacer): the
+            # executive tier has a hard two-page budget and this is
+            # the newest of several summary sections.
+            tr = rollup.get("traceroute") or {}
+            if not tr.get("runs_total"):
+                pass  # omit empty section: executive two-page budget
+            else:
+                # Counts only — no hop IPs, no destination names
+                # (brief §10). Detail lives in the engine report.
+                _avg = tr.get("avg_final_latency_ms")
+                story.append(Paragraph(
+                    f"<b>Traceroute (traffic path):</b> "
+                    f"{tr['runs_total']} path check(s): "
+                    f"{tr.get('reached', 0)} reached the destination, "
+                    f"{tr.get('not_reached', 0)} did not. "
+                    f"Public destinations checked: "
+                    f"{tr.get('public_destinations', 0)}. "
+                    f"Silent hops: {tr.get('silent_hops', 0)}."
+                    + (f" Average final-hop latency: {_avg} ms."
+                       if _avg is not None else ""),
+                    styles["Normal"]))
+
+        if "netbox_writeback_summary" in sections:
+            nb = rollup.get("netbox_writeback") or {}
+            if nb.get("runs"):
+                story.append(Paragraph(
+                    f"<b>NetBox write-back:</b> {nb.get('runs', 0)} run(s): "
+                    f"{nb.get('applied', 0)} applied, "
+                    f"{nb.get('partial', 0)} partial, "
+                    f"{nb.get('dry_runs', 0)} dry-run(s). "
+                    f"Unresolved items: {nb.get('unresolved_open', 0)}. "
+                    f"Stored NetBox links: {nb.get('object_links', 0)}. "
+                    f"Write-back object types: "
+                    f"{', '.join(nb.get('effective_object_types') or []) or 'none'}. "
+                    f"Scan-IP scope presets: {nb.get('scope_presets', 0)}; "
+                    f"scoped runs: {nb.get('scoped_runs', 0)}; "
+                    f"runs with a site chosen on the Write-back page: "
+                    f"{nb.get('site_selected_runs', 0)}; "
+                    f"runs with slugs chosen on the page: "
+                    f"{nb.get('slug_selected_runs', 0)}; "
+                    f"scheduled runs: {nb.get('scheduled_runs', 0)} "
+                    f"(schedule {'on' if nb.get('schedule_enabled') else 'off'}, "
+                    f"{'auto-apply on' if nb.get('schedule_auto_apply') else 'dry-run only'}).",
+                    styles["Normal"]))
+        if "radius_server_summary" in sections:
+            rs = rollup.get("radius_server") or {}
+            story.append(Paragraph(
+                f"<b>RADIUS server:</b> "
+                f"{'enabled' if rs.get('enabled') else 'off'}; "
+                f"{rs.get('clients', 0)} NAS client(s), "
+                f"{rs.get('users', 0)} network user(s), "
+                f"{rs.get('policies', 0)} policy(ies), "
+                f"{rs.get('active_sessions', 0)} active session(s), "
+                f"{rs.get('certificates_expiring_30d', 0)} "
+                f"certificate(s) expiring within 30 days.",
+                styles["Normal"]))
+        if "tacacs_server_summary" in sections:
+            ts = rollup.get("tacacs_server") or {}
+            story.append(Paragraph(
+                f"<b>TACACS+ server:</b> "
+                f"{'enabled' if ts.get('enabled') else 'off'}; "
+                f"{ts.get('clients', 0)} device client(s), "
+                f"{ts.get('users', 0)} device-admin user(s), "
+                f"{ts.get('command_policies', 0)} command policy(ies), "
+                f"{ts.get('recent_auth_failures_24h', 0)} auth "
+                f"failure(s) in 24h.",
+                styles["Normal"]))
 
     # -- Patch detail sections (1.28.0, brief §9) ------------------------
     # Senior/junior only: the executive tier never resolves these
@@ -5321,7 +5909,7 @@ def _csv(path, ctx):
             w.writerow([header_note])
             if extended:
                 fw = csv.DictWriter(f, fieldnames=[
-                    "template_id", "name", "severity", "source", "host", "port",
+                    "template_id", "name", "severity", "source", "full_mode", "host", "port",
                     "protocol", "matched_at", "reference", "description",
                     "plain_summary", "cvss_score", "cvss_severity", "cve_ids",
                     "nvd_link", "affected_software", "remediation",
@@ -5329,22 +5917,27 @@ def _csv(path, ctx):
                 fw.writeheader()
                 for fnd in ctx["findings"]:
                     row = {k: fnd.get(k, "") for k in
-                           ("template_id", "name", "severity", "source", "host", "port",
+                           ("template_id", "name", "severity", "source", "full_mode", "host", "port",
                             "protocol", "matched_at", "reference", "description",
                             "plain_summary", "cvss_score", "cvss_severity",
                             "affected_software", "remediation", "remediation_source")}
+                    row["full_mode"] = str(bool(fnd.get("full_mode"))).lower()
                     row["cve_ids"] = "; ".join(fnd.get("cve_ids") or [])
                     row["nvd_link"] = fnd.get("nvd_link") or ""
                     fw.writerow(row)
                 return
-            fw = csv.DictWriter(f, fieldnames=["template_id", "name", "severity", "source",
+            stage_fields = ("stage",) if ctx.get("master") else ()
+            fw = csv.DictWriter(f, fieldnames=["template_id", "name", "severity", "source", "full_mode",
                                                "host", "port", "protocol", "matched_at",
-                                               "reference", "description", "plain_summary"])
+                                               "reference", "description", "plain_summary"]
+                                + list(stage_fields))
             fw.writeheader()
-            fw.writerows([{k: fnd.get(k, "") for k in
-                           ("template_id", "name", "severity", "source", "host", "port",
+            fw.writerows([{**{k: fnd.get(k, "") for k in
+                           ("template_id", "name", "severity", "source", "full_mode", "host", "port",
                             "protocol", "matched_at", "reference", "description",
-                            "plain_summary")} for fnd in ctx["findings"]])
+                            "plain_summary") + stage_fields},
+                           "full_mode": str(bool(fnd.get("full_mode"))).lower()}
+                          for fnd in ctx["findings"]])
 
         def _changes_block():
             w.writerow(["Port changes"])
@@ -5511,6 +6104,87 @@ def _csv(path, ctx):
                         fw.writerow({"src_ip": t["src_ip"],
                                      "records": t["records"],
                                      "bytes": t["bytes"]})
+                    w.writerow([])
+                if "netexec_summary" in sections:
+                    nx = rollup.get("netexec") or {}
+                    w.writerow(["Windows / AD (NetExec)"])
+                    for _k in ("findings_total", "hosts", "guest_or_blank",
+                               "weak_password", "signing_off", "smbv1",
+                               "shares_exposed", "admin_access"):
+                        w.writerow([f"netexec_{_k}", nx.get(_k, 0)])
+                    w.writerow([])
+                if "bloodhound_summary" in sections:
+                    bh = rollup.get("bloodhound") or {}
+                    w.writerow(["Active Directory (BloodHound)"])
+                    for _k in ("findings_total", "hosts", "paths_to_da",
+                               "dcsync", "genericall_domain",
+                               "kerberoastable", "asrep_roastable",
+                               "unconstrained_delegation",
+                               "privileged_sessions", "stale_privilege",
+                               "password_never_expires",
+                               "cert_template_abuse",
+                               "new_privileged_members",
+                               "new_paths_to_da"):
+                        w.writerow([f"bloodhound_{_k}", bh.get(_k, 0)])
+                    w.writerow([])
+                if "traceroute_summary" in sections:
+                    tr = rollup.get("traceroute") or {}
+                    w.writerow(["Traceroute (traffic path)"])
+                    for _k in ("runs_total", "completed", "reached",
+                               "not_reached", "public_destinations",
+                               "silent_hops"):
+                        w.writerow([f"traceroute_{_k}", tr.get(_k, 0)])
+                    w.writerow(["traceroute_avg_final_latency_ms",
+                                tr.get("avg_final_latency_ms")
+                                if tr.get("avg_final_latency_ms")
+                                is not None else ""])
+                    w.writerow([])
+                if "netbox_writeback_summary" in sections:
+                    nb = rollup.get("netbox_writeback") or {}
+                    w.writerow(["NetBox write-back"])
+                    for _k in ("runs", "applied", "partial", "dry_runs",
+                               "unresolved_open", "object_links",
+                               "mapping_rules"):
+                        w.writerow([f"netbox_writeback_{_k}", nb.get(_k, 0)])
+                    w.writerow(["netbox_writeback_object_types",
+                                ",".join(nb.get("object_types") or [])])
+                    w.writerow(["netbox_writeback_effective_object_types",
+                                ",".join(nb.get("effective_object_types")
+                                         or [])])
+                    w.writerow(["netbox_writeback_scope_presets",
+                                nb.get("scope_presets", 0)])
+                    w.writerow(["netbox_writeback_scoped_runs",
+                                nb.get("scoped_runs", 0)])
+                    w.writerow(["netbox_writeback_site_selected_runs",
+                                nb.get("site_selected_runs", 0)])
+                    w.writerow(["netbox_writeback_slug_selected_runs",
+                                nb.get("slug_selected_runs", 0)])
+                    w.writerow(["netbox_writeback_scheduled_runs",
+                                nb.get("scheduled_runs", 0)])
+                    w.writerow(["netbox_writeback_schedule_enabled",
+                                bool(nb.get("schedule_enabled"))])
+                    w.writerow(["netbox_writeback_schedule_auto_apply",
+                                bool(nb.get("schedule_auto_apply"))])
+                    w.writerow([])
+                if "radius_server_summary" in sections:
+                    rs = rollup.get("radius_server") or {}
+                    w.writerow(["RADIUS server"])
+                    for _k in ("enabled", "clients", "users", "groups",
+                               "policies", "certificates",
+                               "active_sessions", "sessions",
+                               "recent_accepts", "recent_rejects",
+                               "certificates_expiring_30d",
+                               "certificates_expired"):
+                        w.writerow([f"radius_server_{_k}", rs.get(_k, 0)])
+                    w.writerow([])
+                if "tacacs_server_summary" in sections:
+                    ts = rollup.get("tacacs_server") or {}
+                    w.writerow(["TACACS+ server"])
+                    for _k in ("enabled", "clients", "enabled_clients",
+                               "users", "enabled_users", "groups",
+                               "command_policies", "av_profiles",
+                               "events", "recent_auth_failures_24h"):
+                        w.writerow([f"tacacs_server_{_k}", ts.get(_k, 0)])
                     w.writerow([])
                 # 1.30.5 NetFlow: the executive one-liner's values.
                 _tr = rollup.get("traffic") or {}
@@ -6155,6 +6829,40 @@ def _csv(path, ctx):
                 for i, rec in enumerate(ctx["recommendations"], 1):
                     w.writerow([i, rec])
             return
+
+        # Master Scan (1.30.11, brief §7.1): the funnel + per-stage
+        # table open the CSV; the shared blocks below (devices /
+        # ports / services / findings-with-stage-column /
+        # recommendations) follow, so the counts re-derive from the
+        # same rows the PDF renders.
+        if report_type == "master" and ctx.get("master") is not None:
+            master = ctx["master"]
+            funnel = master.get("funnel") or {}
+            if "master_funnel" in sections:
+                w.writerow(["Master scan funnel"])
+                for line in funnel.get("lines") or []:
+                    w.writerow([line])
+                totals = funnel.get("totals") or {}
+                w.writerow(["totals", f"hosts {totals.get('hosts', 0)}",
+                            f"ips {totals.get('ips', 0)}",
+                            f"ports {totals.get('ports', 0)}",
+                            f"results {totals.get('results', 0)}"])
+                w.writerow([])
+            if "master_stages" in sections:
+                w.writerow(["Stages"])
+                sw = csv.DictWriter(f, fieldnames=["seq", "engine", "trigger",
+                                                   "status", "counts",
+                                                   "elapsed_seconds"])
+                sw.writeheader()
+                for s in master.get("stages") or []:
+                    counts = s.get("counts") or {}
+                    sw.writerow({
+                        "seq": s.get("seq", ""), "engine": s.get("engine", ""),
+                        "trigger": s.get("trigger", ""),
+                        "status": s.get("status", ""),
+                        "counts": "; ".join(f"{k} {v}" for k, v in counts.items()),
+                        "elapsed_seconds": s.get("elapsed_seconds") or ""})
+                w.writerow([])
 
         # inventory / scan (default): devices, then ports/services when
         # requested, then findings when any exist.

@@ -165,7 +165,7 @@ ENGINE_SPECS: dict[str, dict] = {
         "binary": "opnsense-api",
         "run_table": "firewall_runs", "result_table": "firewall_results",
         "group": "Discovery — Firewall",
-        "note": "Fingerprints OPNsense firewalls and pulls rules/NAT/objects/VPN read-only via API, then SNMP, then SSH. Read-only in v1 — MosNIC never pushes, edits, deletes or reorders a rule. Rule/NAT/VPN detail is senior/manager/superadmin only.",
+        "note": "Fingerprints the picked vendor (OPNsense, Palo Alto, FortiOS, ASA, FTD, SRX, Check Point, Sophos, SonicWall, WatchGuard, Meraki MX, pfSense) and pulls rules/NAT/objects/VPN read-only via API, then SNMP, then SSH. Read-only always — MosNIC never pushes, edits, deletes or reorders a rule. Rule/NAT/VPN detail is senior/manager/superadmin only.",
     },
     "correlation": {
         "label": "Correlation Engine", "version": "1.27.0",
@@ -235,6 +235,44 @@ ENGINE_SPECS: dict[str, dict] = {
         "binary": "rsyslog",
         "group": "Logs — Syslog ingest",
         "note": "Collects syslog from your own devices (OPNsense, Suricata, Unbound, AegisFW or anything that speaks syslog) into per-minute rollups — raw lines are never kept past 24 hours. Owned networks decide what counts as yours.",
+    },
+    # 1.32.0 NetExec (netexec-brief.md): Windows / AD auditor.
+    # Table engine, host_list targets, tiers check/prove/full gated
+    # by pentest.netexec.* keys in the factory. Off by default;
+    # credentials are transient / vault-only, never on the run row.
+    "netexec": {
+        "label": "NetExec", "version": "1.5.1",
+        "kind": "table", "target_kind": "host_list",
+        "target_label": "Computers (IPs, hostnames or CIDR, comma/space separated)",
+        "binary": "nxc",
+        "run_table": "netexec_runs", "result_table": "netexec_results",
+        "group": "Windows / AD — NetExec",
+        "note": "Windows / Active Directory auditor: fingerprints SMB and related services, lists what a login can see, and (Full tier only) checks for weak passwords. Own network only. Prove/Full try logins and are logged on the target; Full spraying can lock accounts. Credentials are never stored on a run, in a report or in an export.",
+    },
+    # 1.33.0 BloodHound CE (bloodhound-brief.md): Active Directory
+    # attack-path map. Table engine, domain targets from the
+    # bloodhound_domains table only, Passive/read-only (it reads the
+    # directory; it never writes to AD, tries a login against a
+    # service, or dumps credentials). Off by default; scope +
+    # sensitivity keys gate collects/questions in the factory.
+    "bloodhound": {
+        "label": "BloodHound CE", "version": "9.10.1",
+        "kind": "table", "target_kind": "bloodhound_domain",
+        "target_label": "Domain (from the BloodHound domains table)",
+        "binary": "bloodhound-ce-python",
+        "run_table": "bloodhound_runs", "result_table": "bloodhound_results",
+        "group": "Passive Discovery — BloodHound",
+        "note": "Passive/read-only Active Directory map: collects who can do what to whom in your own domain (bloodhound-ce-python 1.9.1), ingests into BloodHound CE 9.10.1 + Neo4j on the internal network only, and answers plain-language questions. The graph is a complete map of who can become Domain Admin — executive reports carry counts only, never names or paths. Use a read-only domain account, never a Domain Admin credential.",
+    },
+    # 1.34.0 Traceroute: native bounded probes in scanner; sends packets.
+    "traceroute": {
+        "label": "Traceroute", "version": "native-1.34.0",
+        "kind": "table", "target_kind": "traceroute_destination",
+        "target_label": "Destination (one hostname, IP or http(s) URL)",
+        "binary": "native",
+        "run_table": "traceroute_runs", "result_table": "traceroute_hops",
+        "group": "Passive Discovery — Traceroute",
+        "note": "Shows the hop-by-hop path to one destination and measures reply latency, jitter and probe-reply loss. It sends probe packets (ICMP, UDP, TCP, HTTP/HTTPS port presets or DNS); public destinations need the public setting, permission and confirmation. Silent hops are shown honestly as no reply.",
     },
     # 1.29.0: config drift — the nightly config-collection service.
     # kind "ingest" is deliberately neither "scan" nor "table": it
@@ -441,6 +479,9 @@ ENGINE_SETTINGS: dict[str, dict[str, str]] = {
     "firewall": {
         "firewall_enabled": "false",
         "firewall_vendor": "opnsense",
+        # 1.31.0: per-device vendor pick (Mo picks per box), JSON
+        # map of device id or IP -> vendor slug. No migration.
+        "firewall_vendor_by_device": "{}",
         "firewall_collection": "api,snmp,ssh",
         "firewall_unused_days": "30",
         "firewall_poll_minutes": "60",
@@ -486,6 +527,46 @@ ENGINE_SETTINGS: dict[str, dict[str, str]] = {
         # 0 = no timeout (the 1.10.1 rule).
         "subfinder_timeout_seconds": "0",
     },
+    # 1.32.0 NetExec (brief §2.9/§3.5): off by default, check tier
+    # default, spray limits are defaults (not caps — user-settable
+    # in Advanced with the lockout warning), 0 timeout = no timeout.
+    "netexec": {
+        "netexec_enabled": "false",
+        "netexec_default_tier": "check",
+        "netexec_default_threads": "0",
+        "netexec_timeout_seconds": "0",
+        "netexec_spray_gfail_limit": "3",
+        "netexec_spray_ufail_limit": "3",
+        "netexec_spray_fail_limit": "10",
+        "netexec_spray_jitter_seconds": "0",
+        "netexec_wordlist": "default",
+    },
+    # 1.33.0 BloodHound CE (brief §2.9): off by default, dc_only
+    # default scope, schedule off, Neo4j heap 512m (mirrored into
+    # compose via BLOODHOUND_NEO4J_HEAP — changing it needs a
+    # container recreate), 0 timeout = no timeout, throttle 0 =
+    # collector default (bloodhound-ce-python has no throttle flag;
+    # the value is validated and recorded, never invented as a flag).
+    "bloodhound": {
+        "bloodhound_enabled": "false",
+        "bloodhound_default_scope": "dc_only",
+        "bloodhound_schedule": "off",
+        "bloodhound_neo4j_heap": "512m",
+        "bloodhound_timeout_seconds": "0",
+        "bloodhound_collect_throttle_ms": "0",
+    },
+    "traceroute": {
+        "traceroute_enabled": "false",
+        "traceroute_public_enabled": "false",
+        "traceroute_default_probe_type": "https",
+        "traceroute_default_max_hops": "30",
+        "traceroute_default_probes_per_hop": "10",
+        "traceroute_default_timeout_seconds": "2",
+        "traceroute_default_interval_ms": "50",
+        "traceroute_default_packet_size": "64",
+        "traceroute_paris_mode": "true",
+        "traceroute_reverse_dns": "true",
+    },
     # 1.29.0 Config drift (brief §8.3, Rev. 4 point 4): the kill-switch
     # defaults ON (unlike every other engine — the brief decides it),
     # nightly at 03:30, retention 90 days flat (Mo's Q7 answer).
@@ -502,6 +583,86 @@ ENGINE_SETTINGS: dict[str, dict[str, str]] = {
         "config_drift_retention_days": "90",
     },
 }
+
+# 1.30.11 Master Scan (brief §8.2): the master-scan settings. NOT an
+# ENGINE_SETTINGS entry — Master Scan is not an engine slug (it has
+# no run/result tables of its own), so it must not appear in the
+# engine lists; settings.py merges this dict into DEFAULT_SETTINGS
+# beside ENGINE_SETTINGS instead. Handoff defaults are the §4 table
+# defaults (R15/R16 ON, R17–R20 OFF/not wired, R7/R11 OFF).
+MASTER_SCAN_SETTINGS: dict[str, str] = {
+    "masterscan_enabled": "false",
+    "masterscan_default_mode": "smart",
+    "masterscan_default_fast_scanner": "masscan",
+    "masterscan_max_parallel_stages": "3",
+    # Wall-clock safety bound in hours (brief §8.2 — labelled as
+    # such, same language as the ZMap hard timeout).
+    "masterscan_timeout_hours": "12",
+    "masterscan_handoff_r1": "true",
+    "masterscan_handoff_r2": "true",
+    "masterscan_handoff_r3": "true",
+    "masterscan_handoff_r4": "true",
+    "masterscan_handoff_r5": "true",
+    "masterscan_handoff_r6": "true",
+    "masterscan_handoff_r7": "false",
+    "masterscan_handoff_r8": "true",
+    "masterscan_handoff_r9": "true",
+    "masterscan_handoff_r10": "true",
+    "masterscan_handoff_r11": "false",
+    "masterscan_handoff_r12": "true",
+    "masterscan_handoff_r13": "true",
+    "masterscan_handoff_r14": "true",
+    "masterscan_handoff_r15": "true",
+    "masterscan_handoff_r16": "true",
+    # R17/R18 are OFF and NOT WIRED (Prowler needs a cloud
+    # credential that does not exist; Wifite is not built).
+    # R19 (NetExec, 1.32.0) and R20 (BloodHound, 1.33.0) ARE wired
+    # but OFF by default: R19 check tier only, preset P1, never a
+    # credential; R20 dc_only only, no credential in the plan (the
+    # domain's saved credential set is resolved at stage creation,
+    # and the stage is skipped with a note when none exists).
+    "masterscan_handoff_r17": "false",
+    "masterscan_handoff_r18": "false",
+    "masterscan_handoff_r19": "false",
+    "masterscan_handoff_r20": "false",
+}
+
+# The §4 handoff rule ids, in evaluation order.
+MASTER_SCAN_RULES = [f"R{i}" for i in range(1, 21)]
+
+# Rules that are not wired in v1 (brief §4 R17–R20): enabling one in
+# a plan is refused at validation, and the poller never fires them.
+MASTER_SCAN_UNWIRED_RULES = frozenset({"R17", "R18"})
+
+# Engines a master scan may stage (brief §3/§4): the table + scan
+# engines that fit the on-demand stage model, plus Nmap (which is
+# not in ENGINE_SPECS — it lives in the scan machinery). Prowler
+# (R17, cloud — not a host/domain chain) and the Deep Discovery
+# continuous collectors (neighbours, wmi, sweep, zeroconf, banner,
+# flow, correlation, firewall, config_drift, syslog_ingest) are NOT
+# stage engines in v1.
+MASTER_SCAN_ENGINES = ("harvester", "amass", "subfinder", "massdns",
+                       "masscan", "zmap", "nmap", "whatweb", "nikto",
+                       "gobuster", "ffuf", "snmp", "netexec",
+                       "bloodhound")
+
+# Canonical chain order (§4.1) — the default stage order in
+# sequential/smart mode, filtered to the picked engines.
+MASTER_SCAN_CHAIN_ORDER = ("harvester", "amass", "subfinder", "massdns",
+                           "masscan", "zmap", "nmap", "whatweb", "nikto",
+                           "gobuster", "ffuf", "snmp", "netexec",
+                           "bloodhound")
+
+# Default handoff toggles (§4 table), mirroring MASTER_SCAN_SETTINGS.
+MASTER_SCAN_HANDOFF_DEFAULTS: dict[str, bool] = {
+    f"R{i}": MASTER_SCAN_SETTINGS[f"masterscan_handoff_r{i}"] == "true"
+    for i in range(1, 21)
+}
+
+# Web ports that make R4 fire (brief §4 R4).
+MASTER_SCAN_WEB_PORTS = frozenset({80, 443, 8000, 8080, 8443, 8888, 9000})
+MASTER_SCAN_WEB_SERVICES = frozenset(
+    {"http", "https", "http-proxy", "http-alt", "https-alt"})
 
 
 def engine_enabled_setting(slug: str) -> str:

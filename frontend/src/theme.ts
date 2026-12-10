@@ -83,6 +83,8 @@ export const ICON_SETS: { id: IconSetId; label: string; desc: string }[] = [
 ]
 
 export const THEME_STORAGE_KEY = 'mosnic.theme'
+export const LEGACY_THEME_STORAGE_KEY = 'mosnic_theme'
+export const THEME_CHANGE_EVENT = 'mosnic-theme-change'
 export const ICON_SET_STORAGE_KEY = 'mosnic.topology_icon_set'
 
 export function normaliseTheme(value: unknown): ThemeId {
@@ -95,10 +97,47 @@ export function normaliseIconSet(value: unknown): IconSetId {
 
 export function storedTheme(): ThemeId {
   try {
-    return normaliseTheme(localStorage.getItem(THEME_STORAGE_KEY))
+    const stored = localStorage.getItem(THEME_STORAGE_KEY)
+    if (stored) return normaliseTheme(stored)
+    // 1.35.2 migration: the old header toggle stored only
+    // light/dark under mosnic_theme and could disagree with the
+    // named per-user theme. Preserve that choice once, as the
+    // corresponding named theme; thereafter mosnic.theme (synced
+    // with /my-settings) is the single source of truth.
+    const legacy = localStorage.getItem(LEGACY_THEME_STORAGE_KEY)
+    if (legacy === 'dark') return 'midnight-teal'
+    if (legacy === 'light') return 'daylight'
+    return 'mosnic-current'
   } catch {
     return 'mosnic-current'
   }
+}
+
+export function currentTheme(): ThemeId {
+  return normaliseTheme(document.documentElement.dataset.theme || storedTheme())
+}
+
+export function isDarkTheme(themeId: ThemeId): boolean {
+  return THEMES[normaliseTheme(themeId)].tokens.dark
+}
+
+/** Header light/dark toggle mapping. It switches named themes
+ *  (never a separate dark-class state), so the picker, storage
+ *  and every page stay in agreement. */
+export function toggledTheme(themeId: ThemeId): ThemeId {
+  return isDarkTheme(themeId) ? 'daylight' : 'midnight-teal'
+}
+
+export function toggleTheme(): ThemeId {
+  const next = toggledTheme(currentTheme())
+  applyTheme(next)
+  return next
+}
+
+export function subscribeTheme(listener: (theme: ThemeId) => void): () => void {
+  const handler = (event: Event) => listener(normaliseTheme((event as CustomEvent<ThemeId>).detail))
+  window.addEventListener(THEME_CHANGE_EVENT, handler)
+  return () => window.removeEventListener(THEME_CHANGE_EVENT, handler)
 }
 
 export function storedIconSet(): IconSetId {
@@ -132,9 +171,13 @@ export function applyTheme(themeId: ThemeId): void {
   style.setProperty('--mosnic-shadow', tokens.shadow)
   try {
     localStorage.setItem(THEME_STORAGE_KEY, id)
+    // Keep the legacy key as a derived mirror only; nothing reads
+    // it once a named theme exists.
+    localStorage.setItem(LEGACY_THEME_STORAGE_KEY, tokens.dark ? 'dark' : 'light')
   } catch {
     // Storage unavailable: the theme still applies for the session.
   }
+  window.dispatchEvent(new CustomEvent<ThemeId>(THEME_CHANGE_EVENT, { detail: id }))
 }
 
 export function applyIconSet(setId: IconSetId): void {

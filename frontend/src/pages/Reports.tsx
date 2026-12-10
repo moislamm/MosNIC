@@ -163,6 +163,12 @@ const ENGINES = [
   { value: 'ffuf', label: 'ffuf' },
   { value: 'snmp', label: 'SNMP' },
   { value: 'zmap', label: 'ZMap' },
+  // 1.32.0 NetExec: table engine, engine-scoped reports (brief §6).
+  { value: 'netexec', label: 'NetExec' },
+  // 1.33.0 BloodHound: table engine, engine-scoped reports (brief §6).
+  { value: 'bloodhound', label: 'BloodHound' },
+  // 1.34.0 Traceroute: table engine, engine-scoped reports.
+  { value: 'traceroute', label: 'Traceroute' },
 ] as const
 
 const SCAN_ENGINES = ['masscan', 'zmap']
@@ -217,6 +223,9 @@ const SECTIONS_BY_TYPE: Record<ReportType, string[]> = {
   // the section keys; 'config_drift_devices' is in the backend
   // ALL_SECTIONS, so the requested list survives _resolve_sections.
   config_drift: ['summary', 'config_drift_devices', 'recommendations'],
+  // 1.30.11 Master Scan (backend _TYPE_SECTIONS): funnel, stages,
+  // then the shared scoped tables + recommendations.
+  master: ['summary', 'master_funnel', 'master_stages', 'devices', 'ports', 'services', 'vulnerabilities', 'recommendations'],
 }
 
 const SCOPES = [
@@ -499,7 +508,7 @@ export default function Reports() {
   const load = useCallback(
     (quiet = false) => {
       if (!quiet) setLoading(true)
-      api
+      return api
         .get(`/reports${buildQuery({ search: listSearch.trim() || undefined, owner: ownerFilter || undefined, archived: tab === 'archived' ? true : undefined })}`)
         .then((d) => setReports(asArray<ReportItem>(d)))
         .catch((e) => setError(getErrorMessage(e)))
@@ -782,14 +791,19 @@ export default function Reports() {
     }
     setPolling(true)
     pollCountRef.current = 0
+    let inFlight = false
     const id = window.setInterval(() => {
+      // 1.35.3 guards: hidden tabs don't burn the 24-tick budget,
+      // and a slow list fetch never stacks.
+      if (document.hidden || inFlight) return
       pollCountRef.current += 1
       if (pollCountRef.current >= 24) {
         window.clearInterval(id)
         setPolling(false)
         return
       }
-      load(true)
+      inFlight = true
+      void Promise.resolve(load(true)).finally(() => { inFlight = false })
     }, 5000)
     return () => {
       window.clearInterval(id)

@@ -77,9 +77,11 @@ exist yet (parallel SSH-collector agent's table — read defensively).
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -578,22 +580,52 @@ def alerts_path() -> str:
     return os.path.join(settings.REPORTS_DIR, PATCH_ALERTS_FILENAME)
 
 
+# 1.35.1: mtime-keyed in-process cache. compute_patch_states()
+# evaluates every device, and each evaluation (plus each signal's
+# ensure_* call) used to re-read/re-parse patch_cache.json — the
+# inventory page paid that parse once per device per request.
+_PATCH_CACHE_LOCK = threading.Lock()
+_PATCH_CACHE: dict | None = None  # {path, mtime_ns, size, data}
+
+
 def load_patch_cache() -> dict:
+    global _PATCH_CACHE
+    path = cache_path()
     try:
-        with open(cache_path()) as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:
+        st = os.stat(path)
+    except OSError:
         return {}
+    with _PATCH_CACHE_LOCK:
+        cached = _PATCH_CACHE
+        if (cached is not None and cached["path"] == path
+                and cached["mtime_ns"] == st.st_mtime_ns
+                and cached["size"] == st.st_size):
+            return cached["data"]
+        try:
+            with open(path) as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            return {}
+        _PATCH_CACHE = {"path": path, "mtime_ns": st.st_mtime_ns,
+                        "size": st.st_size, "data": data}
+        return data
 
 
 def save_patch_cache(cache: dict) -> None:
+    global _PATCH_CACHE
     try:
         os.makedirs(settings.REPORTS_DIR, exist_ok=True)
-        tmp = cache_path() + f".tmp-{os.getpid()}"
+        tmp = cache_path() + f".tmp-{os.getpid()}-{threading.get_ident()}"
         with open(tmp, "w") as f:
             json.dump(cache, f)
         os.replace(tmp, cache_path())
+        st = os.stat(cache_path())
+        with _PATCH_CACHE_LOCK:
+            _PATCH_CACHE = {"path": cache_path(),
+                            "mtime_ns": st.st_mtime_ns,
+                            "size": st.st_size, "data": cache}
     except Exception:
         pass  # cache write failure must never fail a request
 
@@ -1199,27 +1231,38 @@ def gather_device_signals(db, device, ports=None) -> list[dict]:
     return signals
 
 
-def _latest_engine_runs(db, slug: str) -> dict:
+def _latest_engine_runs(db, slug: str, hosts=None) -> dict:
     """{target_host: run} for the latest COMPLETED run per target of
-    one table engine, plus {run_id: run}. Runs are few (tens), so
-    this is two small queries per engine for the whole estate."""
+    one table engine, plus {run_id: run}. 1.35.3: column-only, and
+    when `hosts` is given (a page of devices) single-host runs for
+    other hosts are dropped before their result rows are read —
+    a device list page no longer pays for the whole estate's
+    WMI/SSH/WhatWeb signals. Range/list targets (CIDR, commas)
+    are kept: they cannot be proven out of scope from the target
+    string alone, and their rows still match by extra.host."""
+    from types import SimpleNamespace
     try:
         from ..models import engine_run_model
         run_model = engine_run_model(slug)
     except Exception:
         return {}, {}
     try:
-        runs = (db.query(run_model)
+        rows = (db.query(run_model.id, run_model.target)
                 .filter(run_model.status == "completed")
                 .order_by(run_model.created_at.desc()).all())
     except Exception:
         return {}, {}
     by_target: dict[str, object] = {}
     by_id: dict[str, object] = {}
-    for run in runs:
-        by_id[str(run.id)] = run
-        host = _host_of_url(run.target) or str(run.target or "").strip()
+    for run_id, target in rows:
+        host = _host_of_url(target) or str(target or "").strip()
         host = host.split(":")[0].split("/")[0]
+        if hosts is not None and host and host not in hosts:
+            raw = str(target or "")
+            if "/" not in raw and "," not in raw and "-" not in host:
+                continue
+        run = SimpleNamespace(id=run_id, target=target)
+        by_id[str(run_id)] = run
         if host and host not in by_target:
             by_target[host] = run
     return by_target, by_id
@@ -1258,13 +1301,16 @@ def gather_engine_signals(db, devices: list) -> dict[str, list[dict]]:
     # --- WMI: kind "os" (Caption/BuildNumber) + "software" --------
     try:
         from ..models import engine_result_model
-        wmi_runs, wmi_by_id = _latest_engine_runs(db, "wmi")
+        wmi_runs, wmi_by_id = _latest_engine_runs(db, "wmi", hosts=set(by_ip))
         if wmi_runs:
             result_model = engine_result_model("wmi")
-            rows = (db.query(result_model)
+            from types import SimpleNamespace as _NS
+            rows = [_NS(run_id=r[0], kind=r[1], extra=r[2], value=r[3])
+                    for r in db.query(result_model.run_id, result_model.kind,
+                                      result_model.extra, result_model.value)
                     .filter(result_model.run_id.in_(
                         [r.id for r in wmi_runs.values()]),
-                        result_model.kind.in_(("os", "software"))).all())
+                        result_model.kind.in_(("os", "software"))).all()]
             for row in rows:
                 extra = row.extra or {}
                 run = wmi_by_id.get(str(row.run_id))
@@ -1333,14 +1379,19 @@ def gather_engine_signals(db, devices: list) -> dict[str, list[dict]]:
         from sqlalchemy import inspect as _sa_inspect
         if _sa_inspect(db.bind).has_table("ssh_results"):
             from ..models import engine_result_model
-            ssh_runs, ssh_by_id = _latest_engine_runs(db, "ssh")
+            ssh_runs, ssh_by_id = _latest_engine_runs(db, "ssh", hosts=set(by_ip))
             if ssh_runs:
                 result_model = engine_result_model("ssh")
-                rows = (db.query(result_model)
+                from types import SimpleNamespace as _NS
+                rows = [_NS(run_id=r[0], kind=r[1], extra=r[2], value=r[3])
+                        for r in db.query(result_model.run_id,
+                                          result_model.kind,
+                                          result_model.extra,
+                                          result_model.value)
                         .filter(result_model.run_id.in_(
                             [r.id for r in ssh_runs.values()]),
                             result_model.kind.in_(
-                                ("package", "packages", "os"))).all())
+                                ("package", "packages", "os"))).all()]
                 # Pass 1: per-host OS facts from the "os" rows.
                 host_os: dict[str, dict] = {}
                 for row in rows:
@@ -1446,13 +1497,16 @@ def gather_engine_signals(db, devices: list) -> dict[str, list[dict]]:
     # --- WhatWeb: kind "technology", plugin version[] --------------
     try:
         from ..models import engine_result_model
-        ww_runs, ww_by_id = _latest_engine_runs(db, "whatweb")
+        ww_runs, ww_by_id = _latest_engine_runs(db, "whatweb", hosts=set(by_ip))
         if ww_runs:
             result_model = engine_result_model("whatweb")
-            rows = (db.query(result_model)
+            from types import SimpleNamespace as _NS
+            rows = [_NS(run_id=r[0], kind=r[1], extra=r[2], value=r[3])
+                    for r in db.query(result_model.run_id, result_model.kind,
+                                      result_model.extra, result_model.value)
                     .filter(result_model.run_id.in_(
                         [r.id for r in ww_runs.values()]),
-                        result_model.kind == "technology").all())
+                        result_model.kind == "technology").all()]
             for row in rows:
                 extra = row.extra or {}
                 run = ww_by_id.get(str(row.run_id))
@@ -1807,25 +1861,48 @@ def compute_device_patch_state(db, device, *, allow_fetch: bool = True,
                                fetcher=None, osv_fetcher=None,
                                include_findings_link: bool = False,
                                engine_signals: list[dict] | None = None,
-                               ports=None) -> dict:
+                               ports=None, _cache=None, _kev_cves=None,
+                               _cvss_cache=None, _signal_memo=None) -> dict:
     """The full patch judgement for one device: every signal (raw +
     parsed + state + CVEs + source + run id), the roll-up state, and
     the advisory freshness. Computed on read — a nightly refresh
     changes every device's status without touching a device row."""
-    cache = load_patch_cache()
-    kev_cves = load_kev_cves()
-    try:
-        from .cvss import load_cache as _load_cvss_cache
-        cvss_cache = _load_cvss_cache()
-    except Exception:
-        cvss_cache = {}
+    cache = _cache if _cache is not None else load_patch_cache()
+    kev_cves = _kev_cves if _kev_cves is not None else load_kev_cves()
+    if _cvss_cache is not None:
+        cvss_cache = _cvss_cache
+    else:
+        try:
+            from .cvss import load_cache as _load_cvss_cache
+            cvss_cache = _load_cvss_cache()
+        except Exception:
+            cvss_cache = {}
     signals = gather_device_signals(db, device, ports=ports)
     if engine_signals is not None:
         signals.extend(engine_signals)
     for sig in signals:
+        # 1.35.1: identical (product, version, distro) signals recur
+        # across the estate; judging each one re-scans the product's
+        # whole CVE list. Memoise within one bulk compute only —
+        # never across requests, so fresh advisories still apply.
+        memo_key = None
+        if _signal_memo is not None:
+            memo_key = (sig.get("product"), sig.get("parsed"),
+                        sig.get("distro"), sig.get("distro_version"),
+                        sig.get("package"), sig.get("release"),
+                        sig.get("cpe_product"), sig.get("raw"),
+                        sig.get("label"))
+            hit = _signal_memo.get(memo_key)
+            if hit is not None:
+                sig.update(copy.deepcopy(hit))
+                continue
         evaluate_signal(sig, cache, kev_cves=kev_cves, cvss_cache=cvss_cache,
                         db=db, fetcher=fetcher, osv_fetcher=osv_fetcher,
                         allow_fetch=allow_fetch)
+        if memo_key is not None:
+            _signal_memo[memo_key] = copy.deepcopy({
+                k: sig.get(k) for k in
+                ("state", "reason", "cves", "lower_cves", "fixed_in")})
     state, reason = _rollup_state(signals)
     as_of, any_cached = _advisories_as_of(cache)
     # Worst-state CVE facts for the posture score breakdown
@@ -1908,18 +1985,36 @@ def compute_patch_states(db, devices=None, *, allow_fetch: bool = False,
     try:
         ids = [d.id for d in devices]
         if ids:
-            for p in db.query(Port).filter(Port.device_id.in_(ids)).all():
-                ports_by_device.setdefault(str(p.device_id), []).append(p)
+            from types import SimpleNamespace as _NS
+            for device_id, product, version, banner in db.query(
+                    Port.device_id, Port.service_product,
+                    Port.service_version, Port.banner).filter(
+                    Port.device_id.in_(ids)).all():
+                ports_by_device.setdefault(str(device_id), []).append(
+                    _NS(service_product=product, service_version=version,
+                        banner=banner))
     except Exception:
         pass
     engine = gather_engine_signals(db, devices)
+    # 1.35.1: load the three cache files once for the estate, not
+    # once per device.
+    cache = load_patch_cache()
+    kev_cves = load_kev_cves()
+    try:
+        from .cvss import load_cache as _load_cvss_cache
+        cvss_cache = _load_cvss_cache()
+    except Exception:
+        cvss_cache = {}
+    signal_memo: dict = {}
     out: dict[str, dict] = {}
     for d in devices:
         out[str(d.id)] = compute_device_patch_state(
             db, d, allow_fetch=allow_fetch, fetcher=fetcher,
             osv_fetcher=osv_fetcher,
             engine_signals=engine.get(str(d.id)) or [],
-            ports=ports_by_device.get(str(d.id)) or [])
+            ports=ports_by_device.get(str(d.id)) or [],
+            _cache=cache, _kev_cves=kev_cves, _cvss_cache=cvss_cache,
+            _signal_memo=signal_memo)
     return out
 
 

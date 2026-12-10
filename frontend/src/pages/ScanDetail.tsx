@@ -10,6 +10,7 @@ import ScanStages from '../components/ScanStages'
 import { PageHeader } from '../components/Layout'
 import { HelpGuideLink } from '../components/HelpGuide'
 import { liveOutputLines, useScanWebSocket, type ScanWsMessage } from '../components/useScanWebSocket'
+import { usePoll } from '../components/usePoll'
 
 const TERMINAL = ['completed', 'failed', 'cancelled', 'canceled', 'error']
 
@@ -51,8 +52,8 @@ export default function ScanDetail() {
   const running = !!scan && !TERMINAL.includes((scan.status || '').toLowerCase())
 
   const loadOutput = useCallback(() => {
-    if (!id) return
-    api
+    if (!id) return Promise.resolve()
+    return api
       .get<ScanOutputResponse>(`/scans/${id}/output`)
       .then((d) => {
         // Don't clobber live WS output that already arrived.
@@ -114,31 +115,25 @@ export default function ScanDetail() {
 
   // Polling fallback while running if the live feed failed: refresh the scan
   // and its output every 5s, and say so in the UI.
+  const pollTick = useCallback(
+    () =>
+      Promise.all([
+        api
+          .get<Scan>(`/scans/${id}`)
+          .then((s) => {
+            setScan(s)
+            if (s.elapsed_seconds !== undefined) setElapsed(s.elapsed_seconds)
+          })
+          .catch(() => undefined),
+        loadOutput(),
+      ]),
+    [id, loadOutput],
+  )
   useEffect(() => {
-    if (!wsFailed || !running || !id) {
-      setPolling(false)
-      return
-    }
-    setPolling(true)
-    let alive = true
-    const tick = () => {
-      api
-        .get<Scan>(`/scans/${id}`)
-        .then((s) => {
-          if (!alive) return
-          setScan(s)
-          if (s.elapsed_seconds !== undefined) setElapsed(s.elapsed_seconds)
-        })
-        .catch(() => undefined)
-      loadOutput()
-    }
-    tick()
-    const t = setInterval(tick, 5000)
-    return () => {
-      alive = false
-      clearInterval(t)
-    }
-  }, [wsFailed, running, id, loadOutput])
+    setPolling(wsFailed && running && !!id)
+    if (wsFailed && running && id) void pollTick()
+  }, [wsFailed, running, id, pollTick])
+  usePoll(pollTick, 5000, wsFailed && running && !!id)
 
   // Elapsed timer while running (WS/polling correct it on each update).
   useEffect(() => {

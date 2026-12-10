@@ -16,10 +16,12 @@ a rollup bulk-delete removes them explicitly.
 """
 from __future__ import annotations
 
+import copy
 import csv
 import io
 import json
 import logging
+import time
 import uuid
 from datetime import datetime, timedelta
 
@@ -40,6 +42,12 @@ from ._engine_factory import _setting
 logger = logging.getLogger("mosnic.traffic")
 
 router = APIRouter()
+
+# 1.35.3: 60 s overview cache. Default (no explicit range) keys
+# bucket the end to the minute so the page poll actually hits;
+# explicit ranges key exactly. Enabled-check runs before lookup.
+_OVERVIEW_CACHE: dict = {}
+_OVERVIEW_CACHE_TTL = 60.0
 
 TRAFFIC_OWNERSHIPS = ("internal", "outbound", "inbound", "unknown")
 TRAFFIC_APP_SOURCES = ("port_guess", "suricata")
@@ -156,11 +164,24 @@ def traffic_overview(db: Session = Depends(get_db),
     if start is None:
         end = end or datetime.utcnow()
         start = end - timedelta(hours=24)
+    if from_dt is None and to_dt is None:
+        bucket = end.replace(second=0, microsecond=0)
+        cache_key = ("default24h", bucket.isoformat())
+    else:
+        cache_key = (start.isoformat(), end.isoformat() if end else None)
+    hit = _OVERVIEW_CACHE.get(cache_key)
+    if hit is not None and time.monotonic() - hit[0] < _OVERVIEW_CACHE_TTL:
+        return copy.deepcopy(hit[1])
     out = traffic_svc.overview(db, start=start, end=end)
-    out["unidentified_count"] = len(
-        traffic_svc.unidentified_devices(db, start=start, end=end))
+    # 1.35.3: true anti-join count (was len() of a 50-capped list
+    # built from only the top-200 talkers).
+    out["unidentified_count"] = traffic_svc.unidentified_count(
+        db, start=start, end=end)
     out["from"] = start.isoformat()
     out["to"] = end.isoformat() if end else None
+    if len(_OVERVIEW_CACHE) > 32:
+        _OVERVIEW_CACHE.clear()
+    _OVERVIEW_CACHE[cache_key] = (time.monotonic(), copy.deepcopy(out))
     return out
 
 
@@ -205,7 +226,7 @@ def purge_raw_now(db: Session = Depends(get_db),
     """Run the raw-ring purge now (the enforce_retention() ring the
     aggregator tick also runs every 5 minutes). Returns counts —
     never a silent delete."""
-    out = traffic_svc.purge_traffic_data(db)
+    out = traffic_svc.purge_traffic_data(db, force=True)
     audit_svc.write_audit(db, action="traffic_raw_purged",
                           component="traffic",
                           description=f"Raw flow ring purged: "

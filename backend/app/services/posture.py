@@ -118,19 +118,26 @@ def compute_device_score(device, findings, ports, now: datetime | None = None,
     finding_deduction = 0
     proven_deduction = 0
     for f in findings:
+        # 1.35.3: aggregated finding dicts may carry "count" (topology
+        # groups findings in SQL instead of hydrating every row);
+        # score maths is identical, breakdown lines are per-group.
+        try:
+            n = max(1, int(_get(f, "count") or 1))
+        except (TypeError, ValueError):
+            n = 1
         sev = str(_get(f, "severity") or "info").strip().lower()
-        pts = SEVERITY_POINTS.get(sev, 0)
+        pts = SEVERITY_POINTS.get(sev, 0) * n
         if pts:
             finding_deduction += pts
             ref = _get(f, "reference") or ""
             label = ref if isinstance(ref, str) and ref.startswith("CVE-") else (_get(f, "name") or _get(f, "template_id") or sev)
             breakdown.append({"points": -pts, "reason": f"{sev} finding: {label}"})
         if _is_proven(f):
-            proven_deduction += PROVEN_EXTRA_PER_FINDING
-            breakdown.append({"points": -PROVEN_EXTRA_PER_FINDING,
+            proven_deduction += PROVEN_EXTRA_PER_FINDING * n
+            breakdown.append({"points": -PROVEN_EXTRA_PER_FINDING * n,
                               "reason": f"proven exploit: {_get(f, 'name') or _get(f, 'template_id') or 'finding'}"})
         if _is_default_cred(f):
-            breakdown.append({"points": -DEFAULT_CRED_POINTS,
+            breakdown.append({"points": -DEFAULT_CRED_POINTS * n,
                               "reason": f"default credentials: {_get(f, 'name') or _get(f, 'template_id') or 'finding'}"})
     # Cap the severity deductions at -60 (proven + default-cred extras
     # are separate, per the formula). Rebuild the breakdown so the cap
@@ -144,8 +151,9 @@ def compute_device_score(device, findings, ports, now: datetime | None = None,
         finding_deduction = FINDING_DEDUCTION_CAP
     if proven_deduction > PROVEN_EXTRA_CAP:
         proven_lines = [b for b in breakdown if b["reason"].startswith("proven exploit:")]
-        keep = proven_lines[: PROVEN_EXTRA_CAP // PROVEN_EXTRA_PER_FINDING]
-        breakdown = [b for b in breakdown if b not in proven_lines] + keep
+        breakdown = [b for b in breakdown if b not in proven_lines] + [
+            {"points": -PROVEN_EXTRA_CAP,
+             "reason": f"proven exploits capped at -{PROVEN_EXTRA_CAP}"}]
         proven_deduction = PROVEN_EXTRA_CAP
 
     open_ports = [p for p in (ports or [])

@@ -18,6 +18,7 @@ import { Badge, Button, Card, CardHeader, EmptyState, ErrorBox, Skeleton, format
 import { ConfirmDialog } from '../components/ConfirmDialog'
 import { SeverityBadge } from '../components/Findings'
 import { PageHeader } from '../components/Layout'
+import { getGeoStatus, refreshGeo, type GeoStatus } from '../api/topologyMap'
 import { HelpGuideLink } from '../components/HelpGuide'
 
 /**
@@ -251,6 +252,14 @@ export default function Updates() {
   const [lookupResult, setLookupResult] = useState<IocLookupResult | null>(null)
   const [lookupBusy, setLookupBusy] = useState(false)
   const [lookupError, setLookupError] = useState('')
+  /** Location data (DB-IP Lite) for the Topology world map: status
+   *  read from GET /vuln-updates/geo, manual download/update via
+   *  POST /vuln-updates/geo/refresh (superadmin-only; a 409 means a
+   *  download is already running). Free, no account, no key. */
+  const [geo, setGeo] = useState<GeoStatus | null>(null)
+  const [geoError, setGeoError] = useState('')
+  const [geoBusy, setGeoBusy] = useState(false)
+  const [geoActionError, setGeoActionError] = useState('')
   const [rollingBackId, setRollingBackId] = useState<string | number | null>(null)
   const [confirmUpgrade, setConfirmUpgrade] = useState(false)
   const [rollbackTarget, setRollbackTarget] = useState<UpgradeSnapshot | null>(null)
@@ -283,18 +292,26 @@ export default function Updates() {
     setLoading(true)
     setError('')
     try {
-      const [v, snaps, hist, st, vu] = await Promise.all([
+      const [v, snaps, hist, st, vu, geoStatus] = await Promise.all([
         api.getVersion().catch(() => null),
         api.listSnapshots().catch(() => [] as UpgradeSnapshot[]),
         api.listUpgradeHistory().catch(() => [] as UpgradeHistoryEntry[]),
         api.getUpgradeStatus().catch(() => null),
         getVulnUpdateStatus().catch(() => null),
+        getGeoStatus().catch((e: unknown) => {
+          setGeoError(getErrorMessage(e))
+          return null
+        }),
       ])
       setVersion(v)
       setSnapshots(asArray<UpgradeSnapshot>(snaps))
       setHistory(asArray<UpgradeHistoryEntry>(hist))
       setStatus(st)
       setVuln(vu)
+      if (geoStatus) {
+        setGeo(geoStatus)
+        setGeoError('')
+      }
       // 1.28.0: latest SSH run for the collector row — best effort,
       // never blocks the page (the engine may be off or not landed).
       listEngineRuns('ssh', { limit: 1 })
@@ -331,9 +348,14 @@ export default function Updates() {
   }, [isAdmin, load])
 
   // Poll /upgrades/status every 2s while an upgrade is running.
+  // 1.35.3: hidden-tab + in-flight guards (a slow status call
+  // must not stack; the next tick after returning catches up).
   useEffect(() => {
     if (!upgrading || directMode) return
+    let inFlight = false
     pollRef.current = window.setInterval(async () => {
+      if (document.hidden || inFlight) return
+      inFlight = true
       try {
         const s = await api.getUpgradeStatus()
         setStatus(s)
@@ -351,6 +373,8 @@ export default function Updates() {
           if (pollRef.current !== null) window.clearInterval(pollRef.current)
           void loadDirect()
         }
+      } finally {
+        inFlight = false
       }
     }, 2000)
     return () => {
@@ -379,6 +403,30 @@ export default function Updates() {
       toast.push('error', getErrorMessage(e))
     } finally {
       setVulnUpdating(false)
+    }
+  }, [toast])
+
+  /** Location data download/update (DB-IP Lite). The server fetches
+   *  the free monthly databases itself — no account, no key. A 409
+   *  means a download is already running; a 403 (not superadmin) is
+   *  shown plainly, never swallowed. */
+  const handleGeoRefresh = useCallback(async () => {
+    setGeoBusy(true)
+    setGeoActionError('')
+    try {
+      const res = await refreshGeo()
+      toast.push('success', res.detail ?? 'Location data download started.')
+      const g = await getGeoStatus().catch(() => null)
+      if (g) setGeo(g)
+    } catch (e) {
+      const message =
+        e instanceof ApiError && e.status === 409
+          ? 'A location data download is already running — wait for it to finish, then refresh this page.'
+          : getErrorMessage(e)
+      setGeoActionError(message)
+      toast.push('error', message)
+    } finally {
+      setGeoBusy(false)
     }
   }, [toast])
 
@@ -892,6 +940,111 @@ export default function Updates() {
                   </ul>
                 )}
               </div>
+            </div>
+          </Card>
+
+          {/* Location data (DB-IP Lite) — Topology world map */}
+          <Card className="mb-6">
+            <CardHeader
+              title="Location data (DB-IP Lite)"
+              sub="The country, city and network database behind the Topology world map. It is free — no account and no licence key — and the server downloads the new edition itself each month. Download or update it here at any time."
+              actions={
+                !directMode && (
+                  <Button
+                    onClick={() => void handleGeoRefresh()}
+                    disabled={geoBusy || geo?.state === 'downloading'}
+                  >
+                    {geoBusy
+                      ? 'Starting…'
+                      : geo?.state === 'downloading'
+                        ? 'Downloading…'
+                        : geo?.state === 'ready'
+                          ? 'Update location data'
+                          : 'Download location data'}
+                  </Button>
+                )
+              }
+            />
+            <div className="px-5 py-4">
+              {geo ? (
+                <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                  <div>
+                    <p className="text-xs font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400">Status</p>
+                    <p className="mt-1">
+                      <Badge
+                        color={
+                          geo.state === 'ready'
+                            ? 'green'
+                            : geo.state === 'failed'
+                              ? 'red'
+                              : geo.state === 'downloading'
+                                ? 'amber'
+                                : 'slate'
+                        }
+                      >
+                        {geo.state === 'ready'
+                          ? 'Ready'
+                          : geo.state === 'failed'
+                            ? 'Download failed'
+                            : geo.state === 'downloading'
+                              ? 'Downloading'
+                              : 'Not downloaded yet'}
+                      </Badge>
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-xs font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400">Edition</p>
+                    <p className="mt-1 text-sm">{geo.edition_label || geo.edition || '—'}</p>
+                  </div>
+                  <div>
+                    <p className="text-xs font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400">Downloaded</p>
+                    <p className="mt-1 text-sm">{geo.downloaded_at ? formatDateTime(geo.downloaded_at) : '—'}</p>
+                  </div>
+                  <div>
+                    <p className="text-xs font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400">Databases on server</p>
+                    <p className="mt-1 text-sm">
+                      {(
+                        [
+                          ['City', geo.files?.city],
+                          ['Country', geo.files?.country],
+                          ['Network (ASN)', geo.files?.asn],
+                        ] as [string, boolean | string | null | undefined][]
+                      )
+                        .map(([label, present]) =>
+                          typeof present === 'string' ? `${label}: ${present}` : `${label}: ${present ? 'yes' : 'no'}`,
+                        )
+                        .join(' · ')}
+                    </p>
+                  </div>
+                </div>
+              ) : (
+                <p className="text-sm text-slate-500 dark:text-slate-400">
+                  {geoError
+                    ? `Location data status could not be read: ${geoError}`
+                    : 'The backend has not reported location data status yet.'}
+                </p>
+              )}
+              {geo?.last_attempt_at && (
+                <p className="mt-3 text-sm text-slate-500 dark:text-slate-400">
+                  Last download attempt: {formatDateTime(geo.last_attempt_at)}
+                </p>
+              )}
+              {geo?.last_error && (
+                <p className="mt-2 text-sm text-red-700 dark:text-red-300" role="alert">
+                  Last error: {geo.last_error}
+                </p>
+              )}
+              {geoActionError && (
+                <p className="mt-2 text-sm text-red-700 dark:text-red-300" role="alert">
+                  {geoActionError}
+                </p>
+              )}
+              <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">
+                <a href="https://db-ip.com" className="font-medium text-teal-700 hover:underline dark:text-teal-300">
+                  IP Geolocation by DB-IP
+                </a>{' '}
+                — city locations are approximate and may be off.
+              </p>
             </div>
           </Card>
 

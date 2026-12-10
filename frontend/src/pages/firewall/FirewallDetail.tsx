@@ -1,6 +1,6 @@
 /**
  * Firewall detail (1.27.0, brief §2.8): rules / NAT / objects / VPN
- * tabs for one OPNsense firewall. Rule contents are gated by
+ * tabs for one firewall (any vendor). Rule contents are gated by
  * `firewall.rules` (senior/manager/superadmin) — without it the page
  * shows interfaces and up/down only, and every rule view/export is
  * audit-logged server-side. Overly permissive, shadowed, unused and

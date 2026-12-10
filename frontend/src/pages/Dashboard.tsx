@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
-import { api, asArray, getErrorMessage, getPatchSummary, listConfigDriftDevices, reorderCustomWidgets } from '../api/client'
-import { listFlowRecords } from '../api/discovery'
+import { api, asArray, getErrorMessage, getPatchSummary, listConfigDriftDevices, listEngineResults, listEngineRuns, reorderCustomWidgets } from '../api/client'
+import { CONFLICT_TYPE_LABELS, listCorrelationConflicts, listFlowRecords } from '../api/discovery'
 import { getTrafficOverview, type TrafficOverview } from '../api/traffic'
-import type { ConfigDriftDevice, DashboardStats, Device, DeviceHistoryEvent, Finding, FindingsSummary, NetworkPosture, PatchSummary, Scan, ServiceRow, SyslogIngestOverview, SyslogIngestStatus } from '../api/types'
+import type { ConfigDriftDevice, DashboardStats, EngineRun, Device, DeviceHistoryEvent, Finding, FindingsSummary, NetworkPosture, PatchSummary, Scan, ServiceRow, SyslogIngestOverview, SyslogIngestStatus } from '../api/types'
 import { DRIFT_STATE_LABELS, PATCH_STATES, PATCH_STATE_LABELS } from '../api/types'
 import {
   DASHBOARD_TABS,
@@ -13,9 +13,12 @@ import {
   DEFAULT_TABS_STATE,
   TAB_SLUGS,
   TEXT_SIZE_SCALE,
+  chartTypeFor,
   computeDropTarget,
   displayModeFor,
   effectiveRange,
+  entryChartTypes,
+  entryDefaultChartType,
   entryDefaultDisplay,
   entryModes,
   formatRangeLocal,
@@ -40,6 +43,7 @@ import {
   COLUMN_OPTIONS,
   columnsForTab,
   DEFAULT_TEXT_SIZE,
+  type ChartType,
   type CustomWidget,
   type DashboardColumns,
   type DashboardLayout,
@@ -55,12 +59,12 @@ import { Badge, Button, Card, EmptyState, ErrorBox, Skeleton, formatDateTime, st
 import { PageHeader } from '../components/Layout'
 import { HelpGuideLink } from '../components/HelpGuide'
 import { usePermissions } from '../context/AuthContext'
-import { GenericBarChart, GenericLineChart, OutcomeChart, OsPieChart, SeverityDonut, TopPortsChart, TopServicesChart, TrendChart } from '../components/Charts'
+import { GenericBarChart, GenericLineChart, GenericPieChart, GenericTrendChart, OutcomeChart, OsPieChart, SeverityDonut, TopPortsChart, TopServicesChart, TrendChart } from '../components/Charts'
 import { FindingsBySourceCards, FindingsSummaryCards, SEVERITY_HEX, SeverityBadge, sourceLabel, summaryBySource, worstSeverity } from '../components/Findings'
 import { PostureHistoryChart, SCORE_COLORS, SCORE_LABELS, ScoreExplainer } from '../components/Posture'
 import { WidgetCard } from '../components/WidgetCard'
 import { PatchStateBadge } from '../components/PatchStatus'
-import { EngineStatusWidget, MasterScanProgressWidget, NetBoxLookupWidget, UpcomingScansWidget } from '../components/dashboard/NewWidgets'
+import { EngineStatusWidget, MasterScanProgressWidget, NetBoxLookupWidget, NetBoxWritebackWidget, RadiusServerWidget, TacacsServerWidget, UpcomingScansWidget } from '../components/dashboard/NewWidgets'
 import { AddWidgetModal, DeleteCustomWidgetDialog, LinksWidget, NoteWidget, RssWidget } from '../components/dashboard/CustomWidgets'
 import { TabStrip } from '../components/dashboard/TabStrip'
 import { EngineSummary } from '../components/dashboard/EngineSummary'
@@ -137,6 +141,58 @@ const PRESETS: { value: RangePreset; label: string }[] = [
   { value: '30d', label: 'Last 30 days' },
   { value: 'custom', label: 'Custom' },
 ]
+
+/** 1.30.20 summary-widget state: honest off (403), empty (no runs /
+ *  nothing yet) and error states render as words, never fake zeros. */
+interface SummaryWidgetState {
+  state: 'ok' | 'off' | 'empty' | 'error'
+  rows: { label: string; value: string }[]
+  note?: string
+  /** Extra per-feed rows (threat feeds widget). */
+  extraRows?: { label: string; value: string }[]
+}
+
+interface IocSummary {
+  enabled: boolean
+  total_indicators: number
+  cache_age_seconds: number | null
+  fetched_at: string | null
+  feeds: { key: string; name: string; count: number; last_pull: string | null; status: string }[]
+}
+
+function errorStatus(err: unknown): number {
+  return err instanceof Error && 'status' in err ? (err as { status: number }).status : 0
+}
+
+/** "3 hours ago" style age for a timestamp, or the date itself. */
+function ageLabel(iso: string | null | undefined): string {
+  if (!iso) return 'never'
+  const ms = Date.now() - new Date(iso).getTime()
+  if (!Number.isFinite(ms) || ms < 0) return formatDateTime(iso)
+  const mins = Math.floor(ms / 60000)
+  if (mins < 1) return 'just now'
+  if (mins < 60) return `${mins} minute${mins === 1 ? '' : 's'} ago`
+  const hours = Math.floor(mins / 60)
+  if (hours < 48) return `${hours} hour${hours === 1 ? '' : 's'} ago`
+  const days = Math.floor(hours / 24)
+  return `${days} day${days === 1 ? '' : 's'} ago`
+}
+
+function durationLabel(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return 'never fetched'
+  if (seconds < 60) return 'under a minute old'
+  const mins = Math.floor(seconds / 60)
+  if (mins < 60) return `${mins} minute${mins === 1 ? '' : 's'} old`
+  const hours = Math.floor(mins / 60)
+  if (hours < 48) return `${hours} hour${hours === 1 ? '' : 's'} old`
+  const days = Math.floor(hours / 24)
+  return `${days} day${days === 1 ? '' : 's'} old`
+}
+
+/** Short bucket label for a time-series point. */
+function bucketLabel(iso: string): string {
+  return iso.slice(0, 16).replace('T', ' ')
+}
 
 export default function Dashboard() {
   const navigate = useNavigate()
@@ -223,6 +279,11 @@ export default function Dashboard() {
   // (last 24h rollups) — null until it lands; a failure leaves the
   // widgets empty, never invented.
   const [trafficOverview, setTrafficOverview] = useState<TrafficOverview | null>(null)
+  // 1.30.20: flow/syslog chart series for the selected range, and
+  // the nine new summary widgets' state (keyed by widget key).
+  const [flowSeries, setFlowSeries] = useState<{ points: { date: string; value: number }[]; bucketHours: number; error: boolean } | null>(null)
+  const [syslogSeries, setSyslogSeries] = useState<{ points: { date: string; value: number }[]; bucketHours: number; truncated: boolean; error: boolean } | null>(null)
+  const [summaryWidgets, setSummaryWidgets] = useState<Record<string, SummaryWidgetState>>({})
   const [error, setError] = useState('')
 
   // ---- Custom-widget UI state ----
@@ -434,6 +495,7 @@ export default function Dashboard() {
       order: [...layout.order],
       display: { ...layout.display },
       text_size: { ...layout.text_size },
+      chart_type: { ...(layout.chart_type ?? {}) },
     })
     // The backend gate (§7.1) rejects any save whose visible set
     // contains a widget the caller may not see, so the persisted layout
@@ -487,6 +549,18 @@ export default function Dashboard() {
       const entry = widgets?.find((w) => w.key === key)
       if (entry && mode === entryDefaultDisplay(entry)) delete next.display[key]
       else next.display[key] = mode
+      return next
+    })
+  }
+
+  /** Chart type (1.30.20): only non-default choices are stored —
+   *  picking a widget's default chart deletes the entry, exactly
+   *  like the display mode above. */
+  function changeChartType(key: string, chart: ChartType) {
+    applyLayoutChange((next) => {
+      const entry = widgets?.find((w) => w.key === key)
+      if (entry && chart === entryDefaultChartType(entry)) delete next.chart_type[key]
+      else next.chart_type[key] = chart
       return next
     })
   }
@@ -966,6 +1040,281 @@ export default function Dashboard() {
           }),
       )
     }
+    // 1.30.20 chart series: flow from GET /flow/series and syslog
+    // from the rollups in range, fetched only when the widget is
+    // visible/permitted AND a picture is showing (Numbers mode has
+    // no chart to feed). A failure leaves the stats rows standing
+    // and the chart area says so — never invented points.
+    const pictureShowing = (key: string) => {
+      const entry = widgets.find((w) => w.key === key)
+      return !!entry && isVisible(key) && displayModeFor(layout, entry) !== 'stats'
+    }
+    if (pictureShowing('flow-summary')) {
+      jobs.push(
+        api
+          .get<{ bucket_hours: number; series: { bucket: string; flows: number; bytes: number }[] }>(
+            `/flow/series?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&bucket=hour`,
+          )
+          .then((r) => {
+            if (!cancelled)
+              setFlowSeries({
+                points: (r.series ?? []).map((p) => ({ date: bucketLabel(p.bucket), value: p.flows })),
+                bucketHours: r.bucket_hours ?? 1,
+                error: false,
+              })
+          })
+          .catch(() => {
+            if (!cancelled) setFlowSeries({ points: [], bucketHours: 1, error: true })
+          }),
+      )
+    }
+    if (pictureShowing('syslog-ingest')) {
+      jobs.push(
+        api
+          .listSyslogIngestRollupsPage({ from, to, limit: 1000 })
+          .then((page) => {
+            if (cancelled) return
+            // Bucket hourly, widening so a long range stays at most
+            // 168 points. Bounded fetch: at most 1,000 rollup rows,
+            // and the widget says so when the range held more.
+            const fromMs = new Date(from).getTime()
+            const toMs = new Date(to).getTime()
+            const spanHours = Math.max(1, (toMs - fromMs) / 3600000)
+            const bucketHours = Math.max(1, Math.ceil(spanHours / 168))
+            const bucketMs = bucketHours * 3600000
+            const buckets = new Map<number, number>()
+            for (const r of page.items) {
+              const t = new Date(r.minute).getTime()
+              if (!Number.isFinite(t)) continue
+              const b = fromMs + Math.floor((t - fromMs) / bucketMs) * bucketMs
+              buckets.set(b, (buckets.get(b) ?? 0) + (r.count ?? 0))
+            }
+            const points: { date: string; value: number }[] = []
+            for (let b = fromMs; b < toMs; b += bucketMs) {
+              points.push({ date: bucketLabel(new Date(b).toISOString()), value: buckets.get(b) ?? 0 })
+            }
+            setSyslogSeries({
+              points,
+              bucketHours,
+              truncated: (page.total ?? page.items.length) > page.items.length,
+              error: false,
+            })
+          })
+          .catch(() => {
+            if (!cancelled) setSyslogSeries({ points: [], bucketHours: 1, truncated: false, error: true })
+          }),
+      )
+    }
+    // 1.30.20: the seven Deep Discovery method widgets. Each reads
+    // its own engine's latest run + that run's result counts (the
+    // generic engine router); correlation reads its open conflicts.
+    // Fetched only when visible — visible already means permitted.
+    // 403 is the engine-off state; no runs is the empty state.
+    const ddDefs: { key: string; slug: string; name: string; kindLabels: Record<string, string> }[] = [
+      { key: 'neighbours-summary', slug: 'neighbours', name: 'Neighbours', kindLabels: { neighbour: 'Neighbours found', advertisement: 'Advertisements' } },
+      { key: 'firewall-summary', slug: 'firewall', name: 'Firewall', kindLabels: { rule: 'Rules found', nat: 'NAT entries', object: 'Objects', vpn: 'VPN tunnels', zone: 'Zones', interface: 'Interfaces', ha: 'HA entries' } },
+      { key: 'sweep-summary', slug: 'sweep', name: 'LAN sweep', kindLabels: { alive: 'Live hosts', arp: 'ARP answers', dns: 'DNS answers', netbios: 'NetBIOS answers', dhcp: 'DHCP leases' } },
+      { key: 'wmi-summary', slug: 'wmi', name: 'WMI', kindLabels: { os: 'OS / build rows', hardware: 'Hardware rows', nic: 'Network cards', software: 'Software rows', service: 'Services', share: 'Shares', user: 'Users', patch: 'Patches' } },
+      { key: 'zeroconf-summary', slug: 'zeroconf', name: 'mDNS / SSDP', kindLabels: { service: 'Services found', device: 'Devices' } },
+      { key: 'banner-summary', slug: 'banner', name: 'Banner', kindLabels: { ssh: 'SSH banners', http: 'HTTP banners' } },
+    ]
+    for (const def of ddDefs) {
+      if (!isVisible(def.key)) continue
+      jobs.push(
+        (async () => {
+          const set = (st: SummaryWidgetState) => {
+            if (!cancelled) setSummaryWidgets((prev) => ({ ...prev, [def.key]: st }))
+          }
+          try {
+            const runs = asArray<EngineRun>(await listEngineRuns(def.slug, { limit: 1 }))
+            const run = runs[0]
+            if (!run) {
+              set({
+                state: 'empty',
+                rows: [],
+                note:
+                  def.key === 'wmi-summary'
+                    ? 'No WMI runs yet. WMI needs a Windows account in Settings → Credentials before it can inventory a host.'
+                    : `No ${def.name} runs yet.`,
+              })
+              return
+            }
+            const when = run.started_at || run.created_at || null
+            const rows: { label: string; value: string }[] = [
+              { label: 'Latest run', value: run.status || 'unknown' },
+              { label: 'When', value: when ? `${formatDateTime(when)} (${ageLabel(when)})` : '—' },
+            ]
+            let note: string | undefined
+            if (def.key === 'firewall-summary') {
+              // Counts only — rule contents are never shown here.
+              // Per-kind totals (limit 1) so no rule row is read.
+              const kinds = Object.keys(def.kindLabels)
+              const counts = await Promise.all(
+                kinds.map(async (kind) => {
+                  const r = await listEngineResults(def.slug, run.id, { kind, limit: 1 }).catch(() => null)
+                  return [kind, r ? (r.total ?? r.rows.length) : null] as const
+                }),
+              )
+              for (const [kind, n] of counts) {
+                if (n !== null && n > 0) rows.push({ label: def.kindLabels[kind], value: String(n) })
+              }
+              if (rows.length === 2) rows.push({ label: 'Results in latest run', value: String(run.results_count ?? 0) })
+            } else {
+              const { rows: results, total } = await listEngineResults(def.slug, run.id, { limit: 1000 })
+              const byKind = new Map<string, number>()
+              for (const r of results) byKind.set(r.kind, (byKind.get(r.kind) ?? 0) + 1)
+              const top = [...byKind.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5)
+              for (const [kind, n] of top) {
+                rows.push({ label: def.kindLabels[kind] ?? kind, value: String(n) })
+              }
+              rows.push({ label: 'Results in latest run', value: String(total ?? results.length) })
+              if (total !== null && total > results.length)
+                note = `Kind counts cover the first ${results.length.toLocaleString('en-GB')} results of the latest run.`
+            }
+            set({ state: 'ok', rows, note })
+          } catch (err) {
+            const status = errorStatus(err)
+            set({
+              state: status === 403 ? 'off' : 'error',
+              rows: [],
+              note:
+                status === 403
+                  ? `${def.name} is off — enable it in Settings.`
+                  : `${def.name} summary could not be loaded.`,
+            })
+          }
+        })(),
+      )
+    }
+    if (isVisible('correlation-summary')) {
+      jobs.push(
+        (async () => {
+          const set = (st: SummaryWidgetState) => {
+            if (!cancelled) setSummaryWidgets((prev) => ({ ...prev, 'correlation-summary': st }))
+          }
+          try {
+            const open = await listCorrelationConflicts({ status: 'open' })
+            if (open.length === 0) {
+              set({ state: 'empty', rows: [{ label: 'Open conflicts', value: '0' }], note: 'No open conflicts right now.' })
+              return
+            }
+            const byType = new Map<string, number>()
+            let oldest: string | null = null
+            for (const c of open) {
+              byType.set(c.conflict_type, (byType.get(c.conflict_type) ?? 0) + 1)
+              if (c.created_at && (!oldest || c.created_at < oldest)) oldest = c.created_at
+            }
+            const rows = [
+              { label: 'Open conflicts', value: String(open.length) },
+              ...[...byType.entries()]
+                .sort((a, b) => b[1] - a[1])
+                .slice(0, 5)
+                .map(([t, n]) => ({ label: CONFLICT_TYPE_LABELS[t] ?? t, value: String(n) })),
+              { label: 'Oldest open', value: oldest ? `${formatDateTime(oldest)} (${ageLabel(oldest)})` : '—' },
+            ]
+            set({ state: 'ok', rows })
+          } catch (err) {
+            const status = errorStatus(err)
+            set({
+              state: status === 403 ? 'off' : 'error',
+              rows: [],
+              note: status === 403 ? 'Correlation is off — enable it in Settings.' : 'Correlation summary could not be loaded.',
+            })
+          }
+        })(),
+      )
+    }
+    if (isVisible('ioc-summary')) {
+      jobs.push(
+        api
+          .get<IocSummary>('/ioc/summary')
+          .then((r) => {
+            if (cancelled) return
+            const rows = [
+              { label: 'Threat feeds', value: r.enabled ? 'On' : 'Off' },
+              { label: 'Indicators cached', value: (r.total_indicators ?? 0).toLocaleString('en-GB') },
+              { label: 'Cache', value: durationLabel(r.cache_age_seconds) },
+              { label: 'Last pull', value: r.fetched_at ? `${formatDateTime(r.fetched_at)} (${ageLabel(r.fetched_at)})` : 'Never fetched' },
+            ]
+            const extraRows = (r.feeds ?? []).map((f) => ({
+              label: f.name || f.key,
+              value: `${(f.count ?? 0).toLocaleString('en-GB')}${f.last_pull ? ` · ${ageLabel(f.last_pull)}` : ''}${f.status ? ` · ${f.status}` : ''}`,
+            }))
+            setSummaryWidgets((prev) => ({
+              ...prev,
+              'ioc-summary': {
+                state: 'ok',
+                rows,
+                extraRows,
+                note: !r.enabled
+                  ? 'Threat feeds are off — counts show what is still cached.'
+                  : !r.fetched_at
+                    ? 'Threat feeds have never been fetched yet.'
+                    : undefined,
+              },
+            }))
+          })
+          .catch((err) => {
+            if (cancelled) return
+            const status = errorStatus(err)
+            setSummaryWidgets((prev) => ({
+              ...prev,
+              'ioc-summary': {
+                state: status === 403 ? 'off' : 'error',
+                rows: [],
+                note: status === 403 ? 'Threat feeds are off — enable them in Settings.' : 'Threat feed summary could not be loaded.',
+              },
+            }))
+          }),
+      )
+    }
+    if (isVisible('topology-summary')) {
+      jobs.push(
+        api
+          .get<{ nodes: { id: string | number; type?: string }[]; edges: { from: string | number; to: string | number }[] }>('/topology')
+          .then((r) => {
+            if (cancelled) return
+            const nodes = r.nodes ?? []
+            const edges = r.edges ?? []
+            const devices = nodes.filter((n) => n.type !== 'subnet')
+            const linked = new Set<string>()
+            for (const e of edges) {
+              linked.add(String(e.from))
+              linked.add(String(e.to))
+            }
+            const isolated = devices.filter((n) => !linked.has(String(n.id))).length
+            setSummaryWidgets((prev) => ({
+              ...prev,
+              'topology-summary': {
+                state: devices.length === 0 ? 'empty' : 'ok',
+                rows: [
+                  { label: 'Devices on the map', value: String(devices.length) },
+                  { label: 'Links', value: String(edges.length) },
+                  { label: 'Devices with no links', value: String(isolated) },
+                ],
+                note:
+                  devices.length === 0
+                    ? 'No devices on the map yet — run a scan to populate the inventory.'
+                    : nodes.length >= 200
+                      ? 'The map is capped at 200 nodes — counts cover the nodes shown.'
+                      : undefined,
+              },
+            }))
+          })
+          .catch((err) => {
+            if (cancelled) return
+            const status = errorStatus(err)
+            setSummaryWidgets((prev) => ({
+              ...prev,
+              'topology-summary': {
+                state: status === 403 ? 'off' : 'error',
+                rows: [],
+                note: status === 403 ? 'Network map is off — enable it in Settings.' : 'Network map summary could not be loaded.',
+              },
+            }))
+          }),
+      )
+    }
     if (isVisible('kpi-unknown-devices')) {
       jobs.push(
         api
@@ -1151,6 +1500,9 @@ export default function Dashboard() {
       displayMode: displayModeFor(layout, w),
       displayModes: entryModes(w),
       onDisplayModeChange: (m: DisplayMode) => changeDisplayMode(w.key, m),
+      chartType: chartTypeFor(layout, w),
+      chartTypes: entryChartTypes(w),
+      onChartTypeChange: (c: ChartType) => changeChartType(w.key, c),
       onSizeChange: (s: [number, number]) => changeSize(w.key, s),
       onRename: (label: string) => renameWidget(w.key, label),
     }
@@ -1195,9 +1547,59 @@ export default function Dashboard() {
     return <div className="p-4">{chartEl}</div>
   }
 
+  /** One time series in the chosen form (1.30.20): trend = area,
+   *  line = the same points joined, bar = one bar per bucket. */
+  function seriesChart(
+    chart: ChartType | null,
+    points: { date: string; value: number }[],
+    name: string,
+    tick: number,
+    domain?: [number | 'auto', number | 'auto'],
+    heightClass?: string,
+  ) {
+    if (chart === 'bar')
+      return <GenericBarChart data={points.map((pt) => ({ label: pt.date, value: pt.value }))} name={name} fontSize={tick} heightClass={heightClass} />
+    if (chart === 'line')
+      return <GenericLineChart data={points} name={name} fontSize={tick} domain={domain ?? ['auto', 'auto']} heightClass={heightClass} />
+    return <GenericTrendChart data={points} name={name} fontSize={tick} domain={domain} heightClass={heightClass} />
+  }
+
+  /** One categorical breakdown in the chosen form (1.30.20): pie
+   *  (share of the whole) or bar (one bar per category), keeping
+   *  the same click-through either way. */
+  function categoryChart(
+    chart: ChartType | null,
+    data: { label: string; value: number }[],
+    tick: number,
+    onSelect?: (label: string) => void,
+    colours?: string[],
+  ) {
+    if (chart === 'pie')
+      return <GenericPieChart data={data} colours={colours} onSelect={onSelect} fontSize={tick} />
+    return <GenericBarChart data={data} colours={colours} onSelect={onSelect} fontSize={tick} />
+  }
+
+  /** A 1.30.20 summary widget body: loading, then rows + honest
+   *  note + View link; off/empty/error are words, never zeros. */
+  function summaryBody(key: string, viewTo: string, viewLabel: string) {
+    const st = summaryWidgets[key]
+    if (!st) return <p className="p-5 text-sm text-slate-500 dark:text-slate-400">Loading…</p>
+    return (
+      <div className="space-y-3 p-5">
+        {st.rows.length > 0 && <StatsRows rows={st.rows} />}
+        {st.extraRows && st.extraRows.length > 0 && <StatsRows rows={st.extraRows} />}
+        {st.note && <p className="text-xs text-slate-500 dark:text-slate-400">{st.note}</p>}
+        <Link to={viewTo} className="inline-block text-sm font-medium text-teal-600 hover:underline">
+          {viewLabel} →
+        </Link>
+      </div>
+    )
+  }
+
   function renderZoneB(w: WidgetEntry) {
     const props = cardProps(w, 'cards')
     const mode = displayModeFor(layout, w)
+    const chart = chartTypeFor(layout, w)
     const tick = TEXT_SIZE_SCALE[textSizeFor(layout, w.key)].tick
     switch (w.key) {
       case 'posture': {
@@ -1206,6 +1608,17 @@ export default function Dashboard() {
         const lastFive = [...posture.history]
           .sort((a, b) => new Date(b.computed_at || 0).getTime() - new Date(a.computed_at || 0).getTime())
           .slice(0, 5)
+        const posturePoints = [...postureHistoryInRange]
+          .reverse()
+          .map((h) => ({ date: (h.computed_at || '').slice(0, 16).replace('T', ' '), value: h.score }))
+        const postureChart =
+          postureHistoryInRange.length === 0 ? (
+            <p className="text-sm text-slate-500 dark:text-slate-400">No score history yet — history is recorded whenever a scan completes.</p>
+          ) : chart === 'line' || chart === 'bar' ? (
+            seriesChart(chart, posturePoints, 'Score', tick, [0, 100], 'h-48')
+          ) : (
+            <PostureHistoryChart history={postureHistoryInRange} fontSize={tick} />
+          )
         const scoreBlock = (
           <div>
             <p className="text-sm font-medium text-slate-500 dark:text-slate-400">Security posture — network score</p>
@@ -1231,7 +1644,7 @@ export default function Dashboard() {
             {mode === 'graphical' ? (
               <div className="p-5">
                 <p className="mb-1 text-xs font-medium text-slate-500 dark:text-slate-400">Score history (recorded when scans complete)</p>
-                <PostureHistoryChart history={postureHistoryInRange} fontSize={tick} />
+                {postureChart}
                 <Link to="/topology" className="mt-2 inline-block text-sm font-medium text-teal-600 hover:underline dark:text-teal-400">
                   View topology map →
                 </Link>
@@ -1261,7 +1674,7 @@ export default function Dashboard() {
                   {scoreBlock}
                   <div className="w-full max-w-md">
                     <p className="mb-1 text-xs font-medium text-slate-500 dark:text-slate-400">Score history (recorded when scans complete)</p>
-                    <PostureHistoryChart history={postureHistoryInRange} fontSize={tick} />
+                    {postureChart}
                   </div>
                 </div>
                 <Link to="/topology" className="mt-2 inline-block text-sm font-medium text-teal-600 hover:underline dark:text-teal-400">
@@ -1301,7 +1714,11 @@ export default function Dashboard() {
             {chartBody(
               mode,
               hasTrendData,
-              <TrendChart data={trend} fontSize={tick} />,
+              chart === 'trend' || !chart ? (
+                <TrendChart data={trend} fontSize={tick} />
+              ) : (
+                seriesChart(chart, trend.map((pt) => ({ date: pt.date, value: pt.count })), 'Hosts discovered', tick)
+              ),
               trend.map((p) => ({ label: p.date, value: `${p.count} host${p.count === 1 ? '' : 's'}` })),
               <EmptyState title="No discovery data yet" sub="Run a scan to populate the trend." />,
             )}
@@ -1313,7 +1730,15 @@ export default function Dashboard() {
             {chartBody(
               mode,
               !!(stats && stats.top_ports.length),
-              <TopPortsChart data={(stats?.top_ports ?? []).slice(0, 10)} fontSize={tick} onSelect={(port) => navigate(`/ports?port=${port}`)} />,
+              chart === 'pie' ? (
+                <GenericPieChart
+                  data={(stats?.top_ports ?? []).slice(0, 10).map((pt) => ({ label: `Port ${pt.port}`, value: pt.count }))}
+                  fontSize={tick}
+                  onSelect={(label) => navigate(`/ports?port=${label.replace('Port ', '')}`)}
+                />
+              ) : (
+                <TopPortsChart data={(stats?.top_ports ?? []).slice(0, 10)} fontSize={tick} onSelect={(port) => navigate(`/ports?port=${port}`)} />
+              ),
               (stats?.top_ports ?? []).slice(0, 10).map((p) => ({ label: `Port ${p.port}`, value: `${p.count} host${p.count === 1 ? '' : 's'}` })),
               <EmptyState title="No open ports yet" sub="Run a scan to discover open ports." />,
             )}
@@ -1325,7 +1750,15 @@ export default function Dashboard() {
             {chartBody(
               mode,
               !!(stats && stats.os_distribution.length),
-              <OsPieChart data={stats?.os_distribution ?? []} fontSize={tick} onSelect={(os) => navigate(`/inventory?os=${encodeURIComponent(os)}`)} />,
+              chart === 'bar' ? (
+                <GenericBarChart
+                  data={(stats?.os_distribution ?? []).map((o) => ({ label: o.os, value: o.count }))}
+                  fontSize={tick}
+                  onSelect={(os) => navigate(`/inventory?os=${encodeURIComponent(os)}`)}
+                />
+              ) : (
+                <OsPieChart data={stats?.os_distribution ?? []} fontSize={tick} onSelect={(os) => navigate(`/inventory?os=${encodeURIComponent(os)}`)} />
+              ),
               (stats?.os_distribution ?? []).map((o) => ({ label: o.os, value: String(o.count) })),
               <EmptyState title="No OS data yet" sub="Enable OS detection in a scan profile." />,
             )}
@@ -1337,7 +1770,19 @@ export default function Dashboard() {
             {chartBody(
               mode,
               !!(stats && stats.completed_scans + stats.failed_scans + stats.running_scans > 0),
-              <OutcomeChart completed={stats?.completed_scans ?? 0} failed={stats?.failed_scans ?? 0} running={stats?.running_scans ?? 0} fontSize={tick} />,
+              chart === 'bar' ? (
+                <GenericBarChart
+                  data={[
+                    { label: 'Completed', value: stats?.completed_scans ?? 0 },
+                    { label: 'Failed', value: stats?.failed_scans ?? 0 },
+                    { label: 'Running', value: stats?.running_scans ?? 0 },
+                  ]}
+                  colours={['#22c55e', '#ef4444', '#f59e0b']}
+                  fontSize={tick}
+                />
+              ) : (
+                <OutcomeChart completed={stats?.completed_scans ?? 0} failed={stats?.failed_scans ?? 0} running={stats?.running_scans ?? 0} fontSize={tick} />
+              ),
               [
                 { label: 'Completed', value: String(stats?.completed_scans ?? 0) },
                 { label: 'Failed', value: String(stats?.failed_scans ?? 0) },
@@ -1353,7 +1798,19 @@ export default function Dashboard() {
             {chartBody(
               mode,
               !!(findingsSummary && findingsSummary.total > 0),
-              <SeverityDonut summary={findingsSummary!} fontSize={tick} onSelect={(sev) => navigate(`/vulnerabilities?severity=${sev}`)} />,
+              chart === 'bar' ? (
+                <GenericBarChart
+                  data={(['critical', 'high', 'medium', 'low', 'info'] as const).map((sev) => ({
+                    label: sev[0].toUpperCase() + sev.slice(1),
+                    value: findingsSummary?.[sev] ?? 0,
+                  }))}
+                  colours={(['critical', 'high', 'medium', 'low', 'info'] as const).map((sev) => SEVERITY_HEX[sev])}
+                  fontSize={tick}
+                  onSelect={(label) => navigate(`/vulnerabilities?severity=${label.toLowerCase()}`)}
+                />
+              ) : (
+                <SeverityDonut summary={findingsSummary!} fontSize={tick} onSelect={(sev) => navigate(`/vulnerabilities?severity=${sev}`)} />
+              ),
               findingsSummary
                 ? [
                     { label: 'Critical', value: String(findingsSummary.critical) },
@@ -1378,7 +1835,15 @@ export default function Dashboard() {
             {chartBody(
               mode,
               topServices.length > 0,
-              <TopServicesChart data={topServices} fontSize={tick} onSelect={(service) => navigate(`/services?service=${encodeURIComponent(service)}`)} />,
+              chart === 'pie' ? (
+                <GenericPieChart
+                  data={topServices.map((sv) => ({ label: sv.service, value: sv.count }))}
+                  fontSize={tick}
+                  onSelect={(service) => navigate(`/services?service=${encodeURIComponent(service)}`)}
+                />
+              ) : (
+                <TopServicesChart data={topServices} fontSize={tick} onSelect={(service) => navigate(`/services?service=${encodeURIComponent(service)}`)} />
+              ),
               topServices.map((s) => ({ label: s.service, value: `${s.count} host${s.count === 1 ? '' : 's'}` })),
               <EmptyState title="No services discovered yet" sub="Run a scan with service detection enabled." />,
             )}
@@ -1468,6 +1933,24 @@ export default function Dashboard() {
             <NetBoxLookupWidget />
           </WidgetCard>
         )
+      case 'netbox-writeback':
+        return (
+          <WidgetCard key={w.key} {...props}>
+            <NetBoxWritebackWidget />
+          </WidgetCard>
+        )
+      case 'radius-server':
+        return (
+          <WidgetCard key={w.key} {...props}>
+            <RadiusServerWidget />
+          </WidgetCard>
+        )
+      case 'tacacs-server':
+        return (
+          <WidgetCard key={w.key} {...props}>
+            <TacacsServerWidget />
+          </WidgetCard>
+        )
       case 'master-scan-progress':
         return (
           <WidgetCard key={w.key} {...props}>
@@ -1477,15 +1960,20 @@ export default function Dashboard() {
       case 'patch-status': {
         if (!patchSummary) return null
         const counts = patchSummary.counts ?? {}
+        const rows = PATCH_STATES.map((st) => ({
+          label: PATCH_STATE_LABELS[st],
+          value: String(counts[st] ?? 0),
+        }))
         return (
           <WidgetCard key={w.key} {...props}>
-            <div className="space-y-3 p-5">
-              <StatsRows
-                rows={PATCH_STATES.map((st) => ({
-                  label: PATCH_STATE_LABELS[st],
-                  value: String(counts[st] ?? 0),
-                }))}
-              />
+            {chartBody(
+              mode,
+              true,
+              categoryChart(chart, rows.map((r) => ({ label: r.label, value: Number(r.value) })), tick),
+              rows,
+              <EmptyState title="No patch data yet" />,
+            )}
+            <div className="space-y-3 px-5 pb-5">
               <div className="flex flex-wrap gap-1.5">
                 {PATCH_STATES.map((st) => (
                   <Link key={st} to={`/patches?state=${st}`} title={`Show ${PATCH_STATE_LABELS[st].toLowerCase()} devices`}>
@@ -1509,15 +1997,26 @@ export default function Dashboard() {
       case 'config-drift-summary': {
         if (!driftSummary) return null
         const counts = driftSummary.counts
+        const rows = (['critical', 'high', 'medium', 'low', 'info'] as const).map((sev) => ({
+          label: DRIFT_STATE_LABELS[sev],
+          value: String(counts[sev] ?? 0),
+        }))
         return (
           <WidgetCard key={w.key} {...props}>
-            <div className="space-y-3 p-5">
-              <StatsRows
-                rows={(['critical', 'high', 'medium', 'low', 'info'] as const).map((sev) => ({
-                  label: DRIFT_STATE_LABELS[sev],
-                  value: String(counts[sev] ?? 0),
-                }))}
-              />
+            {chartBody(
+              mode,
+              true,
+              categoryChart(
+                chart,
+                rows.map((r) => ({ label: r.label, value: Number(r.value) })),
+                tick,
+                undefined,
+                (['critical', 'high', 'medium', 'low', 'info'] as const).map((sev) => SEVERITY_HEX[sev]),
+              ),
+              rows,
+              <EmptyState title="No drift data yet" />,
+            )}
+            <div className="space-y-3 px-5 pb-5">
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {driftSummary.devices} device{driftSummary.devices === 1 ? '' : 's'} with open drift findings
                 {driftSummary.total > 0 ? ` (of ${driftSummary.total} collected)` : ''}
@@ -1535,22 +2034,34 @@ export default function Dashboard() {
         const up = sources.filter((s) => s.enabled && s.status === 'ok').length
         const down = sources.filter((s) => s.enabled && s.status !== 'ok').length
         const disabled = sources.filter((s) => !s.enabled).length
+        const rows = [
+          { label: 'Sources up', value: String(up) },
+          { label: 'Sources down', value: String(down) },
+          { label: 'Active alerts (24h)', value: String(syslogOverview?.active_alerts ?? 0) },
+          { label: 'Reviews pending', value: String(syslogOverview?.pending_reviews ?? 0) },
+        ]
+        const chartEl = syslogSeries?.error ? (
+          <p className="text-sm text-slate-500 dark:text-slate-400">Messages chart could not be loaded for the selected range.</p>
+        ) : syslogSeries && syslogSeries.points.some((pt) => pt.value > 0) ? (
+          seriesChart(chart, syslogSeries.points, 'Messages', tick)
+        ) : (
+          <p className="text-sm text-slate-500 dark:text-slate-400">No messages in the selected range.</p>
+        )
         return (
           <WidgetCard key={w.key} {...props}>
-            <div className="space-y-3 p-5">
-              <StatsRows
-                rows={[
-                  { label: 'Sources up', value: String(up) },
-                  { label: 'Sources down', value: String(down) },
-                  { label: 'Active alerts (24h)', value: String(syslogOverview?.active_alerts ?? 0) },
-                  { label: 'Reviews pending', value: String(syslogOverview?.pending_reviews ?? 0) },
-                ]}
-              />
+            {chartBody(mode, true, chartEl, rows, <EmptyState title="No syslog data yet" />)}
+            <div className="space-y-3 px-5 pb-5">
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {syslogStatus?.enabled ? 'Receiver enabled' : 'Receiver disabled'}
                 {disabled > 0 ? ` · ${disabled} source${disabled === 1 ? '' : 's'} disabled` : ''}
                 {syslogStatus?.receiver?.received != null ? ` · ${syslogStatus.receiver.received.toLocaleString('en-GB')} messages received` : ''}
               </p>
+              {mode !== 'stats' && syslogSeries && !syslogSeries.error && (
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Messages per {syslogSeries.bucketHours === 1 ? 'hour' : `${syslogSeries.bucketHours} hours`} in the selected range.
+                  {syslogSeries.truncated ? ' Based on the newest 1,000 rollup rows in range — totals may be incomplete.' : ''}
+                </p>
+              )}
               <Link to="/syslog-ingest" className="inline-block text-sm font-medium text-teal-600 hover:underline">
                 View syslog ingest →
               </Link>
@@ -1560,18 +2071,29 @@ export default function Dashboard() {
       }
       case 'flow-summary': {
         if (!flowSummary) return null
+        const rows = [
+          { label: 'Flows in the last hour', value: String(flowSummary.flowsLastHour ?? 0) },
+          ...flowSummary.topTalkers.map((t) => ({ label: t.ip, value: String(t.count) })),
+        ]
+        const chartEl = flowSeries?.error ? (
+          <p className="text-sm text-slate-500 dark:text-slate-400">Flow chart could not be loaded for the selected range.</p>
+        ) : flowSeries && flowSeries.points.some((pt) => pt.value > 0) ? (
+          seriesChart(chart, flowSeries.points, 'Flows', tick)
+        ) : (
+          <p className="text-sm text-slate-500 dark:text-slate-400">No flows in the selected range.</p>
+        )
         return (
           <WidgetCard key={w.key} {...props}>
-            <div className="space-y-3 p-5">
-              <StatsRows
-                rows={[
-                  { label: 'Flows in the last hour', value: String(flowSummary.flowsLastHour ?? 0) },
-                  ...flowSummary.topTalkers.map((t) => ({ label: t.ip, value: String(t.count) })),
-                ]}
-              />
+            {chartBody(mode, true, chartEl, rows, <EmptyState title="No flow data yet" />)}
+            <div className="space-y-3 px-5 pb-5">
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 Top talkers are the busiest source IPs in the newest 500 records.
               </p>
+              {mode !== 'stats' && flowSeries && !flowSeries.error && (
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Flows per {flowSeries.bucketHours === 1 ? 'hour' : `${flowSeries.bucketHours} hours`} in the selected range.
+                </p>
+              )}
               <Link to="/flow" className="inline-block text-sm font-medium text-teal-600 hover:underline">
                 View flow records →
               </Link>
@@ -1581,10 +2103,9 @@ export default function Dashboard() {
       }
       // 1.30.5 NetFlow widgets (brief §5.3): four widgets ADDITIONAL
       // to flow-summary, fed by one GET /traffic/overview (24h).
-      // Standard chart components (GenericBarChart / GenericLineChart)
-      // so the later chart-type picker build can adopt them; the
-      // display mode (stats / graphical / both) comes from the
-      // widget layout, via chartBody. Each links to /traffic.
+      // Chart form (1.30.20 picker): talkers/apps/domains bar or
+      // pie, over-time trend/line/bar (line default preserved).
+      // Display mode comes from the layout via chartBody.
       case 'traffic-top-talkers': {
         if (!trafficOverview) return null
         const rows = trafficOverview.top_talkers.slice(0, 5).map((t) => ({
@@ -1593,7 +2114,7 @@ export default function Dashboard() {
         return (
           <WidgetCard key={w.key} {...props}>
             {chartBody(mode, rows.length > 0,
-              <GenericBarChart data={trafficOverview.top_talkers.slice(0, 8).map((t) => ({ label: t.device_name || t.src_ip, value: t.bytes }))} />,
+              categoryChart(chart, trafficOverview.top_talkers.slice(0, 8).map((t) => ({ label: t.device_name || t.src_ip, value: t.bytes })), tick),
               rows,
               <EmptyState title="No traffic in the last 24 hours" />)}
             <div className="px-5 pb-4">
@@ -1612,7 +2133,7 @@ export default function Dashboard() {
         return (
           <WidgetCard key={w.key} {...props}>
             {chartBody(mode, rows.length > 0,
-              <GenericBarChart data={trafficOverview.top_apps.slice(0, 8).map((a) => ({ label: a.app_label, value: a.bytes }))} />,
+              categoryChart(chart, trafficOverview.top_apps.slice(0, 8).map((a) => ({ label: a.app_label, value: a.bytes })), tick),
               rows,
               <EmptyState title="No applications in the last 24 hours" />)}
             <div className="px-5 pb-4">
@@ -1631,7 +2152,7 @@ export default function Dashboard() {
         return (
           <WidgetCard key={w.key} {...props}>
             {chartBody(mode, trafficOverview.series.length > 0,
-              <GenericLineChart data={trafficOverview.series.map((p) => ({ date: p.bucket, value: p.bytes }))} name="Bytes" />,
+              seriesChart(chart, trafficOverview.series.map((p) => ({ date: bucketLabel(p.bucket), value: p.bytes })), 'Bytes', tick),
               rows,
               <EmptyState title="No traffic in the last 24 hours" />)}
             <div className="px-5 pb-4">
@@ -1650,7 +2171,7 @@ export default function Dashboard() {
         return (
           <WidgetCard key={w.key} {...props}>
             {chartBody(mode, rows.length > 0,
-              <GenericBarChart data={trafficOverview.top_domains.slice(0, 8).map((d) => ({ label: d.domain, value: d.bytes }))} />,
+              categoryChart(chart, trafficOverview.top_domains.slice(0, 8).map((d) => ({ label: d.domain, value: d.bytes })), tick),
               rows,
               <EmptyState title="No domains matched in the last 24 hours" />)}
             <div className="px-5 pb-4">
@@ -1661,6 +2182,63 @@ export default function Dashboard() {
           </WidgetCard>
         )
       }
+      // 1.30.20: Deep Discovery method widgets + threat feeds +
+      // network map. Data/state come from summaryWidgets (fetched
+      // only when visible/permitted); each links to its page.
+      case 'neighbours-summary':
+        return (
+          <WidgetCard key={w.key} {...props}>
+            {summaryBody(w.key, '/neighbours', 'View neighbours')}
+          </WidgetCard>
+        )
+      case 'firewall-summary':
+        return (
+          <WidgetCard key={w.key} {...props}>
+            {summaryBody(w.key, '/firewall-engine', 'View firewall')}
+          </WidgetCard>
+        )
+      case 'sweep-summary':
+        return (
+          <WidgetCard key={w.key} {...props}>
+            {summaryBody(w.key, '/sweep', 'View LAN sweep')}
+          </WidgetCard>
+        )
+      case 'wmi-summary':
+        return (
+          <WidgetCard key={w.key} {...props}>
+            {summaryBody(w.key, '/wmi', 'View WMI')}
+          </WidgetCard>
+        )
+      case 'zeroconf-summary':
+        return (
+          <WidgetCard key={w.key} {...props}>
+            {summaryBody(w.key, '/zeroconf', 'View mDNS / SSDP')}
+          </WidgetCard>
+        )
+      case 'banner-summary':
+        return (
+          <WidgetCard key={w.key} {...props}>
+            {summaryBody(w.key, '/banner', 'View banner')}
+          </WidgetCard>
+        )
+      case 'correlation-summary':
+        return (
+          <WidgetCard key={w.key} {...props}>
+            {summaryBody(w.key, '/correlation', 'View correlation')}
+          </WidgetCard>
+        )
+      case 'ioc-summary':
+        return (
+          <WidgetCard key={w.key} {...props}>
+            {summaryBody(w.key, '/cve-watch', 'View CVE watch')}
+          </WidgetCard>
+        )
+      case 'topology-summary':
+        return (
+          <WidgetCard key={w.key} {...props}>
+            {summaryBody(w.key, '/topology', 'View topology')}
+          </WidgetCard>
+        )
       case 'upcoming-scans':
         return (
           <WidgetCard key={w.key} {...props}>

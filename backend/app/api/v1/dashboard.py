@@ -130,11 +130,12 @@ NMAP_SCAN_TYPES = ("quick", "standard", "full", "udp", "service", "os",
 # The five tabbed engines that write findings (FINDING_SOURCES has no
 # prowler — Prowler's live proof is still outstanding, so its card
 # has no findings section and its badge is always null).
-FINDING_SLUGS = ("whatweb", "nikto", "gobuster", "ffuf", "snmp")
+FINDING_SLUGS = ("whatweb", "nikto", "gobuster", "ffuf", "snmp", "netexec",
+                 "bloodhound")
 # The three engines whose runs denormalise counts worth totalling.
 FOUND_SLUGS = ("harvester", "amass", "subfinder")
 # The two engines whose result rows carry a `kind` worth grouping by.
-KIND_SLUGS = ("massdns", "snmp")
+KIND_SLUGS = ("massdns", "snmp", "netexec", "bloodhound", "traceroute")
 
 
 def _tab_gate(db: Session, user: User, slug: str) -> None:
@@ -385,7 +386,7 @@ def dashboard_tabs(db: Session = Depends(get_db),
     tabs in TAB_ORDER. A tab is visible only when the caller holds
     its permission and the engine is on (Nmap is always on). The
     Deep Discovery group tab (1.30.1 D2) is visible when the caller
-    holds any of its three widgets' permissions and any of the three
+    holds any of its ten widgets' permissions and any of the ten
     engines is on; it carries no running dot or critical badge."""
     perms = user_permissions(user)
     tabs_state = parse_dashboard_tabs(
@@ -400,8 +401,8 @@ def dashboard_tabs(db: Session = Depends(get_db),
     for slug in TAB_ORDER:
         if slug == "deep-discovery":
             # 1.30.1 D2: a group tab — visible when the caller holds
-            # at least one of the three widgets' permissions and at
-            # least one of the three engines is on. No run/finding
+            # at least one of the ten widgets' permissions and at
+            # least one of the ten engines is on. No run/finding
             # badge: the tab has no runs of its own.
             if not any(p in perms for p in DEEP_DISCOVERY_PERMISSIONS):
                 continue

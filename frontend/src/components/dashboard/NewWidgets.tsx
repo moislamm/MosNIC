@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { api, asArray, getErrorMessage, listEngineRuns } from '../../api/client'
 import type { EngineRun, FindingsSummary, Scan, Schedule } from '../../api/types'
 import { Badge, EmptyState, formatDateTime, statusColor } from '../ui'
 import { usePermissions } from '../../context/AuthContext'
+import { usePoll } from '../usePoll'
 
 /**
  * The four new dashboard widgets (brief §4.1–§4.4).
@@ -294,6 +295,117 @@ export function NetBoxLookupWidget() {
   )
 }
 
+/* ---------------- netbox-writeback (1.35.0) ---------------- */
+
+export function NetBoxWritebackWidget() {
+  const [status, setStatus] = useState<{
+    enabled?: boolean
+    mode?: string
+    configured?: boolean
+    unresolved_open?: number
+    object_links?: number
+    effective_object_types?: string[]
+    scope_presets?: number
+    default_site_name?: string
+    use_default_site?: boolean
+    latest_scope?: { site_label?: string; slugs_label?: string }
+    schedule?: { enabled?: boolean; auto_apply?: boolean; next_run_local?: string | null }
+    latest_run?: { status: string } | null
+  } | null>(null)
+  useEffect(() => {
+    api
+      .get('/netbox/writeback/status')
+      .then((s) => setStatus(s as typeof status))
+      .catch(() => setStatus({ configured: false }))
+  }, [])
+  if (!status) return <div className="p-4 text-sm text-slate-500">Loading…</div>
+  return (
+    <div className="p-4 text-sm">
+      <p>
+        {status.enabled ? <Badge color="green">On</Badge> : <Badge color="amber">Off</Badge>}{' '}
+        Mode {status.mode ?? 'review'}
+        {status.configured ? '' : ' · not configured'}
+      </p>
+      <p className="mt-2 text-slate-500 dark:text-slate-400">
+        Writing back {(status.effective_object_types ?? []).join(', ') || 'nothing'} ·{' '}
+        {status.object_links ?? 0} stored NetBox link(s) · {status.unresolved_open ?? 0} unresolved · {status.scope_presets ?? 0} scan-IP scope preset(s)
+        {status.default_site_name
+          ? ` · default site ${status.default_site_name}${status.use_default_site ? '' : ' (not used for unmapped)'}`
+          : ' · no default site'}
+        {status.latest_scope?.site_label
+          ? ` · last run site: ${status.latest_scope.site_label}`
+          : ''}
+        {status.latest_scope?.slugs_label
+          ? ` · slugs: ${status.latest_scope.slugs_label}`
+          : ''}
+        {status.schedule
+          ? ` · schedule ${status.schedule.enabled ? `on, next ${status.schedule.next_run_local ?? '—'}` : 'off'}${status.schedule.auto_apply ? ', auto-apply on' : ', dry-run only'}`
+          : ''}
+        {status.latest_run ? ` · last run ${status.latest_run.status}` : ' · no runs yet'}
+      </p>
+      <Link to="/netbox?tab=writeback" className="mt-2 inline-block text-sm font-medium text-teal-600 hover:underline">
+        Open write-back →
+      </Link>
+    </div>
+  )
+}
+
+/* ---------------- radius-server (1.37.0) ---------------- */
+
+export function RadiusServerWidget() {
+  const [status, setStatus] = useState<any>(null)
+  useEffect(() => {
+    api.get('/radius-server/status')
+      .then((s) => setStatus(s as any))
+      .catch(() => setStatus({ enabled: false, counts: {} }))
+  }, [])
+  if (!status) return <div className="p-4 text-sm text-slate-500">Loading…</div>
+  const c = status.counts ?? {}
+  return (
+    <div className="p-4 text-sm">
+      <p>{status.enabled ? <Badge color="green">On (desired)</Badge>
+        : <Badge color="amber">Off</Badge>}{' '}
+        {c.clients ?? 0} NAS client(s) · {c.active_sessions ?? 0} active session(s)</p>
+      <p className="mt-2 text-slate-500 dark:text-slate-400">
+        Recent accepts {c.recent_accepts ?? 0} / rejects {c.recent_rejects ?? 0}
+        {(status.certificates_expiring_30d?.length ?? 0) > 0
+          ? ` · certificates expiring soon: ${status.certificates_expiring_30d.join(', ')}` : ''}
+      </p>
+      <Link to="/radius-server" className="mt-2 inline-block text-sm font-medium text-teal-600 hover:underline">
+        Open RADIUS server →
+      </Link>
+    </div>
+  )
+}
+
+
+/* ---------------- tacacs-server (1.38.0) ---------------- */
+
+export function TacacsServerWidget() {
+  const [status, setStatus] = useState<any>(null)
+  useEffect(() => {
+    api.get('/tacacs-server/status')
+      .then((s) => setStatus(s as any))
+      .catch(() => setStatus({ enabled: false, counts: {} }))
+  }, [])
+  if (!status) return <div className="p-4 text-sm text-slate-500">Loading…</div>
+  const c = status.counts ?? {}
+  return (
+    <div className="p-4 text-sm">
+      <p>{status.enabled ? <Badge color="green">On (desired)</Badge>
+        : <Badge color="amber">Off</Badge>}{' '}
+        {c.enabled_clients ?? 0} device client(s) · {c.enabled_users ?? 0} user(s)</p>
+      <p className="mt-2 text-slate-500 dark:text-slate-400">
+        Auth failures (24h) {c.recent_auth_failures_24h ?? 0} ·
+        accounting events {c.events ?? 0}
+      </p>
+      <Link to="/tacacs-server" className="mt-2 inline-block text-sm font-medium text-teal-600 hover:underline">
+        Open TACACS+ server →
+      </Link>
+    </div>
+  )
+}
+
 /* ---------------- master-scan-progress (§4.3) ---------------- */
 
 interface MasterStage {
@@ -330,7 +442,6 @@ export function MasterScanProgressWidget({ from, to }: { from: string; to: strin
   const [detail, setDetail] = useState<MasterRun | null>(null)
   const [outsideRange, setOutsideRange] = useState(false)
   const [state, setState] = useState<'loading' | 'unavailable' | 'off' | 'empty' | 'ok'>('loading')
-  const timer = useRef<number | null>(null)
 
   useEffect(() => {
     let cancelled = false
@@ -364,40 +475,25 @@ export function MasterScanProgressWidget({ from, to }: { from: string; to: strin
     }
   }, [from, to])
 
-  // 5-second polling ONLY while the run is active; stops when terminal or hidden.
+  // 5-second polling ONLY while the run is active; usePoll adds
+  // in-flight + hidden-tab guards, and polling stops once the
+  // detail says the run is terminal (1.35.3).
+  const fetchDetail = useCallback(async () => {
+    if (!run) return
+    try {
+      setDetail(await api.get<MasterRun>(`/master-scans/${run.id}`))
+    } catch {
+      // A failed poll leaves the last known state in place.
+    }
+  }, [run])
   useEffect(() => {
-    if (!run || state !== 'ok') return
-    let cancelled = false
-    const fetchDetail = async () => {
-      try {
-        const d = await api.get<MasterRun>(`/master-scans/${run.id}`)
-        if (!cancelled) setDetail(d)
-      } catch {
-        // A failed poll leaves the last known state in place.
-      }
-    }
-    void fetchDetail()
-    if (runIsActive(run)) {
-      timer.current = window.setInterval(() => {
-        void fetchDetail()
-      }, 5000)
-    }
-    return () => {
-      cancelled = true
-      if (timer.current !== null) {
-        window.clearInterval(timer.current)
-        timer.current = null
-      }
-    }
-  }, [run, state])
-
-  // Stop polling once the detail says the run is terminal.
-  useEffect(() => {
-    if (detail && !runIsActive(detail) && timer.current !== null) {
-      window.clearInterval(timer.current)
-      timer.current = null
-    }
-  }, [detail])
+    if (run && state === 'ok') void fetchDetail()
+  }, [run, state, fetchDetail])
+  usePoll(
+    fetchDetail,
+    5000,
+    !!run && state === 'ok' && runIsActive(run) && !(detail && !runIsActive(detail)),
+  )
 
   if (state === 'loading') return <p className="p-4 text-sm text-slate-500">Loading Master Scan…</p>
   if (state === 'unavailable') {
@@ -422,7 +518,7 @@ export function MasterScanProgressWidget({ from, to }: { from: string; to: strin
           sub="A master scan runs every tool in turn and reports on the whole run."
           action={
             hasPermission('masterscan.run') ? (
-              <Link to="/scans/new" className="text-sm font-medium text-teal-600 hover:underline">
+              <Link to="/master-scans" className="text-sm font-medium text-teal-600 hover:underline">
                 Start one →
               </Link>
             ) : undefined

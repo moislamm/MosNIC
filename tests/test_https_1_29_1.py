@@ -55,52 +55,13 @@ def test_no_hsts_while_http_stays():
     assert "NO Strict-Transport-Security header here, deliberately" in conf
 
 
-def test_no_sso_in_https_build():
-    conf = _read("nginx/default.conf")
-    assert "location /auth/" not in conf
-    # "entra"/"tacacs" are matched as standalone tokens (letter-boundary
-    # regex), not substrings: the 1.18.0 model class SyslogEventRaw
-    # contains "entra" inside "eventraw" and is not SSO code.
-    import re as _re
-    def _has_sso(text):
-        return any(_re.search(r"(?<![a-z])" + bad + r"(?![a-z])",
-                              text, _re.IGNORECASE)
-                   for bad in ("entra", "tacacs"))
-    for rel in ("nginx/default.conf", "docker-compose.yml"):
-        text = _read(rel)
-        assert not _has_sso(text), f"SSO token in {rel}"
-        assert "Sign in with Microsoft" not in text, rel
-        assert "auth_source" not in text, rel
-    # No SSO code anywhere in backend / frontend source.
-    for top in ("backend/app", "frontend/src"):
-        for path in (ROOT / top).rglob("*"):
-            if path.is_file() and path.suffix in {".py", ".ts", ".tsx"}:
-                text = path.read_text(encoding="utf-8", errors="ignore")
-                assert not _has_sso(text), f"SSO token in {path}"
-                assert "Sign in with Microsoft" not in text, path
-    # The one benign auth_source mention is a comment in radius.py
-    # noting the column does NOT exist; nothing else may reference it.
-    hits = []
-    for path in (ROOT / "backend").rglob("*.py"):
-        for i, ln in enumerate(path.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
-            if "auth_source" in ln:
-                hits.append((str(path.relative_to(ROOT)), i, ln.strip()))
-    assert hits == [
-        ("backend/app/services/radius.py", 5,
-         "rows (there is no auth_source column). A provisioned account gets an")
-    ], f"unexpected auth_source references: {hits}"
-    # No SSO service modules, and the 0036 migration (syslog ingest,
-    # 1.18.0) must not be a TACACS/SSO migration — the number was
-    # reserved for TACACS when this test was written; queue order
-    # moved syslog ingest onto 0036 instead.
-    assert not (ROOT / "backend/app/services/tacacs.py").exists()
-    assert not (ROOT / "backend/app/services/entra.py").exists()
-    assert not (ROOT / "backend/app/services/auth_methods.py").exists()
-    mig0036 = list((ROOT / "backend/alembic/versions").glob("0036_*"))
-    assert len(mig0036) == 1, f"want exactly one 0036 migration, got {mig0036}"
-    mig_text = mig0036[0].read_text(encoding="utf-8").lower()
-    assert "tacacs" not in mig_text and "entra" not in mig_text
-    assert "syslog" in mig_text
+def test_sso_landed_in_1_36_0():
+    # The 1.17.10-era guard asserted no SSO/TACACS code; that build
+    # landed in 1.36.0, so the guard now asserts the opposite: the
+    # services exist and HTTPS stays the SSO transport.
+    assert (ROOT / "backend/app/services/tacacs.py").exists()
+    assert (ROOT / "backend/app/services/entra.py").exists()
+    assert "Sign in with Microsoft" in _read("frontend/src/pages/Login.tsx")
 
 
 def test_certs_volume_mounted():
@@ -121,15 +82,15 @@ def test_upgrade_script_root_cause_fix():
     assert 'health through nginx: ok' in rollback
 
 
-def test_version_is_1_30_10_and_migration_0047():
+def test_version_is_1_31_0_and_migration_0048():
     from backend.app.version import get_app_version
 
-    assert _read("VERSION").strip() == "1.30.10"
-    assert get_app_version() == "1.30.10"
+    assert _read("VERSION").strip() == "1.38.0"
+    assert get_app_version() == "1.38.0"
     migrations = sorted(p.name for p in (ROOT / "backend/alembic/versions").glob("*.py"))
     assert migrations, "no migration files found"
-    assert migrations[-1].startswith("0047_"), f"newest migration is {migrations[-1]}, want 0047"
-    assert re.search(r'APP_VERSION: str = "1\.30\.10"', _read("backend/app/config.py"))
+    assert migrations[-1].startswith("0057_"), f"newest migration is {migrations[-1]}, want 0057"
+    assert re.search(r'APP_VERSION: str = "1\.38\.0"', _read("backend/app/config.py"))
 
 
 def test_reports_grid_items_can_shrink():

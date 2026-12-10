@@ -20,113 +20,93 @@ pretending otherwise.
 > MosNIC is a defensive tool for your own infrastructure. See
 > [Security](#security) and [docs/SECURITY.md](docs/SECURITY.md).
 
-> Current version: **1.30.10**.
+> Current version: **1.38.0**.
 
-## What's new — update since 1.17.17
+## What's new — update since 1.30.10
 
-If you last looked at MosNIC at 1.17.17, a lot has landed since.
-The headline changes, in the order they arrived:
+If you last looked at MosNIC at 1.30.10, the headline changes
+since, in the order they arrived. Everything new that can touch
+your network or your logins is **off by default** unless stated.
 
-- **Syslog ingest (1.18–1.19)** — MosNIC now *receives* logs as
-  well as sending them. A dedicated receiver service collects
-  syslog from your own devices (UDP/TCP on host port 5514, TLS on
-  6514), rolls it up by the minute, and keeps raw messages for no
-  more than a day. The Syslog ingest page covers sources, events,
-  alerts and ownership reviews, with filtering across the event
-  rollups. Source kinds cover OPNsense, pfSense, Suricata, Unbound
-  and generic senders, plus enterprise vendor formats: Cisco IOS /
-  NX-OS / ASA, Palo Alto, FortiGate, Juniper, Check Point, Sophos,
-  Meraki, Aruba, VMware, Windows and Linux (CEF and JSON formats
-  are recognised too). Outbound syslog/SIEM streaming from earlier
-  releases is still there.
-- **Per-user scan visibility (1.21)** — users see their own scans
-  and runs; findings follow the visibility of the scan that
-  produced them. Superadmins still see everything.
-- **Date filters (1.22)** — scan history and related lists can be
-  narrowed to a date range instead of scrolling everything.
-- **Threat intelligence — MISP light IOC feeds (1.23)** — MosNIC
-  can download public indicator feeds (CIRCL OSINT, botvrij.eu
-  OSINT and the Spamhaus DROP list) and match them locally against
-  what it sees in logs and traffic. It is a light consumer, not a
-  MISP server: nothing about your network is sent to a feed
-  provider, matching happens on your hardware, and known-benign
-  warning lists suppress false positives. Off by default; enable
-  it in Settings.
-- **Dashboard UX (1.24, 1.26)** — visible drag-to-arrange widgets
-  with mouse resize, display modes, adjustable text and KPI sizes,
-  and columns-per-page control, on top of the existing per-engine
-  dashboard tabs.
-- **Settings UX (1.25)** — collapsible sections and a filter box
-  to find a setting quickly, instead of one long page.
-- **Report branding templates (1.26)** — up to three branding
-  templates (the Default plus two of your own), each with its own
-  logo, organisation name, header/footer text, accent colour and
-  per-report-type section choices. A report keeps the template it
-  was generated with.
-- **Deep Discovery (1.27)** — Netdisco-class discovery built into
-  MosNIC: neighbours (CDP/LLDP), WMI/WinRM for Windows, LAN sweep,
-  mDNS/SSDP, banner grabbing, flow observation, firewall
-  (OPNsense) discovery and SNMP, cross-checked into one device
-  record. Every field carries provenance (which engine supplied
-  it, with what confidence), and disagreements land in a
-  Correlation queue for a human decision — nothing is silently
-  overwritten and devices are never auto-merged. Topology gained
-  combined / L2 / L3 views with confirmed, inferred and observed
-  links drawn differently. See
-  [docs/DEEP_DISCOVERY.md](docs/DEEP_DISCOVERY.md).
-- **Authenticated deep scan & patch tracking (1.28)** — a
-  read-only SSH collector inventories Linux hosts (packages,
-  services, configs) alongside WMI for Windows, and version
-  signals from SSH/WMI/SNMP/banner sources are matched against
-  NVD advisories (with distro-tracker data for backported fixes)
-  to show which devices are behind on updates and which CVE makes
-  it urgent. No version signal means "unknown", never "ok".
-- **Config drift (1.29)** — read-only collection of network-gear
-  configurations (collector models for common switch, firewall,
-  router and wireless-controller families, plus cloud network
-  config), compared nightly against an approved baseline you seed
-  from each device's own config. Differences are listed as
-  findings in plain words. No write logins, and no config is ever
-  pushed back to a device.
-- **Unification (1.30.0–1.30.3)** — one consistent product across
-  engines: an engine that is switched off stays visible in the
-  navigation, greyed out with an "Off" badge, instead of
-  vanishing; Deep Discovery is a single dashboard tab; all engine
-  credentials live in one Credentials home in Settings (scoped
-  run-form → device → group → engine → global, most specific
-  wins); executive reports roll up recommendations, summary,
-  risks, changes, log ingest, config drift, patch and flow
-  summaries by default; and the flow listener auto-resumes after
-  a restart, with a staleness warning when no records have
-  arrived for a while.
-- **Help guides (1.30.4)** — 61 built-in guides, one per page,
-  each in five sections (what it does, what it needs, how to run
-  it, reading the results, common problems), linked from the page
-  itself and indexed on the Help page.
-- **NetFlow traffic analysis (1.30.5–1.30.8)** — a Traffic page
-  over NetFlow / sFlow / IPFIX exporters (UDP 2055 / 6343 /
-  4739): flows rolled up every five minutes into top talkers,
-  applications, domains, unidentified devices and collectors,
-  with domains joined from DNS/SNI evidence in the syslog
-  rollups and optional IOC matching against the threat feeds.
-  Raw flow records are a bounded ring; the page shows rollups,
-  never raw records. Off by default; one toggle in Settings owns
-  both the listener and the aggregator.
-- **Memory hardening (1.30.9)** — the backend's threat-feed cache
-  is now stored in a compact form, the syslog and traffic
-  aggregators process their backlogs in bounded chunks, saved-log
-  imports stream instead of loading whole files, and a
-  superadmin-only process-metrics endpoint reports the backend's
-  memory shape. Large feeds and busy receivers no longer need a
-  bigger memory cap to stay up.
-- **Diagnostics fix (1.30.10)** — process-metrics now estimates
-  the threat-feed cache size structurally instead of traversing
-  roughly 130,000 records on every call, so checking backend
-  memory no longer inflates the process being measured. Snapshot
-  and release artefacts are also excluded from Docker build
-  contexts.
+- **Master Scan (1.30.11)** — one orchestrated run that stages
+  the engines you pick (discovery, vulnerability, deep
+  discovery…) in order, with a single progress view and a
+  combined result. Off by default.
+- **Engine modes & CVE watch (1.30.12–1.30.14)** — engines are
+  grouped into plain-language modes; a CVE watch feed follows
+  new advisories for the vendors/technologies you select, and
+  the topology gained a world map of external endpoints
+  (DB-IP Lite geolocation, downloaded locally).
+- **Dashboard widgets (1.30.20)** — the customisable dashboard
+  grew to a 57-widget registry: per-engine and per-feature
+  widgets (including the new RADIUS/TACACS+ server widgets),
+  drag/resize, per-widget settings and saved layouts.
+- **Multi-vendor firewall (1.31)** — one firewall engine,
+  twelve families: OPNsense, Palo Alto PAN-OS, Fortinet
+  FortiOS, Cisco ASA, Cisco FTD (FMC), Juniper SRX,
+  Check Point, Sophos, SonicWall, WatchGuard, Meraki MX and
+  pfSense. Fingerprint-first: it only collects when the device
+  agrees with the vendor you picked, and records a mismatch
+  instead of guessing. Read-only. Vendor collectors beyond
+  OPNsense are harness-tested; live proof needs your own
+  device and credentials.
+- **NetExec (1.32)** — authenticated Windows/SMB checks in
+  Check / Prove / Full tiers with strict policy gating and a
+  confirmation step. Off by default; no live Windows proof is
+  claimed — validate against your own lab first.
+- **BloodHound CE (1.33)** — Active Directory attack-path
+  collection and graph analysis, with its own internal-only
+  BloodHound/Neo4j/Postgres services (no published ports).
+  Off by default, domain-controller scope by default. The
+  three service passwords are generated by `install.sh`.
+- **Nuclei Full (1.33.1)** — an opt-in, off-by-default full
+  Nuclei template run alongside the curated tiers.
+- **Traceroute + geo map (1.34)** — path tracing with probe
+  types (ICMP/UDP/TCP/HTTP/HTTPS/DNS), Paris mode, per-hop
+  detail, run comparison and a geographic hop map. Off by
+  default; tracing public destinations is a separate toggle.
+- **NetBox write-back (1.35)** — review-first push of
+  discovered devices into NetBox: nothing is written until
+  you approve the diff. Per-run site selection, slug
+  overrides, object-type filters, scan-IP scope and a
+  scheduled run. Off by default; needs a NetBox URL + token.
+- **CVE selection, filters & ticker (1.35.4–1.35.10)** — pick
+  the vendors/technologies the CVE feed watches, advanced
+  filters with saved defaults, and a scrolling header ticker
+  of the newest watched CVEs.
+- **Topology display (1.35.11)** — presets, label/sublabel
+  fields, colour/group dimensions, badges, layers and
+  filters, with per-user saved defaults. Presentation only:
+  it never triggers a scan or invents data.
+- **Performance & stability (1.35.1–1.35.3)** — topology and
+  traffic queries bounded and indexed; measured speed-ups on
+  large inventories.
+- **TACACS+ client + Entra ID SSO (1.36)** — MosNIC logins can
+  authenticate against your TACACS+ server (PAP/ASCII; CHAP
+  is not implemented) and/or Microsoft Entra ID (OIDC + PKCE,
+  group→role mapping, just-in-time users). Method order is
+  RADIUS → TACACS+ → local, and an unreachable server falls
+  through to local — you cannot lock yourself out. Both off
+  by default; Entra needs an app registration and the HTTPS
+  (:8443) base URL. TACACS+ body obfuscation is not
+  encryption: trusted LAN only.
+- **RADIUS server (1.37)** — MosNIC can *be* your RADIUS
+  server: managed FreeRADIUS with users, groups, clients,
+  policies, certificates and accounting, generated config
+  versions and masked secrets. Off by default; the daemon is
+  a compose profile (`radius`, UDP 1812/1813) you start
+  explicitly. Keep a local break-glass admin on every NAS and
+  never WAN-forward RADIUS.
+- **TACACS+ server (1.38)** — the same for TACACS+: managed
+  tac_plus-ng with users, groups, clients, AV profiles,
+  command policies, config versions and accounting export.
+  Off by default; the daemon is a compose profile (`tacacs`,
+  TCP 49) you start explicitly, and enabling it in the UI
+  publishes no listener by itself. Real-daemon wire proof
+  against a live network device is still pending — validate
+  in a lab before relying on it.
 
-Everything from 1.17.17 and earlier — inventory, vulnerability
+Everything from 1.30.10 and earlier — inventory, vulnerability
 scanning, posture scoring, reports, roles, scheduled scans and
 the rest — is still there; see [Features](#features).
 
@@ -274,7 +254,7 @@ A small sample findings export (same demo data) is in
   and text/KPI sizes) with one tab per engine plus Global and
   Deep Discovery tabs, and badges showing what changed since
   your last visit.
-- **Help guides** — 61 built-in guides, one per page, in five
+- **Help guides** — 76 built-in guides, one per page, in five
   plain-language sections each.
 - **Global search** — one search box across devices, scans,
   findings, ports and reports.
@@ -296,7 +276,7 @@ A small sample findings export (same demo data) is in
   every resolved address is still subject to the scope rules in
   [Security](#security).
 - **Roles & access control** — four built-in roles
-  (junior / senior / manager / superadmin) with 212 granular
+  (junior / senior / manager / superadmin) with granular
   permissions, plus custom roles you can create, clone and edit.
   Role changes apply immediately. A denied action tells you
   exactly which permission is missing. Engines that are switched
@@ -304,14 +284,36 @@ A small sample findings export (same demo data) is in
   disappearing.
 - **Authentication** — first-run setup wizard (no default admin,
   no default password), JWT sessions, TOTP two-factor auth with
-  backup codes, and RADIUS login with local fallback and
-  RADIUS-group → role mapping.
+  backup codes, and RADIUS / TACACS+ login (method order
+  RADIUS → TACACS+ → local, group/privilege → role mapping)
+  plus Microsoft Entra ID SSO (OIDC + PKCE). All external
+  methods are off by default and fall through to local.
+- **RADIUS & TACACS+ servers** — MosNIC can run managed
+  FreeRADIUS (UDP 1812/1813) and tac_plus-ng (TCP 49) for your
+  network devices: users, groups, clients, policies, config
+  versions and accounting. Both off by default; the daemons
+  are compose profiles you start explicitly.
 - **One credentials home** — engine and discovery credentials
   live in Settings → Credentials, encrypted and masked on read,
   scoped run-form → device → group → engine → global.
-- **NetBox integration** — browse NetBox devices by tag/label and
-  scan the ones you select (needs a NetBox URL + API token in
-  Settings).
+ - **NetBox integration** — browse NetBox devices by tag/label and
+  scan the ones you select, plus review-first write-back of
+  discovered devices (site selection, slug overrides, scheduled
+  runs; off by default, needs a NetBox URL + token).
+- **Master Scan** — stage several engines in one orchestrated
+  run with a combined result (off by default).
+- **Multi-vendor firewall** — read-only collection from twelve
+  firewall families (OPNsense, Palo Alto, FortiOS, ASA, FTD,
+  SRX, Check Point, Sophos, SonicWall, WatchGuard, Meraki MX,
+  pfSense), fingerprint-first.
+- **NetExec & BloodHound CE** — authenticated Windows/SMB
+  checks (tiered, off by default) and AD attack-path graph
+  analysis (off by default, internal-only services).
+- **Nuclei Full & traceroute** — opt-in full-template Nuclei
+  runs; traceroute with probe types, comparison and a geo map
+  (both off by default).
+- **CVE watch** — advisories for the vendors/technologies you
+  select, advanced filters with saved defaults, header ticker.
 - **Webhooks & API keys** — HMAC-signed webhook deliveries for
   scan completion and other events, plus per-user API keys for
   scripted access. Full API documented at `/docs` (OpenAPI) and
@@ -340,10 +342,12 @@ A small sample findings export (same demo data) is in
   Ubuntu 24.04 is the tested platform; other distributions work
   as long as Docker is available (the installer warns on other
   OSes but continues).
-- **~10 GB free disk** for images + build cache (the ZAP and
-  Metasploit image pulls peak at ~6 GB together).
-- **~4 GB RAM** free. The scanner service needs 2 GB on its own
-  for a full vulnerability scan.
+- **~12 GB free disk** for images + build cache (the ZAP,
+  Metasploit and BloodHound image pulls are the big ones).
+- **~6 GB RAM** free recommended. The scanner service needs
+  2 GB on its own for a full vulnerability scan, and the
+  BloodHound graph services run by default (internal-only;
+  the engine itself is off until you enable it).
 - Outbound internet for the first image pull/build.
 - A user in the `docker` group (or run the installer with `sudo`).
 
@@ -360,7 +364,8 @@ to install them via apt on Ubuntu/Debian if missing); copies
 `.env.example` → `.env` if there is no `.env` yet — it never
 overwrites an existing `.env` or touches existing data, so
 re-running it is safe; generates `SECRET_KEY`, `ZAP_API_KEY`,
-`METASPLOIT_RPC_PASSWORD` and `POSTGRES_PASSWORD` with
+`METASPLOIT_RPC_PASSWORD`, `POSTGRES_PASSWORD` and the three
+`BLOODHOUND_*` passwords with
 `openssl rand -hex 32` wherever `.env` still holds a placeholder,
 and keeps `DATABASE_URL` in sync with the generated database
 password; generates a self-signed TLS certificate
@@ -404,7 +409,9 @@ HTTPS: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 ## Architecture
 
-Twelve services, one Docker Compose project (`mosnic`), one bridge
+Seventeen defined services (fifteen start by default; the
+RADIUS and TACACS+ daemons are opt-in compose profiles), one
+Docker Compose project (`mosnic`), one bridge
 network (`mosnic-net`), named volumes with the legacy `nnic_*`
 prefix (kept for compatibility with existing installs).
 
@@ -422,6 +429,9 @@ prefix (kept for compatibility with existing installs).
 | `frontend` | React + Vite + Tailwind (built) | **3001** → 80 | Single-page app |
 | `nginx` | nginx:alpine | **8080** → 80, **8443** → 443 | Reverse proxy: `/` → frontend, `/api/`, `/docs`, `/ws/` → backend, `/upgrader/` → upgrader |
 | `mosnic-syslog` | rsyslog receiver (built) | **5514** → 514 (UDP+TCP), **6514** → 6514 (TLS) | Syslog ingest receiver; writes rollups straight to Postgres; ports bind to `${HOST_LAN_IP}` (default `0.0.0.0`, all interfaces; set it to your LAN address to restrict) |
+| `mosnic-bloodhound` + `-graph` + `-db` | BloodHound CE / Neo4j / Postgres | — (internal only) | AD attack-path graph; engine off by default, services internal-only with installer-generated passwords |
+| `mosnic-radius` | FreeRADIUS 3.2.5 | **1812/1813** (UDP) | Profile `radius` — does not start by default; managed config from the RADIUS server page |
+| `mosnic-tacacs` | tac_plus-ng (built, `tacacs/`) | **49** (TCP) | Profile `tacacs` — does not start by default; managed config from the TACACS+ server page |
 
 MosNIC deliberately avoids the common host ports 80, 443, 3000,
 8000 and 5432 so it can share a host with other services. Redis,
@@ -436,6 +446,7 @@ exceptions: your exporters and devices send to them. Nothing runs
                             ├──► backend :8001 (/api, /docs, /ws)
                             └──► upgrader :8899 (/upgrader)
   devices ──► mosnic-syslog :5514/:6514 ──► postgres
+  NAS ──► mosnic-radius :1812/:1813, mosnic-tacacs :49 (profiles, off by default)
   exporters ──► nmap-scanner :2055/:6343/:4739 (UDP flows)
   backend ──► postgres :5433, redis (internal)
   backend ──► nmap-scanner ──► zap :8090, metasploit :55553 (internal)
@@ -459,7 +470,7 @@ committed. The important variables:
 | `CORS_ORIGINS` | `http://localhost:3001,http://localhost:8080` | Direct browser → `:8001` API calls |
 | `BACKEND_PORT` / `FRONTEND_PORT` | `8001` / `3001` | |
 | `HTTP_PORT` / `HTTPS_PORT` | `8080` / `8443` | |
-| `HOST_LAN_IP` | `0.0.0.0` | Address the syslog receiver binds to (5514/6514). The default listens on all interfaces; set it to the host's LAN address to restrict the receiver to the LAN |
+| `HOST_LAN_IP` | `0.0.0.0` | Address the syslog receiver (5514/6514) and the opt-in RADIUS (1812/1813) / TACACS+ (49) daemons bind to. The default listens on all interfaces; set it to the host's LAN address to restrict them to the LAN |
 | `MAX_SCAN_HOSTS` | `1024` | Expanded host-count cap per scan (CIDR/ranges are expanded and de-duplicated before counting). Note: compose does not pass this into the containers — in the compose deployment the cap is the Settings `max_scan_hosts` value |
 | `MAX_CONCURRENT_SCANS` | `3` | Also the scanner Celery concurrency; the backend returns `429` beyond it |
 | `DOCKER_GROUP_ID` | (detected) | Host `docker` group id; written by `install.sh` |
@@ -475,6 +486,8 @@ committed. The important variables:
 | `NVD_API_KEY` | (empty) | Optional; authenticated NVD allows 50 req/30 s vs 5 req/30 s unauthenticated. The `nvd_api_key` row in Settings wins over this when set |
 | `GITHUB_TOKEN` | (empty) | Optional; lets `nuclei -update-templates` use authenticated GitHub API calls (5,000/hr instead of 60/hr) |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASSWORD` / `SMTP_USE_TLS` / `SMTP_FROM` | `smtp.example.com` / `587` / … | Optional alert channel. SMTP can also be configured in Settings (the settings-table row wins over env). Set a real SMTP host before expecting any email to send |
+| `BLOODHOUND_ADMIN_USER` / `BLOODHOUND_ADMIN_PASSWORD` / `BLOODHOUND_NEO4J_PASSWORD` / `BLOODHOUND_DB_PASSWORD` | `admin` / generated | Internal BloodHound services; passwords generated by `install.sh`, required by compose |
+| `BLOODHOUND_NEO4J_HEAP` | `512m` | Neo4j heap for the BloodHound graph |
 | `ENVIRONMENT` / `LOG_LEVEL` | `production` / `INFO` | |
 
 Many settings (SMTP, Telegram, report branding, the nightly
@@ -534,6 +547,12 @@ Settings → Credentials.
   on first visit). Replace the pair in `nginx/certs/` with your
   own certificate any time; there is deliberately no redirect
   from HTTP to HTTPS and no HSTS header.
+- **RADIUS/TACACS+ servers.** Both are off by default and their
+  daemons only run under explicit compose profiles. Legacy
+  TACACS+ is obfuscation, not encryption, and RADIUS shared
+  secrets are only as strong as the LAN: bind `HOST_LAN_IP` to
+  your LAN address, never WAN-forward either, and keep a local
+  break-glass admin on every network device.
 - **Audit.** Scan starts/stops, logins and admin actions are
   recorded in the backend audit log (`GET /api/v1/logs`).
   Container logs are the fallback audit trail

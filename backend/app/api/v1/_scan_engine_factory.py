@@ -175,6 +175,84 @@ def _filter_scan_runs_query(db: Session, slug: str, filt: dict, user=None):
     return q
 
 
+def create_scan_engine_run(db: Session, slug: str, targets: list[str],
+                           user, *, ports: str | None = None,
+                           rate=None, banners: bool = False,
+                           exclude: list | None = None,
+                           enqueue: bool = True,
+                           ip_address: str | None = None) -> Scan:
+    """Create (+ enqueue) one masscan/zmap run WITHOUT an HTTP request
+    (1.30.11 Master Scan, brief §1.3): the exact body of the
+    scan-engine factory's `create_run` endpoint, hoisted so the
+    master-scan orchestrator can call the same validated path the
+    API uses. Returns the Scan row."""
+    from scanner.engine_common import ipv4_only_targets
+    label = ENGINE_SPECS[slug]["label"]
+    targets = [str(t).strip() for t in (targets or []) if str(t).strip()]
+    if not targets:
+        raise HTTPException(status_code=400, detail="targets are required")
+    _require_enabled(db, slug)
+    # Oversized public ranges are refused: the 1024-host cap
+    # applies to masscan/zmap target expansion (brief §5).
+    try:
+        expanded, _parsed = expand_targets(targets, db=db)
+        enforce(targets, db=db)
+    except TargetValidationError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    # 1.14.3: masscan/ZMap are IPv4-only — an IPv6 address in the
+    # expanded list makes the tool fail at startup (masscan 1.3.2
+    # demands an IPv6 source address; the scanner container is
+    # IPv4-only). Drop them at creation so stored
+    # expanded_targets are IPv4-only from the start; the runner
+    # still filters as the safety net for legacy rows and
+    # restarts. An IPv6-only target is refused plainly here
+    # instead of creating a run that would fail.
+    expanded, dropped_v6 = ipv4_only_targets(expanded)
+    if not expanded:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{', '.join(targets)} resolved only to IPv6 "
+                   f"addresses; {label} scans IPv4 only")
+    ports = str(ports or ("22" if slug == "zmap" else "1-1024")).strip()
+    if rate is not None and rate != "":
+        try:
+            rate = float(rate)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="rate must be a number")
+        if rate <= 0:
+            raise HTTPException(status_code=400, detail="rate must be a positive number")
+        # NO upper bound (user instruction): masscan/zmap's own
+        # limits are the only bound. A blank rate falls back to
+        # the engine's default rate in Settings.
+    else:
+        default_rate = {"masscan": "100", "zmap": "10000"}.get(slug, "100")
+        rate = _setting(db, f"{slug}_default_rate", default_rate)
+        try:
+            rate = float(rate)
+        except (TypeError, ValueError):
+            rate = None
+    banners = bool(banners) if slug == "masscan" else False
+    exclude = [str(e).strip() for e in (exclude or []) if str(e).strip()]
+    _check_concurrency(db)
+    scan = Scan(scan_type=slug, targets=targets, expanded_targets=expanded,
+                ports=ports, status=ScanStatus.PENDING,
+                masscan_rate=rate, masscan_banners=banners,
+                exclude=exclude or None, created_by=getattr(user, "id", None),
+                progress_note=(
+                    f"Skipped {dropped_v6} IPv6 address"
+                    f"{'es' if dropped_v6 != 1 else ''} — {label} scans IPv4 only"
+                    if dropped_v6 else None))
+    db.add(scan)
+    db.commit()
+    db.refresh(scan)
+    audit_svc.write_audit(db, action=f"{slug}_run_created", component=slug,
+                          description=f"{label} run {scan.id} for {targets}",
+                          user=user, ip_address=ip_address)
+    if enqueue:
+        _enqueue_scan_engine(slug, scan.id, db)
+    return scan
+
+
 def make_scan_engine_router(slug: str) -> APIRouter:
     spec = ENGINE_SPECS[slug]
     label = spec["label"]
@@ -196,70 +274,15 @@ def make_scan_engine_router(slug: str) -> APIRouter:
     def create_run(payload: dict, request: Request,
                    db: Session = Depends(get_db),
                    user=Depends(require_permission(f"{slug}.run"))):
-        _require_enabled(db, slug)
-        targets = [str(t).strip() for t in (payload.get("targets") or []) if str(t).strip()]
-        if not targets:
-            raise HTTPException(status_code=400, detail="targets are required")
-        # Oversized public ranges are refused: the 1024-host cap
-        # applies to masscan/zmap target expansion (brief §5).
-        try:
-            expanded, _parsed = expand_targets(targets, db=db)
-            enforce(targets, db=db)
-        except TargetValidationError as e:
-            raise HTTPException(status_code=400, detail=str(e))
-        # 1.14.3: masscan/ZMap are IPv4-only — an IPv6 address in the
-        # expanded list makes the tool fail at startup (masscan 1.3.2
-        # demands an IPv6 source address; the scanner container is
-        # IPv4-only). Drop them at creation so stored
-        # expanded_targets are IPv4-only from the start; the runner
-        # still filters as the safety net for legacy rows and
-        # restarts. An IPv6-only target is refused plainly here
-        # instead of creating a run that would fail.
-        from scanner.engine_common import ipv4_only_targets
-        expanded, dropped_v6 = ipv4_only_targets(expanded)
-        if not expanded:
-            raise HTTPException(
-                status_code=400,
-                detail=f"{', '.join(targets)} resolved only to IPv6 "
-                       f"addresses; {label} scans IPv4 only")
-        ports = str(payload.get("ports") or ("22" if slug == "zmap" else "1-1024")).strip()
-        rate = payload.get("rate")
-        if rate is not None and rate != "":
-            try:
-                rate = float(rate)
-            except (TypeError, ValueError):
-                raise HTTPException(status_code=400, detail="rate must be a number")
-            if rate <= 0:
-                raise HTTPException(status_code=400, detail="rate must be a positive number")
-            # NO upper bound (user instruction): masscan/zmap's own
-            # limits are the only bound. A blank rate falls back to
-            # the engine's default rate in Settings.
-        else:
-            default_rate = {"masscan": "100", "zmap": "10000"}.get(slug, "100")
-            rate = _setting(db, f"{slug}_default_rate", default_rate)
-            try:
-                rate = float(rate)
-            except (TypeError, ValueError):
-                rate = None
-        banners = bool(payload.get("banners", False)) if slug == "masscan" else False
-        exclude = [str(e).strip() for e in (payload.get("exclude") or []) if str(e).strip()]
-        _check_concurrency(db)
-        scan = Scan(scan_type=slug, targets=targets, expanded_targets=expanded,
-                    ports=ports, status=ScanStatus.PENDING,
-                    masscan_rate=rate, masscan_banners=banners,
-                    exclude=exclude or None, created_by=user.id,
-                    progress_note=(
-                        f"Skipped {dropped_v6} IPv6 address"
-                        f"{'es' if dropped_v6 != 1 else ''} — {label} scans IPv4 only"
-                        if dropped_v6 else None))
-        db.add(scan)
-        db.commit()
-        db.refresh(scan)
-        audit_svc.write_audit(db, action=f"{slug}_run_created", component=slug,
-                              description=f"{label} run {scan.id} for {targets}",
-                              user=user,
-                              ip_address=request.client.host if request.client else None)
-        _enqueue_scan_engine(slug, scan.id, db)
+        # 1.30.11: the body lives in create_scan_engine_run() above so
+        # the master-scan orchestrator can reuse this exact path.
+        scan = create_scan_engine_run(
+            db, slug, [str(t).strip() for t in (payload.get("targets") or [])
+                       if str(t).strip()], user,
+            ports=payload.get("ports"), rate=payload.get("rate"),
+            banners=payload.get("banners", False),
+            exclude=payload.get("exclude"),
+            ip_address=request.client.host if request.client else None)
         return _scan_out(scan, user.username)
 
     @router.post(f"{base}/validate", response_model=ScanValidateOut)

@@ -8,7 +8,10 @@ import {
   DEFAULT_LAYOUT,
   DEFAULT_RANGE,
   DEFAULT_TABS_STATE,
+  chartTypeFor,
   displayModeFor,
+  entryChartTypes,
+  entryDefaultChartType,
   entryDefaultDisplay,
   entryModes,
   normaliseTextSize,
@@ -22,6 +25,7 @@ import {
   widgetPermitted,
   withForbiddenHidden,
   DEFAULT_TEXT_SIZE,
+  type ChartType,
   type CustomWidget,
   type DashboardColumns,
   type DashboardLayout,
@@ -32,7 +36,7 @@ import {
   type WidgetEntry,
 } from '../api/dashboard'
 import { Badge, Button, Card, CardHeader, CollapseToggle, ConfirmDialog, EmptyState, ErrorBox, Field, Skeleton, inputCls, selectAutoCls, useToast } from '../components/ui'
-import { DISPLAY_MODE_LABELS } from '../components/WidgetCard'
+import { CHART_TYPE_LABELS, DISPLAY_MODE_LABELS } from '../components/WidgetCard'
 import { useCollapseAll } from '../components/useCollapseAll'
 import { PageHeader } from '../components/Layout'
 import { HelpGuideLink } from '../components/HelpGuide'
@@ -493,6 +497,16 @@ export default function MySettings() {
     void saveDashboardLayout({ ...dashLayout, display })
   }
 
+  /** 1.30.20: the same per-widget chart-type choice the dashboard
+   *  page offers — same `chart_type` field, same rule (a default
+   *  choice is deleted from the map, never stored). */
+  function setDashboardWidgetChartType(w: WidgetEntry, chart: ChartType) {
+    const chartType = { ...(dashLayout.chart_type ?? {}) }
+    if (chart === entryDefaultChartType(w)) delete chartType[w.key]
+    else chartType[w.key] = chart
+    void saveDashboardLayout({ ...dashLayout, chart_type: chartType })
+  }
+
   function setDashboardWidgetTextSize(w: WidgetEntry, size: TextSize) {
     const textSize = { ...dashLayout.text_size }
     if (size === DEFAULT_TEXT_SIZE) delete textSize[w.key]
@@ -531,10 +545,10 @@ export default function MySettings() {
     saveColumns({ ...dashColumns, [bp]: n })
   }
 
-  /** The seven KPI widgets are always compact (1.17.4, brief §3.4)
-   *  — their only allowed size is [1, 1]. */
+  /** The seven KPI widgets (1.17.4, brief §3.4; Compact + Wide
+   *  sizes since 1.24.0) — identified by key, not by size list. */
   function isKpiWidget(w: WidgetEntry): boolean {
-    return w.sizes.length === 1 && w.sizes[0][0] === 1 && w.sizes[0][1] === 1
+    return w.key.startsWith('kpi-')
   }
 
   /** The Dashboard card's grouped table (1.17.13, brief §4.2): the
@@ -776,6 +790,22 @@ export default function MySettings() {
                                   {entryModes(w).map((m) => (
                                     <option key={m} value={m}>
                                       {DISPLAY_MODE_LABELS[m]}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                              {entryChartTypes(w).length > 1 && (
+                                <select
+                                  className={selectAutoCls}
+                                  value={chartTypeFor(dashLayout, w) ?? ''}
+                                  disabled={!canCustomise}
+                                  aria-label={`Chart type of ${w.label}`}
+                                  title="Chart type"
+                                  onChange={(e) => setDashboardWidgetChartType(w, e.target.value as ChartType)}
+                                >
+                                  {entryChartTypes(w).map((c) => (
+                                    <option key={c} value={c}>
+                                      {CHART_TYPE_LABELS[c]}
                                     </option>
                                   ))}
                                 </select>

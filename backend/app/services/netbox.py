@@ -108,7 +108,7 @@ def _setting_rows(db: Session | None) -> dict:
         return {}
 
 
-def load_netbox_config(db: Session | None = None, user=None) -> NetBoxConfig:
+def load_netbox_config(db: Session | None = None, user=None, rows: dict | None = None) -> NetBoxConfig:
     """Effective NetBox config for `user` (None = system default).
 
     Resolution order: the user's own user_settings rows win; the
@@ -116,7 +116,7 @@ def load_netbox_config(db: Session | None = None, user=None) -> NetBoxConfig:
     only when neither has a value. A per-user value wins per-field:
     a user who set only a URL keeps the system token, and vice versa.
     """
-    rows = _setting_rows(db)
+    rows = rows if rows is not None else _setting_rows(db)
     user_url = user_token = ""
     if user is not None:
         user_url = get_user_setting(db, user.id, "netbox_url") or ""

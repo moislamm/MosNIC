@@ -795,7 +795,7 @@ def run_ssh_run(run_id: str, *, db_factory=None,
                         target, data.get("pkg_family") or "no")
         stored = store_results(db, run, rows, result_model)
         if findings:
-            store_findings_for_engine(db, findings, "ssh")
+            store_findings_for_engine(db, findings, "ssh", engine_run_id=run.id)
         run.options = {**options,
                        "host_keys": host_keys,
                        "credentials_used": credentials_used,

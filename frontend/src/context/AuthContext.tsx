@@ -1,7 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
-import { api, setToken as storeToken, getToken } from '../api/client'
+import { api, ApiError, setToken as storeToken, getToken } from '../api/client'
 import type { Role } from '../api/types'
 import { displayRoleName, permissionsForRoleName } from '../api/permissions'
+import { applyIconSet, applyTheme, normaliseIconSet, normaliseTheme } from '../theme'
 
 /**
  * /auth/me shape (RBAC contract): the logged-in user including
@@ -33,6 +34,9 @@ interface AuthState {
    *  Route guards wait for this before deciding access, so a slow /me
    *  never flashes a "no access" panel. */
   meLoaded: boolean
+  /** True when /auth/me failed transiently (502/network while the
+   *  backend restarts). Guards show loading/retry, never denied. */
+  meError: boolean
   /** The user's role object (null when /me has not loaded or the backend
    *  only sent a role name). */
   role: Role | null
@@ -52,6 +56,8 @@ interface AuthState {
    *  backup code) for a JWT. Used by the Login page after login()
    *  reports totpRequired. */
   completeTotpLogin: (totpToken: string, code: string) => Promise<void>
+  /** Entra SSO: exchange the single-use handoff token for a JWT. */
+  completeSsoLogin: (ssoToken: string) => Promise<void>
   logout: () => void
   refreshMe: () => Promise<void>
 }
@@ -103,30 +109,72 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [token, setTokenState] = useState<string | null>(() => getToken())
   const [user, setUser] = useState<Me | null>(null)
   const [meLoaded, setMeLoaded] = useState(false)
+  const [meError, setMeError] = useState(false)
 
   const refreshMe = useCallback(async () => {
     if (!getToken()) {
       setUser(null)
+      setMeError(false)
       setMeLoaded(true)
       return
     }
+    // 1.35.1: a 502/network failure while the backend restarts is
+    // NOT a permission decision. Retry with backoff; only a real
+    // 401/403 clears the user. The old catch-all set user=null and
+    // meLoaded=true, so every guard flashed "You don't have access"
+    // (e.g. system.view on /health) after a backend restart.
+    const delays = [1000, 2000, 4000, 8000, 15000]
+    for (let attempt = 0; ; attempt++) {
     try {
-      const me = await api.get<Me>('/auth/me')
+      // 1.35.3: bootstrap in parallel — /auth/me, /my-profile and
+      // /my-settings are independent; only /auth/me decides the
+      // retry/401 path below, the other two stay best-effort.
+      // (/my-settings is TTL-cached/deduped in the API client, so
+      // Layout/Dashboard asking again in the same tick is free.)
+      const [meRes, profileRes, settingsRes] = await Promise.allSettled([
+        api.get<Me>('/auth/me'),
+        api.get<{ display_name?: string | null; avatar_url?: string | null }>('/my-profile'),
+        api.get<Record<string, string>>('/my-settings'),
+      ])
+      if (meRes.status === 'rejected') throw meRes.reason
+      const me = meRes.value
       // 1.13.0: /auth/me may not carry display_name / avatar_url yet —
       // merge them from GET /my-profile when the backend provides them.
       // A 404 here (pre-1.13.0 backend) is fine: /auth/me stands alone.
-      try {
-        const profile = await api.get<{ display_name?: string | null; avatar_url?: string | null }>('/my-profile')
+      if (profileRes.status === 'fulfilled') {
+        const profile = profileRes.value
         if (profile.display_name !== undefined) me.display_name = profile.display_name
         if (profile.avatar_url !== undefined) me.avatar_url = profile.avatar_url
-      } catch {
-        // Profile endpoint not deployed yet — nothing to merge.
+      }
+      // 1.35.2: server per-user appearance is authoritative on
+      // login/session restore, applied before guards/pages settle.
+      if (settingsRes.status === 'fulfilled') {
+        const settings = settingsRes.value
+        if (settings.theme) applyTheme(normaliseTheme(settings.theme))
+        if (settings.topology_icon_set) applyIconSet(normaliseIconSet(settings.topology_icon_set))
       }
       setUser(me)
-    } catch {
-      setUser(null)
-    } finally {
+      setMeError(false)
       setMeLoaded(true)
+      return
+    } catch (e) {
+      const status = e instanceof ApiError ? e.status : 0
+      if (status === 401 || status === 403) {
+        setUser(null)
+        setMeError(false)
+        setMeLoaded(true)
+        return
+      }
+      if (attempt < delays.length && getToken()) {
+        await new Promise((r) => setTimeout(r, delays[attempt]))
+        continue
+      }
+      // Still unreachable: keep any known user/permissions, stay in
+      // the loading state and let guards offer a retry.
+      setMeError(true)
+      setMeLoaded(false)
+      return
+    }
     }
   }, [])
 
@@ -136,6 +184,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       refreshMe()
     } else {
       setUser(null)
+      setMeError(false)
       setMeLoaded(true)
     }
   }, [token, refreshMe])
@@ -174,10 +223,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setTokenState(res.access_token)
   }
 
+  async function completeSsoLogin(ssoToken: string) {
+    const res = await api.post<{ access_token: string }>('/auth/sso/complete', {
+      sso_token: ssoToken,
+    })
+    storeToken(res.access_token)
+    setTokenState(res.access_token)
+  }
+
   function logout() {
     storeToken(null)
     setTokenState(null)
     setUser(null)
+    setMeError(false)
     setMeLoaded(true)
   }
 
@@ -193,6 +251,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         user,
         isAuthenticated: !!token,
         meLoaded,
+        meError,
         role,
         roleName,
         permissions,
@@ -200,6 +259,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         isAdmin: roleName === 'superadmin',
         login,
         completeTotpLogin,
+        completeSsoLogin,
         logout,
         refreshMe,
       }}
@@ -216,7 +276,7 @@ export function useAuth(): AuthState {
 }
 
 /** Permissions anywhere in the app: `const { hasPermission } = usePermissions()`. */
-export function usePermissions(): Pick<AuthState, 'permissions' | 'hasPermission' | 'role' | 'roleName' | 'meLoaded'> {
-  const { permissions, hasPermission, role, roleName, meLoaded } = useAuth()
-  return { permissions, hasPermission, role, roleName, meLoaded }
+export function usePermissions(): Pick<AuthState, 'permissions' | 'hasPermission' | 'role' | 'roleName' | 'meLoaded' | 'meError'> {
+  const { permissions, hasPermission, role, roleName, meLoaded, meError } = useAuth()
+  return { permissions, hasPermission, role, roleName, meLoaded, meError }
 }

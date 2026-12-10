@@ -5,7 +5,8 @@ WS-C (Alembic 0013): Bearer tokens may also be API keys
 (``mosnic_<64 hex chars>``). A key authenticates as its owning user,
 with the key's scopes (an empty scopes list means the owner's full
 role permissions); revoked/expired keys are 401. last_used_at is
-updated on every use. The full key is never stored — only its SHA-256
+updated at most every 5 minutes per key (1.35.3 — a write+commit
+on every authenticated request was pure overhead). The full key is never stored — only its SHA-256
 hash.
 
 Scope model: the roles system (backend/app/permissions.py) is the
@@ -148,8 +149,14 @@ def _user_from_api_key(token: str, db: Session) -> User | None:
     scopes = list(row.scopes or []) or list(user.permissions or [])
     user._api_key_scopes = scopes  # type: ignore[attr-defined]
     user._api_key_id = str(row.id)  # type: ignore[attr-defined]
-    row.last_used_at = datetime.utcnow()
-    db.commit()
+    # 1.35.3: throttle the last_used write — API clients polling
+    # every few seconds each forced a commit. 5-minute granularity
+    # is all the UI/audit use of this field needs.
+    now = datetime.utcnow()
+    last = as_naive_utc(row.last_used_at)
+    if last is None or (now - last) >= timedelta(minutes=5):
+        row.last_used_at = now
+        db.commit()
     return user
 
 

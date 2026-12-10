@@ -74,7 +74,36 @@ function isValidTarget(t: string): boolean {
   return ipv4.test(v) || cidr.test(v) || range.test(v) || hostname.test(v)
 }
 
-export default function NewScan() {
+/** 1.30.12 engine re-arrangement: a mode entry in Passive/Active
+ *  Discovery renders this same wizard with one mode pre-selected.
+ *  Pre-selection only sets the initial toggle state below — and only
+ *  when the user holds that mode's permission, exactly as the toggle
+ *  itself is disabled without it. It never bypasses a permission, a
+ *  confirmation (Metasploit Prove/Full still need theirs), or the
+ *  scope checks. The route Guard is scans.create, as for /scans/new;
+ *  the nav entry and search result carry the mode permission, so a
+ *  user without it does not see the entry, and a direct visit shows
+ *  the toggle disabled with its PermissionNote, unselected. */
+export type NewScanPreset =
+  | 'nuclei-safe'
+  | 'nuclei-full'
+  | 'zap-active'
+  | 'metasploit-check'
+  | 'metasploit-prove'
+  | 'metasploit-full'
+  | 'default-creds'
+
+const PRESET_HEADINGS: Record<NewScanPreset, { title: string; guideId: string }> = {
+  'nuclei-safe': { title: 'Nuclei (Safe)', guideId: 'nuclei-safe' },
+  'nuclei-full': { title: 'Nuclei (Full)', guideId: 'nuclei-full' },
+  'zap-active': { title: 'ZAP (Active scan)', guideId: 'zap-active' },
+  'metasploit-check': { title: 'Metasploit (Check)', guideId: 'metasploit-check' },
+  'metasploit-prove': { title: 'Metasploit (Prove)', guideId: 'metasploit-prove' },
+  'metasploit-full': { title: 'Metasploit (Full)', guideId: 'metasploit-full' },
+  'default-creds': { title: 'Default credentials', guideId: 'default-creds' },
+}
+
+export default function NewScan({ preset }: { preset?: NewScanPreset } = {}) {
   const navigate = useNavigate()
   const { push } = useToast()
   const { hasPermission } = usePermissions()
@@ -82,6 +111,7 @@ export default function NewScan() {
   // sees the option disabled with a plain explanation, never a button
   // that looks clickable and then fails.
   const canVuln = hasPermission('vuln.run')
+  const canNucleiFull = hasPermission('vuln.nuclei.full')
   const canZap = hasPermission('pentest.zap')
   const canMsCheck = hasPermission('pentest.metasploit.check')
   const canMsProve = hasPermission('pentest.metasploit.prove')
@@ -128,24 +158,35 @@ export default function NewScan() {
   /** Nuclei vulnerability scan. Implied (and locked on) when the scan
    *  type is 'vuln'/'vulnerability': that type already runs the NSE
    *  vulnerability scripts, and Nuclei runs alongside them. */
-  const [vulnScan, setVulnScan] = useState(false)
+  const [vulnScan, setVulnScan] = useState(
+    (preset === 'nuclei-safe' && canVuln) ||
+    (preset === 'nuclei-full' && canVuln && canNucleiFull))
+  // Nuclei Full (1.33.1): default OFF everywhere; only the explicit
+  // /nuclei-full mode pre-selects it, never pre-confirms it.
+  const [nucleiFull, setNucleiFull] = useState(
+    preset === 'nuclei-full' && canVuln && canNucleiFull)
+  const [nucleiFullConfirmed, setNucleiFullConfirmed] = useState(false)
   const vulnImplied = scanType === 'vuln' || scanType === 'vulnerability'
   const vulnerabilityScan = vulnScan || vulnImplied
   /** OWASP ZAP website check (safe mode: passive scan + gentle baseline
    *  probe of discovered web services; changes nothing on the target). */
-  const [zapScan, setZapScan] = useState(false)
+  const [zapScan, setZapScan] = useState(preset === 'zap-active' && canZap)
   /** Default-credential check (scanner/default_creds.py): tries the
    *  curated default logins (max 3 attempts per service, never a
    *  brute-force) on services this scan discovers open. Default is
    *  ON for vulnerability scans and OFF otherwise; toggling the box
    *  makes the choice explicit for this scan. `null` = not yet
    *  touched, so the default follows the vulnerability-scan toggle. */
-  const [credsOverride, setCredsOverride] = useState<boolean | null>(null)
+  const [credsOverride, setCredsOverride] = useState<boolean | null>(
+    preset === 'default-creds' ? canVuln : preset === 'nuclei-safe' ? false : null,
+  )
   const defaultCredsCheck = credsOverride ?? vulnerabilityScan
   /** Metasploit exploit checks. Off by default; the tier chooses how
    *  far the test goes. 'prove'/'full' need an explicit confirmation
    *  naming the targets before the scan can start. */
-  const [msEnabled, setMsEnabled] = useState(false)
+  const presetMsTier: MetasploitMode | null =
+    preset === 'metasploit-check' ? 'check' : preset === 'metasploit-prove' ? 'prove' : preset === 'metasploit-full' ? 'full' : null
+  const [msEnabled, setMsEnabled] = useState(presetMsTier !== null && msTierAllowed[presetMsTier])
   /** Seed discovery (A9, Alembic 0022): SNMP / CDP / LLDP / WMI
    *  probing on the hosts this scan discovers. All off by default.
    *  A profile's toggles are inherited when a profile is picked
@@ -157,7 +198,7 @@ export default function NewScan() {
   const [cdpDiscovery, setCdpDiscovery] = useState(false)
   const [lldpDiscovery, setLldpDiscovery] = useState(false)
   const [wmiDiscovery, setWmiDiscovery] = useState(false)
-  const [msMode, setMsMode] = useState<MetasploitMode>('check')
+  const [msMode, setMsMode] = useState<MetasploitMode>(presetMsTier !== null && msTierAllowed[presetMsTier] ? presetMsTier : 'check')
   const [msConfirmChecked, setMsConfirmChecked] = useState(false)
   const [msTypedTarget, setMsTypedTarget] = useState('')
   const [busy, setBusy] = useState(false)
@@ -174,6 +215,11 @@ export default function NewScan() {
     setMsConfirmChecked(false)
     setMsTypedTarget('')
   }, [targetList, msMode])
+  // Full confirmation is bound to the current target list.
+  useEffect(() => { setNucleiFullConfirmed(false) }, [targetList])
+  const nucleiFullOn = nucleiFull && vulnerabilityScan && canNucleiFull
+  const nucleiFullBlockedReason = nucleiFullOn && !nucleiFullConfirmed
+    ? 'Confirm Nuclei Full mode in “Ports & options” to start this scan.' : ''
   const msConfirmed = !msNeedsConfirm || (msConfirmChecked && targetList.length > 0 && msTypedTarget.trim() === targetList[0])
   const msBlockedReason = msNeedsConfirm && !msConfirmed ? 'Confirm the Metasploit test in “Ports & options” to start this scan.' : ''
 
@@ -285,11 +331,18 @@ export default function NewScan() {
     setCdpDiscovery(p.cdp_discovery ?? false)
     setLldpDiscovery(p.lldp_discovery ?? false)
     setWmiDiscovery(p.wmi_discovery ?? false)
+    // Full is never stored on or inherited from a profile.
+    setNucleiFull(false)
+    setNucleiFullConfirmed(false)
   }
 
   async function startScan() {
     if (msNeedsConfirm && !msConfirmed) {
       setError(msBlockedReason)
+      return
+    }
+    if (nucleiFullBlockedReason) {
+      setError(nucleiFullBlockedReason)
       return
     }
     if (scopeBlockedReason) {
@@ -316,6 +369,8 @@ export default function NewScan() {
         service_detection: serviceDetection,
         udp_scan: udpScan,
         vulnerability_scan: vulnerabilityScan,
+        nuclei_full_mode: nucleiFullOn,
+        nuclei_full_confirmed: nucleiFullOn && nucleiFullConfirmed,
         default_creds_check: defaultCredsCheck,
         snmp_discovery: snmpDiscovery,
         cdp_discovery: cdpDiscovery,
@@ -349,8 +404,10 @@ export default function NewScan() {
 
   return (
     <div>
-      <PageHeader title="New Scan" sub="Configure and launch a network scan"
-        actions={<HelpGuideLink guideId="new-scan" />}
+      <PageHeader
+        title={preset ? PRESET_HEADINGS[preset].title : 'New Scan'}
+        sub={preset ? 'New Scan with this mode pre-selected — review the targets and options before starting' : 'Configure and launch a network scan'}
+        actions={<HelpGuideLink guideId={preset ? PRESET_HEADINGS[preset].guideId : 'new-scan'} />}
       />
       <div className="mb-6 flex flex-wrap gap-2" aria-label="Wizard steps">
         {steps.map((s, i) => (
@@ -515,7 +572,7 @@ export default function NewScan() {
                   className="mt-0.5 h-4 w-4 accent-teal-600"
                   checked={vulnerabilityScan}
                   disabled={vulnImplied || !canVuln}
-                  onChange={(e) => setVulnScan(e.target.checked)}
+                  onChange={(e) => { setVulnScan(e.target.checked); if (!e.target.checked) { setNucleiFull(false); setNucleiFullConfirmed(false) } }}
                 />
                 <span>
                   Include vulnerability scan (Nuclei)
@@ -529,6 +586,38 @@ export default function NewScan() {
                   )}
                 </span>
               </label>
+              <div className="ml-6">
+                <label className="flex items-start gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5 h-4 w-4 accent-amber-600"
+                    checked={nucleiFullOn}
+                    disabled={!vulnerabilityScan || !canNucleiFull}
+                    onChange={(e) => { setNucleiFull(e.target.checked); setNucleiFullConfirmed(false) }}
+                  />
+                  <span>
+                    Full mode — include intrusive templates
+                    <span className="block text-xs text-slate-500 dark:text-slate-400">
+                      Safe mode stays the default. Full mode also runs the template groups Safe mode excludes. Own LAN only.
+                    </span>
+                    {!canNucleiFull && (
+                      <span className="mt-1 block"><PermissionNote permission="vuln.nuclei.full" action="running Nuclei Full mode" /></span>
+                    )}
+                  </span>
+                </label>
+                {nucleiFullOn && (
+                  <div className="mt-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-100" role="alert">
+                    <p className="font-semibold">Full mode can disrupt services.</p>
+                    <p className="mt-1">
+                      It runs templates tagged dos, intrusive, fuzz, bruteforce, local, txt-service and default-login against {targetList.length ? targetList.join(', ') : 'the targets you choose'}. These can slow or crash services, trigger lockouts, and change device state. Only run it against your own LAN, ideally in a maintenance window.
+                    </p>
+                    <label className="mt-2 flex items-start gap-2">
+                      <input type="checkbox" className="mt-0.5 h-4 w-4 accent-amber-600" checked={nucleiFullConfirmed} onChange={(e) => setNucleiFullConfirmed(e.target.checked)} />
+                      <span>I understand and confirm Full mode against {targetList.length ? targetList.join(', ') : 'these targets'}.</span>
+                    </label>
+                  </div>
+                )}
+              </div>
               <label className="flex items-start gap-2 text-sm">
                 <input
                   type="checkbox"
@@ -693,7 +782,7 @@ export default function NewScan() {
               <div><dt className="text-slate-500">Profile</dt><dd>{profiles.find((p) => String(p.id) === profileId)?.name || 'None'}</dd></div>
               <div><dt className="text-slate-500">Ports</dt><dd>{ports || 'Default for scan type'}</dd></div>
               <div><dt className="text-slate-500">Timing</dt><dd>{timing}</dd></div>
-              <div><dt className="text-slate-500">Options</dt><dd>{[osDetection && 'OS detection', serviceDetection && 'Service detection', udpScan && 'UDP', vulnerabilityScan && 'Vulnerability scan (Nuclei)', defaultCredsCheck && 'Default credential check', snmpDiscovery && 'SNMP discovery', cdpDiscovery && 'CDP discovery', lldpDiscovery && 'LLDP discovery', wmiDiscovery && 'WMI discovery', zapScan && 'Website check (ZAP)'].filter(Boolean).join(', ') || 'None'}</dd></div>
+              <div><dt className="text-slate-500">Options</dt><dd>{[osDetection && 'OS detection', serviceDetection && 'Service detection', udpScan && 'UDP', vulnerabilityScan && (nucleiFullOn ? 'Vulnerability scan (Nuclei) — Full mode' : 'Vulnerability scan (Nuclei)'), defaultCredsCheck && 'Default credential check', snmpDiscovery && 'SNMP discovery', cdpDiscovery && 'CDP discovery', lldpDiscovery && 'LLDP discovery', wmiDiscovery && 'WMI discovery', zapScan && 'Website check (ZAP)'].filter(Boolean).join(', ') || 'None'}</dd></div>
               <div>
                 <dt className="text-slate-500">Exploit checks (Metasploit)</dt>
                 <dd>
@@ -703,6 +792,11 @@ export default function NewScan() {
                 </dd>
               </div>
             </dl>
+            {nucleiFullBlockedReason && (
+              <p className="mt-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200" role="alert">
+                {nucleiFullBlockedReason}
+              </p>
+            )}
             {msBlockedReason && (
               <p className="mt-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200" role="alert">
                 {msBlockedReason}
@@ -730,7 +824,7 @@ export default function NewScan() {
               Next
             </Button>
           ) : (
-            <Button onClick={startScan} disabled={busy || (msNeedsConfirm && !msConfirmed) || !!scopeBlockedReason || targetList.length === 0} title={msBlockedReason || scopeBlockedReason || undefined}>
+            <Button onClick={startScan} disabled={busy || (msNeedsConfirm && !msConfirmed) || !!nucleiFullBlockedReason || !!scopeBlockedReason || targetList.length === 0} title={nucleiFullBlockedReason || msBlockedReason || scopeBlockedReason || undefined}>
               {busy ? 'Starting…' : 'Start scan'}
             </Button>
           )}

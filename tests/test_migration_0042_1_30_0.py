@@ -1,13 +1,16 @@
 """Migration 0042 regression (1.30.0 audit G3 + G11).
 
-Seeds the exact live stale state (phase-4 §1: junior 38 / senior 175 /
-manager 144 / superadmin 209) and applies 0042:
+Seeds the exact live stale state (phase-4 §1, re-based on the
+current BASE_ROLES by the stub: junior 40 / senior 183 /
+manager 152 / superadmin 218) and applies 0042:
 1. `test_migration_0042_backfills_stale_roles` — senior gains the 9
    Deep Discovery + SSH view keys, manager gains all 53, superadmin
    gains updates.manage; afterwards every built-in role's DB row
-   equals BASE_ROLES exactly (38/184/197/210), so a future delta
-   backfill cannot recur silently. masterscan.view is in NO row
-   (ungranted by design) and a custom role is untouched.
+   equals BASE_ROLES exactly (42/202/215/229), so a future delta
+   backfill cannot recur silently. A custom role is untouched.
+   0042 neither adds nor removes any masterscan key (Master Scan
+   landed in 1.30.11 — the stub seeds the masterscan keys from
+   BASE_ROLES and they survive the migration untouched).
 2. `test_migration_0042_upgrade_is_idempotent` — applying upgrade
    twice passes and leaves the rows unchanged.
 3. `test_migration_0042_downgrade_strips_only_new_keys` — downgrade
@@ -69,10 +72,10 @@ def _stub_schema(engine):
         conn.execute(sa_text(
             "CREATE TABLE roles (id CHAR(32) PRIMARY KEY, name VARCHAR(100), "
             "permissions JSON)"))
-        # The exact live stale state: junior already correct (38),
-        # senior 175 (BASE_ROLES senior minus the 9 view keys),
-        # manager 144 (BASE_ROLES manager minus the 53), superadmin
-        # 209 (all pre-1.30.0 keys — missing updates.manage).
+        # The exact live stale state: junior already correct (40),
+        # senior 183 (BASE_ROLES senior minus the 9 view keys),
+        # manager 152 (BASE_ROLES manager minus the 53), superadmin
+        # 218 (all current keys — missing updates.manage).
         stale = {
             "junior": list(BASE_ROLES["junior"]["permissions"]),
             "senior": [k for k in BASE_ROLES["senior"]["permissions"]
@@ -82,10 +85,10 @@ def _stub_schema(engine):
             "superadmin": [k for k in BASE_ROLES["superadmin"]["permissions"]
                            if k != "updates.manage"],
         }
-        assert len(stale["junior"]) == 39  # + traffic.view (1.30.5)
-        assert len(stale["senior"]) == 176  # + traffic.view (1.30.5)
-        assert len(stale["manager"]) == 145  # + traffic.view (1.30.5)
-        assert len(stale["superadmin"]) == 211  # + traffic.view/.manage
+        assert len(stale["junior"]) == 48  # + traffic.view (1.30.5), masterscan.view (1.30.11)
+        assert len(stale["senior"]) == 216  # + traffic.view (1.30.5), masterscan.* (1.30.11)
+        assert len(stale["manager"]) == 193  # + traffic.view (1.30.5), masterscan.* (1.30.11)
+        assert len(stale["superadmin"]) == 262  # + traffic.view/.manage, masterscan.*
         for i, (name, perms) in enumerate(stale.items()):
             conn.execute(sa_text(
                 "INSERT INTO roles (id, name, permissions) VALUES "
@@ -123,19 +126,22 @@ def test_migration_0042_backfills_stale_roles():
     _run(engine, mod, "upgrade")
     perms = _role_perms(engine)
     # Every built-in role's DB row now equals BASE_ROLES exactly.
-    assert len(perms["junior"]) == 39  # + traffic.view (1.30.5)
-    assert len(perms["senior"]) == 185  # + traffic.view (1.30.5)
-    assert len(perms["manager"]) == 198  # + traffic.view (1.30.5)
-    assert len(perms["superadmin"]) == 212  # + traffic.view/.manage
+    assert len(perms["junior"]) == 48  # + traffic.view (1.30.5), masterscan.view (1.30.11)
+    assert len(perms["senior"]) == 225  # + traffic.view (1.30.5), masterscan.* (1.30.11)
+    assert len(perms["manager"]) == 246  # + traffic.view (1.30.5), masterscan.* (1.30.11)
+    assert len(perms["superadmin"]) == 263  # + traffic.view/.manage, masterscan.*
     assert sorted(perms["junior"]) == sorted(BASE_ROLES["junior"]["permissions"])
     assert sorted(perms["senior"]) == sorted(BASE_ROLES["senior"]["permissions"])
     assert sorted(perms["manager"]) == sorted(BASE_ROLES["manager"]["permissions"])
     assert sorted(perms["superadmin"]) == sorted(BASE_ROLES["superadmin"]["permissions"])
-    # G11: updates.manage is superadmin-only; masterscan.view is in
-    # NO row (catalogued but ungranted until Master Scan lands).
+    # G11: updates.manage is superadmin-only. 0042 neither adds nor
+    # removes any masterscan key — the stub seeded them from
+    # BASE_ROLES and they survive untouched.
     assert "updates.manage" in perms["superadmin"]
     assert "updates.manage" not in perms["manager"]
-    assert all("masterscan.view" not in p for p in perms.values())
+    assert "masterscan.view" in perms["junior"]
+    assert "masterscan.run" in perms["senior"]
+    assert "masterscan.delete" in perms["senior"]
     # Custom roles are untouched.
     assert perms["custom-ops"] == ["scans.view"]
 
@@ -153,13 +159,13 @@ def test_migration_0042_downgrade_strips_only_new_keys():
     _run(engine, mod, "upgrade")
     _run(engine, mod, "downgrade")
     perms = _role_perms(engine)
-    assert len(perms["junior"]) == 39  # + traffic.view (1.30.5)
-    assert len(perms["senior"]) == 176  # + traffic.view (1.30.5)
-    assert len(perms["manager"]) == 145  # + traffic.view (1.30.5)
-    assert len(perms["superadmin"]) == 211  # + traffic.view/.manage
+    assert len(perms["junior"]) == 48  # + traffic.view (1.30.5), masterscan.view (1.30.11)
+    assert len(perms["senior"]) == 216  # + traffic.view (1.30.5), masterscan.* (1.30.11)
+    assert len(perms["manager"]) == 193  # + traffic.view (1.30.5), masterscan.* (1.30.11)
+    assert len(perms["superadmin"]) == 262  # + traffic.view/.manage, masterscan.*
     assert all(k not in perms["senior"] for k in SENIOR_9)
     assert all(k not in perms["manager"] for k in MANAGER_53)
     assert "updates.manage" not in perms["superadmin"]
     assert perms["custom-ops"] == ["scans.view"]
     _run(engine, mod, "upgrade")
-    assert len(_role_perms(engine)["manager"]) == 198  # + traffic.view (1.30.5)
+    assert len(_role_perms(engine)["manager"]) == 246  # + traffic.view (1.30.5), masterscan.* (1.30.11)

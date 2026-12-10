@@ -19,25 +19,44 @@
  * The 200-node cap still applies: expanding past it adds only the
  * requested branch, with a plain notice.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api, buildQuery, getErrorMessage } from '../api/client'
 import type { AssetClass, DeviceType, TagInfo, TopologyEdge, TopologyNode, TopologyResponse } from '../api/types'
 import { DEVICE_TYPE_LABELS } from '../api/types'
-import { Button, Card, CardHeader, EmptyState, ErrorBox, Skeleton } from '../components/ui'
+import { Button, Card, CardHeader, EmptyState, ErrorBox, Skeleton, formatDateTime } from '../components/ui'
+// Leaflet is heavy and only the Map view needs it — load it on demand.
+const TopologyMap = lazy(() => import('../components/TopologyMap'))
+import {
+  formatMapBytes,
+  getTopologyMap,
+  saveTopologyMapDefaults,
+  type MapRangePreset,
+  type TopologyMapParams,
+  type TopologyMapResponse,
+} from '../api/topologyMap'
 import { PageHeader } from '../components/Layout'
 import { HelpGuideLink } from '../components/HelpGuide'
+import { usePoll } from '../components/usePoll'
 import { SCORE_COLORS, SCORE_LABELS, ScoreBadge, scoreBand } from '../components/Posture'
 import ForceGraph, { NodeIcon, type GraphLayout, type GraphEdge, type GraphNode, type LinkHonesty } from '../components/ForceGraph'
 import DateRangePicker from '../components/DateRangePicker'
 import type { ForceGraphHandle } from '../components/ForceGraph'
 import { getTopologyChildren, type TopologyChildEdge, type TopologyChildNode } from '../api/discovery'
 import { storedIconSet, type IconSetId } from '../theme'
+import {
+  TOPOLOGY_DISPLAY_DEFAULTS, applyTopologyPreset, parseTopologyDisplayOptions,
+  topologyBadges, topologyDimensionValue, topologyEncoding, topologyLabel,
+  topologyLegend, topologyNodeMatches, topologySublabel,
+  type TopologyBadge, type TopologyDimension, type TopologyDisplayOptions,
+  type TopologyGroupDimension, type TopologyLabelField,
+  type TopologySublabelField,
+} from '../lib/topologyDisplay'
 
 const POLL_MS = 30000
 const NODE_CAP = 200
 
-type TopologyView = 'l2' | 'l3' | 'combined'
+type TopologyView = 'l2' | 'l3' | 'combined' | 'map'
 
 function nodeColor(n: TopologyNode): string {
   return SCORE_COLORS[n.band ?? scoreBand(n.score)]
@@ -98,6 +117,456 @@ function edgeTooltip(e: TopologyEdge): string {
   return lines.filter(Boolean).join('\n')
 }
 
+/** Map view (1.30.14, topology-map brief Rev. 2 §4 D8/D9, §4A, §7):
+ *  public IPs as markers, aggregated traffic as arcs, source /
+ *  destination / threshold / verdict filters for the lines and
+ *  country / network / search filters for the markers. The default
+ *  range and threshold are saved per user; filter picks are
+ *  session-only and reset on reload. */
+const MAP_THRESHOLD_PRESETS = [
+  { value: 0, label: 'No minimum' },
+  { value: 100 * 1024, label: '100 KB' },
+  { value: 1024 * 1024, label: '1 MB' },
+  { value: 10 * 1024 * 1024, label: '10 MB' },
+  { value: 100 * 1024 * 1024, label: '100 MB' },
+]
+
+function rangeForPreset(preset: MapRangePreset): { from?: string; to?: string } {
+  if (preset === 'all') return {}
+  const now = new Date()
+  if (preset === 'today') {
+    const start = new Date(now)
+    start.setHours(0, 0, 0, 0)
+    return { from: start.toISOString(), to: now.toISOString() }
+  }
+  const days = preset === '7d' ? 7 : 30
+  return { from: new Date(now.getTime() - days * 24 * 60 * 60 * 1000).toISOString(), to: now.toISOString() }
+}
+
+/** Which preset a DateRangePicker emission came from. The picker
+ *  emits only from/to, so a preset is recognised by its shape at
+ *  pick time: no range is All time, a local-midnight start ending
+ *  now is Today, a 7/30-day span ending now is that preset.
+ *  Anything else is a hand-picked (custom) range, which cannot be
+ *  saved as a default. */
+function inferPreset(from?: string, to?: string): MapRangePreset | 'custom' {
+  if (!from && !to) return 'all'
+  if (!from || !to) return 'custom'
+  const f = new Date(from)
+  const t = new Date(to)
+  if (Number.isNaN(f.getTime()) || Number.isNaN(t.getTime())) return 'custom'
+  if (Math.abs(Date.now() - t.getTime()) > 5 * 60 * 1000) return 'custom'
+  const startToday = new Date()
+  startToday.setHours(0, 0, 0, 0)
+  if (f.getTime() === startToday.getTime()) return 'today'
+  const spanDays = (t.getTime() - f.getTime()) / (24 * 60 * 60 * 1000)
+  if (Math.abs(spanDays - 7) < 0.05) return '7d'
+  if (Math.abs(spanDays - 30) < 0.05) return '30d'
+  return 'custom'
+}
+
+const mapSelectCls =
+  'max-w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900'
+
+function TopologyMapView({ live, onLiveChange }: { live: boolean; onLiveChange: (v: boolean) => void }) {
+  const [data, setData] = useState<TopologyMapResponse | null>(null)
+  const [error, setError] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [defaultsLoaded, setDefaultsLoaded] = useState(false)
+  const [preset, setPreset] = useState<MapRangePreset | 'custom' | null>(null)
+  const [range, setRange] = useState<{ from?: string; to?: string }>({})
+  const [minBytes, setMinBytes] = useState<number | null>(null)
+  const [src, setSrc] = useState('')
+  const [dst, setDst] = useState('')
+  const [verdict, setVerdict] = useState('')
+  const [country, setCountry] = useState('')
+  const [asnOrg, setAsnOrg] = useState('')
+  const [markerSearch, setMarkerSearch] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [saveStatus, setSaveStatus] = useState<{ kind: 'success' | 'error'; text: string } | null>(null)
+  const seqRef = useRef(0)
+  const lastKeyRef = useRef<string | null>(null)
+  const defaultsRef = useRef(false)
+
+  const params: TopologyMapParams = useMemo(
+    () => ({
+      from: range.from,
+      to: range.to,
+      src: src || undefined,
+      dst: dst || undefined,
+      min_bytes: minBytes ?? undefined,
+      verdict: verdict || undefined,
+    }),
+    [range, src, dst, minBytes, verdict],
+  )
+  const paramsKey = JSON.stringify(params)
+
+  const fetchMap = useCallback(async (p: TopologyMapParams, initial: boolean) => {
+    const seq = ++seqRef.current
+    try {
+      const d = await getTopologyMap(p)
+      if (seq !== seqRef.current) return
+      setData(d)
+      setError('')
+      if (!defaultsRef.current) {
+        // First load went out bare to learn the saved defaults;
+        // adopt them into the controls, then refetch explicitly
+        // with them (correct whether or not the backend applied
+        // them to the bare request).
+        defaultsRef.current = true
+        const dp = (['today', '7d', '30d', 'all'].includes(d.defaults.range_preset)
+          ? d.defaults.range_preset
+          : 'today') as MapRangePreset
+        const r = rangeForPreset(dp)
+        lastKeyRef.current = null
+        setPreset(dp)
+        setRange(r)
+        setMinBytes(d.defaults.min_bytes)
+        setDefaultsLoaded(true)
+      }
+    } catch (e) {
+      if (seq === seqRef.current) setError(getErrorMessage(e))
+    } finally {
+      if (seq === seqRef.current && initial) setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void fetchMap({}, true)
+  }, [fetchMap])
+
+  useEffect(() => {
+    if (!defaultsLoaded || lastKeyRef.current === paramsKey) return
+    lastKeyRef.current = paramsKey
+    void fetchMap(params, false)
+  }, [defaultsLoaded, params, paramsKey, fetchMap])
+
+  // Live updates: the same 30 s cadence as the graph. Kept running
+  // while location data downloads so the map lights up on its own.
+  usePoll(() => fetchMap(params, false), POLL_MS, live && defaultsLoaded)
+
+  const geoState = data?.geo_status.state
+  const geoReady = geoState === 'ready'
+  const geoNotReady = !!data && !geoReady
+
+  const countryOptions = useMemo(() => {
+    const m = new Map<string, string>()
+    for (const marker of data?.markers || []) {
+      if (marker.geo?.country) m.set(marker.geo.country, marker.geo.country_name || marker.geo.country)
+    }
+    return [...m.entries()].sort((a, b) => a[1].localeCompare(b[1]))
+  }, [data])
+
+  const asnOptions = useMemo(() => {
+    const s = new Set<string>()
+    for (const marker of data?.markers || []) if (marker.geo?.asn_org) s.add(marker.geo.asn_org)
+    return [...s].sort()
+  }, [data])
+
+  const markerFiltersActive = !!(country || asnOrg || markerSearch.trim())
+  const filteredMarkers = useMemo(() => {
+    const q = markerSearch.trim().toLowerCase()
+    return (data?.markers || []).filter((marker) => {
+      if (country && marker.geo?.country !== country) return false
+      if (asnOrg && marker.geo?.asn_org !== asnOrg) return false
+      if (
+        q &&
+        !(
+          marker.ip.toLowerCase().includes(q) ||
+          (marker.hostname || '').toLowerCase().includes(q) ||
+          (marker.label || '').toLowerCase().includes(q)
+        )
+      )
+        return false
+      return true
+    })
+  }, [data, country, asnOrg, markerSearch])
+
+  const notices: string[] = []
+  if (data) {
+    if (geoState === 'missing' || geoState === 'downloading') {
+      notices.push('Location data is still downloading — the map will light up once the database is on the server.')
+    } else if (geoState === 'failed') {
+      notices.push('Location data could not be downloaded — open the Updates page and try again.')
+    } else if (geoReady) {
+      if (data.range.clamped) {
+        notices.push(`Showing the last ${data.range.retention_days ?? 90} days — older traffic has been rolled off`)
+      }
+      if (!data.home_known) {
+        notices.push("Your public address hasn't been looked up yet — run External Exposure once, and lines from home will appear.")
+      }
+      const noPublic = data.markers.length === 0 && data.lines.length === 0
+      if (noPublic) {
+        notices.push(
+          'No public IPs to show yet. Your own public address will appear here once it has been looked up, and public targets you scan will appear here too.',
+        )
+      } else if (data.lines.length === 0 && data.totals.traffic_in_range && data.totals.lines_below_threshold > 0) {
+        notices.push('No lines above the minimum traffic for this range — lower the threshold to see smaller flows.')
+      } else if (!data.totals.traffic_in_range) {
+        notices.push('No traffic in this range. Lines appear here once flows are collected — widen the range or check the Flow page.')
+      }
+      if (data.markers_truncated) {
+        notices.push(`Showing ${data.markers.length} of ${data.markers_total} public IPs — narrow the filters.`)
+      }
+      if (markerFiltersActive && data.markers.length > 0 && filteredMarkers.length === 0) {
+        notices.push('No plotted IPs match these filters.')
+      }
+    }
+  }
+
+  function clearFilters() {
+    setSrc('')
+    setDst('')
+    setVerdict('')
+    setCountry('')
+    setAsnOrg('')
+    setMarkerSearch('')
+    setSaveStatus(null)
+  }
+
+  async function saveDefaults() {
+    if (!preset || preset === 'custom' || minBytes === null) return
+    setSaving(true)
+    setSaveStatus(null)
+    try {
+      await saveTopologyMapDefaults({ range_preset: preset, min_bytes: minBytes })
+      setSaveStatus({ kind: 'success', text: 'Saved as your defaults — the map will open with this range and threshold.' })
+    } catch (e) {
+      setSaveStatus({ kind: 'error', text: `Could not save defaults: ${getErrorMessage(e)}` })
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const thresholdOptions =
+    minBytes !== null && !MAP_THRESHOLD_PRESETS.some((p) => p.value === minBytes)
+      ? [...MAP_THRESHOLD_PRESETS, { value: minBytes, label: formatMapBytes(minBytes) }].sort((a, b) => a.value - b.value)
+      : MAP_THRESHOLD_PRESETS
+  const couldNotPlace = data?.could_not_place || []
+  const couldNotPlaceCount = data?.could_not_place_count ?? couldNotPlace.length
+
+  return (
+    <Card className="mt-4">
+      <CardHeader
+        title="World map"
+        sub="Public IP addresses and traffic lines. Private LAN addresses are never plotted — LAN traffic is drawn from home."
+      />
+      <div className="flex flex-wrap items-end gap-3 border-b border-slate-200 px-5 py-3 dark:border-slate-800">
+        <fieldset
+          disabled={geoNotReady || loading}
+          className="flex min-w-0 flex-wrap items-end gap-3 disabled:opacity-60"
+          aria-label="Map filters"
+        >
+          <DateRangePicker
+            key={defaultsLoaded ? 'map-range-ready' : 'map-range-loading'}
+            label="Traffic in this range"
+            from={range.from ?? null}
+            to={range.to ?? null}
+            initialPreset={preset && preset !== 'custom' ? preset : undefined}
+            onChange={({ from: f, to: t }) => {
+              setRange({ from: f, to: t })
+              setPreset(inferPreset(f, t))
+              setSaveStatus(null)
+            }}
+          />
+          <label className="flex flex-col gap-1 text-xs text-slate-600 dark:text-slate-300">
+            Source
+            <select value={src} onChange={(e) => setSrc(e.target.value)} aria-label="Filter by source" disabled={geoNotReady || loading} className={mapSelectCls}>
+              <option value="">All sources</option>
+              {src && !(data?.sources || []).some((s) => s.value === src) && <option value={src}>{src}</option>}
+              {(data?.sources || []).map((s) => (
+                <option key={s.value} value={s.value}>
+                  {s.label} ({formatMapBytes(s.bytes)})
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="flex flex-col gap-1 text-xs text-slate-600 dark:text-slate-300">
+            Destination
+            <select value={dst} onChange={(e) => setDst(e.target.value)} aria-label="Filter by destination" disabled={geoNotReady || loading} className={mapSelectCls}>
+              <option value="">All destinations</option>
+              {dst && !(data?.destinations || []).some((s) => s.value === dst) && <option value={dst}>{dst}</option>}
+              {(data?.destinations || []).map((s) => (
+                <option key={s.value} value={s.value}>
+                  {s.label} ({formatMapBytes(s.bytes)})
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="flex flex-col gap-1 text-xs text-slate-600 dark:text-slate-300">
+            Minimum traffic
+            <select
+              value={minBytes ?? ''}
+              onChange={(e) => {
+                setMinBytes(Number(e.target.value))
+                setSaveStatus(null)
+              }}
+              disabled={geoNotReady || loading}
+              aria-label="Minimum traffic threshold"
+              className={mapSelectCls}
+            >
+              {thresholdOptions.map((p) => (
+                <option key={p.value} value={p.value}>
+                  {p.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="flex flex-col gap-1 text-xs text-slate-600 dark:text-slate-300">
+            Verdict
+            <select value={verdict} onChange={(e) => setVerdict(e.target.value)} aria-label="Filter by verdict" disabled={geoNotReady || loading} className={mapSelectCls}>
+              <option value="">All verdicts</option>
+              <option value="malicious">Malicious only</option>
+              <option value="clean">Clean</option>
+              <option value="not_checked">Not checked</option>
+            </select>
+          </label>
+          <label className="flex flex-col gap-1 text-xs text-slate-600 dark:text-slate-300">
+            Country
+            <select value={country} onChange={(e) => setCountry(e.target.value)} aria-label="Filter markers by country" disabled={geoNotReady || loading} className={mapSelectCls}>
+              <option value="">All countries</option>
+              {countryOptions.map(([value, label]) => (
+                <option key={value} value={value}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="flex flex-col gap-1 text-xs text-slate-600 dark:text-slate-300">
+            Network (ASN organisation)
+            <select value={asnOrg} onChange={(e) => setAsnOrg(e.target.value)} aria-label="Filter markers by network (ASN organisation)" disabled={geoNotReady || loading} className={mapSelectCls}>
+              <option value="">All networks</option>
+              {asnOptions.map((o) => (
+                <option key={o} value={o}>
+                  {o}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="flex flex-col gap-1 text-xs text-slate-600 dark:text-slate-300">
+            Search plotted IPs
+            <input
+              type="search"
+              value={markerSearch}
+              onChange={(e) => setMarkerSearch(e.target.value)}
+              placeholder="IP or hostname…"
+              aria-label="Search plotted IPs"
+              disabled={geoNotReady || loading} className={`${mapSelectCls} w-48`}
+            />
+          </label>
+          <Button variant="secondary" onClick={clearFilters} disabled={geoNotReady || loading}>
+            Clear filters
+          </Button>
+          <Button
+            variant="secondary"
+            onClick={() => void saveDefaults()}
+            disabled={geoNotReady || loading || saving || !preset || preset === 'custom' || minBytes === null}
+            title={
+              preset === 'custom'
+                ? 'Pick Today, Last 7 days, Last 30 days or All time to save it as your default range'
+                : 'Save this range and threshold as your defaults'
+            }
+          >
+            {saving ? 'Saving…' : 'Save as my defaults'}
+          </Button>
+        </fieldset>
+        <label className="inline-flex cursor-pointer items-center gap-2 pb-2 text-xs text-slate-600 dark:text-slate-300">
+          <input
+            type="checkbox"
+            checked={live}
+            onChange={(e) => onLiveChange(e.target.checked)}
+            className="h-4 w-4 accent-teal-600"
+          />
+          Live updates (30 s)
+        </label>
+        {saveStatus && (
+          <p
+            role="status"
+            className={`w-full text-sm ${saveStatus.kind === 'success' ? 'text-teal-700 dark:text-teal-300' : 'text-red-600 dark:text-red-400'}`}
+          >
+            {saveStatus.text}
+          </p>
+        )}
+      </div>
+      {loading && !data ? (
+        <div className="p-5">
+          <Skeleton className="h-[560px]" />
+        </div>
+      ) : error && !data ? (
+        <div className="p-5">
+          <ErrorBox message={error} onRetry={() => void fetchMap(defaultsLoaded ? params : {}, true)} />
+        </div>
+      ) : data ? (
+        <>
+          {notices.map((notice) => (
+            <p
+              key={notice}
+              role="status"
+              className="border-b border-slate-200 bg-amber-50 px-5 py-2 text-sm text-amber-800 dark:border-slate-800 dark:bg-amber-950 dark:text-amber-200"
+            >
+              {notice}
+            </p>
+          ))}
+          {error && (
+            <div className="px-5 pt-4">
+              <ErrorBox message={error} onRetry={() => void fetchMap(params, false)} />
+            </div>
+          )}
+          <Suspense fallback={<div className="p-5"><Skeleton className="h-[560px]" /></div>}>
+            <TopologyMap markers={geoReady ? filteredMarkers : []} lines={geoReady ? data.lines : []} />
+          </Suspense>
+          {couldNotPlace.length > 0 && (
+            <div className="border-t border-slate-200 px-5 py-3 text-sm text-slate-600 dark:border-slate-800 dark:text-slate-300">
+              {couldNotPlace.slice(0, 20).map((item) => (
+                <p key={item.ip}>Could not place: {item.ip} — no coordinates for this address.</p>
+              ))}
+              {couldNotPlaceCount > 20 && <p>…and {couldNotPlaceCount - 20} more could not be placed.</p>}
+            </div>
+          )}
+          <div className="flex flex-wrap items-center gap-4 border-t border-slate-200 px-5 py-3 text-xs text-slate-600 dark:border-slate-800 dark:text-slate-300">
+            <span className="font-semibold">Legend:</span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="inline-block h-0.5 w-5" style={{ backgroundColor: '#dc2626' }} aria-hidden="true" />
+              Malicious
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="inline-block h-0.5 w-5" style={{ backgroundColor: '#0d9488' }} aria-hidden="true" />
+              Clean
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="inline-block h-0.5 w-5" style={{ backgroundColor: '#64748b' }} aria-hidden="true" />
+              {data.ioc_enabled ? 'Not checked' : 'Not checked — threat feeds are off'}
+            </span>
+            <span>Thicker line = more data</span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="inline-block h-3 w-3 rounded-full" style={{ backgroundColor: '#2563eb' }} aria-hidden="true" />
+              You — home
+            </span>
+            <span>Dashed outline = placed at the country centre</span>
+            <span>Lines from home cover all traffic from your LAN — individual LAN devices are not placed on the map.</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-slate-200 px-5 py-3 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+            <a href="https://db-ip.com" className="font-medium text-teal-700 hover:underline dark:text-teal-300">
+              IP Geolocation by DB-IP
+            </a>
+            <span>
+              Location data: DB-IP Lite
+              {data.geo_status.edition_label
+                ? `, ${data.geo_status.edition_label}`
+                : data.geo_status.edition
+                  ? `, ${data.geo_status.edition} edition`
+                  : ''}
+            </span>
+            {data.geo_status.downloaded_at && <span>Downloaded {formatDateTime(data.geo_status.downloaded_at)}</span>}
+            <span>City locations are approximate — a city pin may be off.</span>
+            <span>© OpenStreetMap contributors</span>
+          </div>
+        </>
+      ) : null}
+    </Card>
+  )
+}
+
 export default function Topology() {
   const navigate = useNavigate()
   const [data, setData] = useState<TopologyResponse | null>(null)
@@ -132,8 +601,13 @@ export default function Topology() {
   const [expandingId, setExpandingId] = useState<string | null>(null)
   const [expandChoices, setExpandChoices] = useState<{ from: string; options: TopologyChildNode[] } | null>(null)
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null)
+  const [display, setDisplay] = useState<TopologyDisplayOptions>(TOPOLOGY_DISPLAY_DEFAULTS)
+  const [displaySaveStatus, setDisplaySaveStatus] = useState('')
 
   const load = useCallback(async (initial: boolean) => {
+    // The Map view loads its own data (GET /topology/map) and polls
+    // on the same live toggle; the graph fetch stays out of its way.
+    if (view === 'map') return
     try {
       const d = await api.get<TopologyResponse>(
         `/topology${buildQuery({ view, asset_class: classFilter || undefined, tag: tagFilter || undefined, from: dateFrom || undefined, to: dateTo || undefined, vlan: vlanFilter || undefined, method: methodFilter || undefined })}`,
@@ -160,17 +634,20 @@ export default function Topology() {
         if (s.topology_icon_set === 'cisco' || s.topology_icon_set === 'graphic' || s.topology_icon_set === 'standard') {
           setIconSet(s.topology_icon_set)
         }
+        const savedDisplay = parseTopologyDisplayOptions(s.topology_display_defaults)
+        setDisplay(savedDisplay)
+        setSearch(savedDisplay.filters.search)
+        setStatusFilter(savedDisplay.filters.status)
+        setSubnetFilter(savedDisplay.filters.subnet)
+        setVlanFilter(savedDisplay.filters.vlan)
+        setMethodFilter(savedDisplay.filters.method)
+        if (savedDisplay.group_by !== 'none') setLayout('grouped')
+        setShowLabels(savedDisplay.layers.labels)
       })
       .catch(() => undefined)
   }, [])
 
-  useEffect(() => {
-    if (!live) return
-    const t = window.setInterval(() => {
-      if (!document.hidden) load(false)
-    }, POLL_MS)
-    return () => window.clearInterval(t)
-  }, [live, load])
+  usePoll(() => load(false), POLL_MS, live)
 
   const typeOptions = useMemo(() => {
     const s = new Set<string>()
@@ -214,19 +691,16 @@ export default function Topology() {
   }, [data])
 
   const visibleNodes: TopologyNode[] = useMemo(() => {
-    const q = search.trim().toLowerCase()
+    const filters = {
+      ...display.filters, search, status: statusFilter,
+      subnet: subnetFilter, vlan: vlanFilter, method: methodFilter,
+    }
     return (data?.nodes || []).filter((n) => {
-      if (q && !(n.ip.toLowerCase().includes(q) || (n.hostname || '').toLowerCase().includes(q))) return false
+      if (n.type === 'subnet' && !display.layers.subnet_nodes) return false
       if (typeFilter && (n.device_type || 'unknown') !== typeFilter) return false
-      if (statusFilter && n.status !== statusFilter) return false
-      if (subnetFilter && n.subnet !== subnetFilter) return false
-      if (vlanFilter) {
-        const v = (n as unknown as Record<string, unknown>).vlans
-        if (!Array.isArray(v) || !v.map(String).includes(vlanFilter)) return false
-      }
-      return true
+      return topologyNodeMatches(n, filters)
     })
-  }, [data, search, typeFilter, statusFilter, subnetFilter, vlanFilter])
+  }, [data, display, search, typeFilter, statusFilter, subnetFilter, vlanFilter, methodFilter])
 
   // Expanded children are real graph nodes merged into the base graph.
   const allNodes: (TopologyNode | TopologyChildNode)[] = useMemo(() => {
@@ -249,18 +723,30 @@ export default function Topology() {
         const isBase = 'score' in n
         const node = n as TopologyNode
         const child = n as TopologyChildNode
+        const dimensionValue = isBase
+          ? topologyDimensionValue(node, display.colour_by) : ''
+        const encoding = isBase && display.colour_by !== 'score'
+          ? topologyEncoding(dimensionValue) : null
+        const badges = isBase && display.layers.badges
+          ? topologyBadges(node, display.badges) : []
         return {
           id: String(n.id),
-          label: child.label || node.ip || String(n.id),
-          sublabel: child.sublabel ?? node.hostname ?? null,
+          label: isBase ? topologyLabel(node, display.label_field)
+            : (child.label || String(n.id)),
+          sublabel: isBase ? topologySublabel(node, display.sublabel_field)
+            : (child.sublabel ?? null),
           deviceType: ((child.device_type || child.deviceType || node.device_type || 'unknown') as DeviceType),
-          color: isBase ? nodeColor(node) : (typeof child.color === 'string' ? child.color : '#64748b'),
+          color: isBase ? (encoding?.colour || nodeColor(node)) : (typeof child.color === 'string' ? child.color : '#64748b'),
           radius: typeof child.radius === 'number' ? child.radius : 12 + Math.min(node.open_ports ?? 0, 20) * 1.1,
           inactive: node.status !== undefined ? node.status !== 'active' : false,
+          badge: badges.length ? badges.join(' · ') : undefined,
+          marker: encoding?.marker,
+          group: isBase && display.group_by !== 'none'
+            ? topologyDimensionValue(node, display.group_by) : undefined,
           tooltip: isBase ? nodeTooltip(node) : `${child.label || ''}${child.sublabel ? ` — ${child.sublabel}` : ''}\nType: ${child.device_type || child.deviceType || 'unknown'}\nClick for details · double-click to expand`,
         }
       }),
-    [allNodes],
+    [allNodes, display],
   )
 
   const graphEdges: GraphEdge[] = useMemo(() => {
@@ -268,6 +754,10 @@ export default function Topology() {
     const base: GraphEdge[] = (data?.edges || [])
       .filter((e: TopologyEdge) => visibleIds.has(String(e.from)) && visibleIds.has(String(e.to)))
       .filter((e: TopologyEdge) => {
+        if (!display.layers.edges) return false
+        if (e.kind === 'service' && !display.layers.service_edges) return false
+        if (e.kind === 'neighbour' && !display.layers.neighbour_edges) return false
+        if (e.kind === 'flow' && !display.layers.flow_edges) return false
         if (!methodFilter) return true
         const m = (e as unknown as Record<string, unknown>).method ?? (e as unknown as Record<string, unknown>).source
         return e.kind === methodFilter || m === methodFilter
@@ -300,7 +790,7 @@ export default function Topology() {
       }
     }
     return [...base, ...extra]
-  }, [data, allNodes, expanded, methodFilter])
+  }, [data, allNodes, expanded, methodFilter, display.layers])
 
   const byId = useMemo(() => new Map(allNodes.map((n) => [String(n.id), n])), [allNodes])
   const selected = selectedId ? byId.get(selectedId) : undefined
@@ -496,38 +986,102 @@ export default function Topology() {
     )
   }
 
-  if (loading) {
-    return (
-      <div>
-        <PageHeader title="Topology" sub="Network map"
-          actions={<HelpGuideLink guideId="topology" />}
-        />
-        <Skeleton className="mt-4 h-[560px]" />
-      </div>
-    )
+
+  const facetOptions = (name: string) =>
+    data?.display?.facets?.[name]?.values || []
+  const legendRows = topologyLegend(visibleNodes, display.colour_by)
+  const groupRows = display.group_by === 'none' ? []
+    : topologyLegend(visibleNodes, display.group_by)
+  const deviceTotal = data?.display?.totals.devices
+    ?? (data?.nodes || []).filter((n) => n.type !== 'subnet').length
+  const visibleDeviceCount = visibleNodes.filter((n) => n.type !== 'subnet').length
+
+  function updateDisplay(patch: Partial<TopologyDisplayOptions>) {
+    setDisplay((prev) => ({ ...prev, ...patch, preset: patch.preset || 'custom' }))
+    setDisplaySaveStatus('')
   }
-  if (error || !data) return <ErrorBox message={error || 'Could not load topology'} onRetry={() => window.location.reload()} />
+  function updateDisplayFilter(key: string, value: string | boolean | number) {
+    setDisplay((prev) => ({
+      ...prev, preset: 'custom',
+      filters: { ...prev.filters, [key]: value },
+    }))
+    setDisplaySaveStatus('')
+  }
+  function clearDisplayFilters() {
+    setSearch(''); setTypeFilter(''); setStatusFilter(''); setSubnetFilter('')
+    setVlanFilter(''); setMethodFilter(''); setClassFilter(''); setTagFilter('')
+    setDateFrom(undefined); setDateTo(undefined)
+    setDisplay((prev) => ({ ...prev, filters: { ...TOPOLOGY_DISPLAY_DEFAULTS.filters } }))
+  }
+  async function saveDisplayDefault() {
+    const payload: TopologyDisplayOptions = {
+      ...display,
+      layers: { ...display.layers, labels: showLabels },
+      filters: {
+        ...display.filters, search, status: statusFilter,
+        subnet: subnetFilter, vlan: vlanFilter, method: methodFilter,
+      },
+    }
+    try {
+      await api.put('/my-settings', {
+        topology_display_defaults: JSON.stringify(payload),
+      })
+      setDisplay(payload)
+      setDisplaySaveStatus('Saved as your Topology default.')
+    } catch (e) {
+      setDisplaySaveStatus(`Could not save: ${getErrorMessage(e)}`)
+    }
+  }
+  async function resetDisplayDefault() {
+    try {
+      await api.put('/my-settings', {
+        topology_display_defaults: JSON.stringify(TOPOLOGY_DISPLAY_DEFAULTS),
+      })
+      setDisplay(TOPOLOGY_DISPLAY_DEFAULTS)
+      clearDisplayFilters()
+      setLayout('force'); setShowLabels(true)
+      setDisplaySaveStatus('Topology display reset to the standard default.')
+    } catch (e) {
+      setDisplaySaveStatus(`Could not reset: ${getErrorMessage(e)}`)
+    }
+  }
 
   return (
     <div>
       <PageHeader
         title="Topology"
-        sub={`${totalNodes} device${totalNodes === 1 ? '' : 's'} · ${graphEdges.length} link${graphEdges.length === 1 ? '' : 's'} · ${view === 'l2' ? 'Layer 2' : view === 'l3' ? 'Layer 3' : 'Combined'} view`}
+        sub={
+          view === 'map'
+            ? 'Map view · public IPs and line traffic'
+            : loading || !data
+              ? 'Network map'
+              : `${totalNodes} device${totalNodes === 1 ? '' : 's'} · ${graphEdges.length} link${graphEdges.length === 1 ? '' : 's'} · ${view === 'l2' ? 'Layer 2' : view === 'l3' ? 'Layer 3' : 'Combined'} view`
+        }
         actions={<><HelpGuideLink guideId="topology" />{
           <div className="flex flex-wrap gap-2" role="group" aria-label="Topology view">
-            {(['combined', 'l2', 'l3'] as TopologyView[]).map((v) => (
+            {(['combined', 'l2', 'l3', 'map'] as TopologyView[]).map((v) => (
               <Button
                 key={v}
                 variant={view === v ? 'primary' : 'secondary'}
                 onClick={() => setView(v)}
                 aria-pressed={view === v}
               >
-                {v === 'combined' ? 'Combined' : v === 'l2' ? 'L2' : 'L3'}
+                {v === 'combined' ? 'Combined' : v === 'l2' ? 'L2' : v === 'l3' ? 'L3' : 'Map'}
               </Button>
             ))}
           </div>
         }</>}
       />
+      {view === 'map' ? (
+        <TopologyMapView live={live} onLiveChange={setLive} />
+      ) : loading ? (
+        <Skeleton className="mt-4 h-[560px]" />
+      ) : error || !data ? (
+        <div className="mt-4">
+          <ErrorBox message={error || 'Could not load topology'} onRetry={() => window.location.reload()} />
+        </div>
+      ) : (
+        <>
       <Card className="mt-4">
         <CardHeader
           title="Network map"
@@ -547,7 +1101,7 @@ export default function Topology() {
             type="search"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search IP or hostname…"
+            placeholder="Search IP, MAC, vendor, OS, site, source, service, CVE…"
             aria-label="Search devices"
             className="w-56 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
           />
@@ -639,7 +1193,7 @@ export default function Topology() {
             <input
               type="checkbox"
               checked={showLabels}
-              onChange={(e) => setShowLabels(e.target.checked)}
+              onChange={(e) => { setShowLabels(e.target.checked); setDisplay((prev) => ({ ...prev, layers: { ...prev.layers, labels: e.target.checked } })) }}
               className="h-4 w-4 accent-teal-600"
             />
             Labels
@@ -664,6 +1218,7 @@ export default function Topology() {
               <option value="force">Force-directed</option>
               <option value="hierarchical">Hierarchical</option>
               <option value="grid">Grid</option>
+              <option value="grouped">Grouped</option>
             </select>
           </label>
           <label className="text-xs text-slate-600 dark:text-slate-300">
@@ -689,6 +1244,119 @@ export default function Topology() {
             Drag a node to move it (it stays put) · drag background to pan · scroll to zoom · click a node for details · double-click to expand it in place
           </span>
         </div>
+        <details className="border-b border-slate-200 px-5 py-3 dark:border-slate-800" open>
+          <summary className="cursor-pointer text-sm font-semibold">
+            Display options — {visibleDeviceCount} of {deviceTotal} devices shown
+            {data.display ? ` · ${data.display.totals.vulnerable_devices} with findings · ${data.display.totals.kev_devices} KEV${data.display.totals.kev_available ? '' : ' (KEV data unavailable)'}` : ''}
+          </summary>
+          <div className="mt-3 flex flex-wrap items-end gap-3">
+            <label className="text-xs">Preset
+              <select aria-label="Topology display preset" className={mapSelectCls + ' ml-2'}
+                value={display.preset}
+                onChange={(e) => {
+                  const next = applyTopologyPreset(display, e.target.value as TopologyDisplayOptions['preset'])
+                  setDisplay(next)
+                  setLayout(next.group_by === 'none' ? 'force' : 'grouped')
+                }}>
+                <option value="default">Standard</option>
+                <option value="inventory">Inventory</option>
+                <option value="risk">Risk</option>
+                <option value="services">Services</option>
+                <option value="discovery">Discovery</option>
+                <option value="custom">Custom</option>
+              </select>
+            </label>
+            <label className="text-xs">Label
+              <select aria-label="Node label" className={mapSelectCls + ' ml-2'} value={display.label_field}
+                onChange={(e) => updateDisplay({ label_field: e.target.value as TopologyLabelField })}>
+                {[['ip','IP'],['hostname','Hostname'],['hostname_ip','Hostname + IP'],['vendor','Vendor / manufacturer'],['mac','MAC'],['subnet','Subnet'],['status','Status'],['class','Device class'],['site','Site'],['os','OS'],['vulnerability','Vulnerability'],['services','Services']].map(([v,l]) => <option key={v} value={v}>{l}</option>)}
+              </select>
+            </label>
+            <label className="text-xs">Sub-label
+              <select aria-label="Node sub-label" className={mapSelectCls + ' ml-2'} value={display.sublabel_field}
+                onChange={(e) => updateDisplay({ sublabel_field: e.target.value as TopologySublabelField })}>
+                {[['hostname','Hostname'],['ip','IP'],['vendor','Vendor / manufacturer'],['mac','MAC'],['subnet','Subnet'],['os','OS'],['status','Status'],['class','Device class'],['site','Site'],['source','Source'],['scan_profile','Scan / profile'],['vulnerability','Vulnerability'],['services','Services'],['none','None']].map(([v,l]) => <option key={v} value={v}>{l}</option>)}
+              </select>
+            </label>
+            <label className="text-xs">Colour by
+              <select aria-label="Colour by" className={mapSelectCls + ' ml-2'} value={display.colour_by}
+                onChange={(e) => updateDisplay({ colour_by: e.target.value as TopologyDimension })}>
+                {[['score','Posture score'],['status','Status'],['subnet','Subnet'],['vendor','Vendor / manufacturer'],['device_class','Device class'],['device_type','Device type'],['os','OS'],['site','Site'],['vulnerability','Vulnerability severity'],['kev','KEV'],['source','Source'],['scan_profile','Scan / profile'],['service','Services']].map(([v,l]) => <option key={v} value={v}>{l}</option>)}
+              </select>
+            </label>
+            <label className="text-xs">Group by
+              <select aria-label="Group by" className={mapSelectCls + ' ml-2'} value={display.group_by}
+                onChange={(e) => {
+                  const group = e.target.value as TopologyGroupDimension
+                  updateDisplay({ group_by: group })
+                  setLayout(group === 'none' ? 'force' : 'grouped')
+                }}>
+                <option value="none">No grouping</option>
+                {[['status','Status'],['subnet','Subnet'],['vendor','Vendor / manufacturer'],['device_class','Device class'],['device_type','Device type'],['os','OS'],['site','Site'],['vulnerability','Vulnerability severity'],['kev','KEV'],['source','Source'],['scan_profile','Scan / profile'],['service','Services']].map(([v,l]) => <option key={v} value={v}>{l}</option>)}
+              </select>
+            </label>
+            <Button variant="secondary" onClick={() => void saveDisplayDefault()}>Save as my default</Button>
+            <Button variant="secondary" onClick={() => void resetDisplayDefault()}>Reset default</Button>
+            <Button variant="secondary" onClick={clearDisplayFilters}>Clear filters</Button>
+            {displaySaveStatus && <span role="status" className="text-xs">{displaySaveStatus}</span>}
+          </div>
+          <div className="mt-3 flex flex-wrap gap-x-4 gap-y-2 text-xs">
+            <span className="font-semibold">Badges:</span>
+            {([['vulnerability','Vulnerability'],['kev','KEV'],['ports','Ports'],['services','Services'],['status','Status'],['source','Source'],['class','Class'],['site','Site'],['drift','Drift']] as [TopologyBadge,string][]).map(([badge,label]) => (
+              <label key={badge} className="inline-flex items-center gap-1">
+                <input type="checkbox" className="accent-teal-600" checked={display.badges.includes(badge)}
+                  onChange={(e) => updateDisplay({ badges: e.target.checked ? [...display.badges, badge].slice(0,6) : display.badges.filter((b) => b !== badge) })} />
+                {label}
+              </label>
+            ))}
+            <span className="font-semibold">Layers:</span>
+            {([['labels','Labels'],['badges','Badges'],['edges','All links'],['subnet_nodes','Subnet nodes'],['service_edges','Service links'],['neighbour_edges','Neighbour links'],['flow_edges','Flow links']] as [keyof TopologyDisplayOptions['layers'],string][]).map(([layer,label]) => (
+              <label key={layer} className="inline-flex items-center gap-1">
+                <input type="checkbox" className="accent-teal-600" checked={display.layers[layer]}
+                  onChange={(e) => {
+                    setDisplay((prev) => ({ ...prev, preset: 'custom', layers: { ...prev.layers, [layer]: e.target.checked } }))
+                    if (layer === 'labels') setShowLabels(e.target.checked)
+                  }} />
+                {label}
+              </label>
+            ))}
+          </div>
+          <div className="mt-3 flex flex-wrap gap-2">
+            {([
+              ['vendor','Vendor / manufacturer','vendor'],['site','Site','site'],
+              ['os','OS','os'],['profile','Scan profile','scan_profile'],
+              ['source','Source','source'],['service','Service','service'],
+              ['port','Port','port'],['severity','Worst severity','severity'],
+            ] as const).map(([key,label,facet]) => (
+              <select key={key} aria-label={`Filter by ${label}`} className={mapSelectCls}
+                value={String(display.filters[key])}
+                onChange={(e) => updateDisplayFilter(key, e.target.value)}>
+                <option value="">All {label.toLowerCase()}</option>
+                {facetOptions(facet).map((o) => (
+                  <option key={o.value} value={o.value}>{o.value} ({o.count})</option>
+                ))}
+              </select>
+            ))}
+            <input aria-label="Filter by MAC" placeholder="MAC contains…" className={mapSelectCls}
+              value={display.filters.mac} onChange={(e) => updateDisplayFilter('mac', e.target.value)} />
+            <input aria-label="Filter by scan ID" placeholder="Scan ID" className={mapSelectCls}
+              value={display.filters.scan_id} onChange={(e) => updateDisplayFilter('scan_id', e.target.value)} />
+            <label className="inline-flex items-center gap-1 text-xs">
+              <input type="checkbox" className="accent-teal-600" checked={display.filters.kev_only}
+                onChange={(e) => updateDisplayFilter('kev_only', e.target.checked)} /> KEV only
+            </label>
+            <label className="text-xs">Minimum findings
+              <input type="number" min={0} aria-label="Minimum vulnerability count"
+                className={mapSelectCls + ' ml-2 w-24'} value={display.filters.min_vulnerabilities}
+                onChange={(e) => updateDisplayFilter('min_vulnerabilities', Math.max(0, Number(e.target.value) || 0))} />
+            </label>
+          </div>
+          {groupRows.length > 0 && (
+            <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
+              Groups: {groupRows.map((g) => `${g.marker} ${g.value} (${g.count})`).join(' · ')}
+            </p>
+          )}
+        </details>
         {expandPath.length > 0 && (
           <nav aria-label="Expansion path" className="flex flex-wrap items-center gap-1 border-b border-slate-200 px-5 py-2 text-sm dark:border-slate-800">
             <span className="text-slate-500 dark:text-slate-400">Expanded:</span>
@@ -728,7 +1396,7 @@ export default function Topology() {
             sub="Run a scan first — discovered devices will appear here, grouped by subnet."
           />
         ) : visibleNodes.length === 0 ? (
-          <EmptyState title="No devices match the filters" sub="Clear the search or filters to see the full map." />
+          <EmptyState title="No devices match the filters" sub={`0 of ${deviceTotal} devices match. Clear the search or filters in Display options to see the full map.`} />
         ) : (
           <div className="relative">
             <ForceGraph
@@ -736,7 +1404,7 @@ export default function Topology() {
               svgRef={svgRef}
               nodes={graphNodes}
               edges={graphEdges}
-              showLabels={showLabels}
+              showLabels={showLabels && display.layers.labels}
               selectedId={selectedId}
               selectedEdgeId={selectedEdgeId}
               layout={layout}
@@ -831,6 +1499,24 @@ export default function Topology() {
                       </dd>
                     </div>
                   )}
+                  {(selected as TopologyNode).mac_address && (
+                    <div className="flex justify-between gap-2"><dt className="text-slate-500 dark:text-slate-400">MAC</dt><dd className="font-mono font-medium">{(selected as TopologyNode).mac_address}</dd></div>
+                  )}
+                  {(selected as TopologyNode).site && (
+                    <div className="flex justify-between gap-2"><dt className="text-slate-500 dark:text-slate-400">Site</dt><dd className="font-medium">{(selected as TopologyNode).site}</dd></div>
+                  )}
+                  {!!(selected as TopologyNode).services?.length && (
+                    <div className="flex justify-between gap-2"><dt className="text-slate-500 dark:text-slate-400">Services</dt><dd className="text-right font-medium">{(selected as TopologyNode).services!.join(', ')}</dd></div>
+                  )}
+                  {!!(selected as TopologyNode).sources?.length && (
+                    <div className="flex justify-between gap-2"><dt className="text-slate-500 dark:text-slate-400">Sources</dt><dd className="text-right font-medium">{(selected as TopologyNode).sources!.join(', ')}</dd></div>
+                  )}
+                  {((selected as TopologyNode).latest_scan_profile || (selected as TopologyNode).latest_scan_type) && (
+                    <div className="flex justify-between gap-2"><dt className="text-slate-500 dark:text-slate-400">Latest scan</dt><dd className="text-right font-medium">{(selected as TopologyNode).latest_scan_profile || (selected as TopologyNode).latest_scan_type}</dd></div>
+                  )}
+                  {typeof (selected as TopologyNode).vulnerability_count === 'number' && (
+                    <div className="flex justify-between gap-2"><dt className="text-slate-500 dark:text-slate-400">Findings</dt><dd className="font-medium">{(selected as TopologyNode).vulnerability_count}{(selected as TopologyNode).vulnerability_worst ? ` (worst ${(selected as TopologyNode).vulnerability_worst})` : ''}{(selected as TopologyNode).kev_count ? ` · KEV ${(selected as TopologyNode).kev_count}` : ''}</dd></div>
+                  )}
                   {(selected as TopologyNode).score !== undefined && (
                     <div className="flex items-center justify-between gap-2">
                       <dt className="text-slate-500 dark:text-slate-400">Posture score</dt>
@@ -906,12 +1592,20 @@ export default function Topology() {
             <span className="inline-block h-0.5 w-5 bg-slate-400" style={{ borderTop: '2px dotted #94a3b8' }} aria-hidden="true" />
             Observed — flow only (dotted)
           </span>
-          {(Object.keys(SCORE_COLORS) as (keyof typeof SCORE_COLORS)[]).map((b) => (
-            <span key={b} className="inline-flex items-center gap-1.5">
-              <span className="inline-block h-3 w-3 rounded-full" style={{ backgroundColor: SCORE_COLORS[b] }} aria-hidden="true" />
-              Score {SCORE_LABELS[b]} ({b === 'good' ? '80–100' : b === 'fair' ? '60–79' : b === 'poor' ? '40–59' : '0–39'})
-            </span>
-          ))}
+          {display.colour_by === 'score'
+            ? (Object.keys(SCORE_COLORS) as (keyof typeof SCORE_COLORS)[]).map((b) => (
+              <span key={b} className="inline-flex items-center gap-1.5">
+                <span className="inline-block h-3 w-3 rounded-full" style={{ backgroundColor: SCORE_COLORS[b] }} aria-hidden="true" />
+                Score {SCORE_LABELS[b]} ({b === 'good' ? '80–100' : b === 'fair' ? '60–79' : b === 'poor' ? '40–59' : '0–39'})
+              </span>
+            ))
+            : legendRows.map((row) => (
+              <span key={row.value} className="inline-flex items-center gap-1.5">
+                <span className="inline-flex h-4 w-4 items-center justify-center rounded-full text-[9px] font-bold text-white"
+                  style={{ backgroundColor: row.colour }} aria-hidden="true">{row.marker}</span>
+                {row.value} ({row.count})
+              </span>
+            ))}
           <span className="inline-flex items-center gap-2">
             {(Object.keys(DEVICE_TYPE_LABELS) as DeviceType[]).map((t) => (
               <span key={t} className="inline-flex items-center gap-1">
@@ -929,6 +1623,8 @@ export default function Topology() {
         <p className="mt-3 text-sm text-slate-500 dark:text-slate-400">
           No links to show: no two devices share a /24 subnet or a service on the same port. Nodes are shown unlinked — no links are invented.
         </p>
+      )}
+        </>
       )}
     </div>
   )

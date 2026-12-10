@@ -154,10 +154,34 @@ def run_scheduled_report(db, sched, *, mail_sender=None, report_generator=None) 
             engine_info = resolve_engine_run(db, engine, engine_run_id)
             if engine_info["scan"] is not None:
                 scan_id = engine_info["scan"].id
+        # Master scope (1.30.11, brief §7.1): "latest-master" — a
+        # master-type schedule with master_run_id NULL generates
+        # from the most recent completed master run at run time; a
+        # set value pins one run. A pinned run that was deleted, or
+        # no completed run at all, fails honestly (logged as failed)
+        # instead of generating another run's content.
+        master_run_id = getattr(sched, "master_run_id", None)
+        if sched.report_type == "master":
+            from ..models import MasterRun
+            if master_run_id is not None:
+                run = db.query(MasterRun).filter(MasterRun.id == master_run_id).first()
+                if run is None:
+                    raise ValueError(f"Scheduled report {sched.id} pins master run "
+                                     f"{master_run_id}, which no longer exists")
+                master_run_id = run.id
+            else:
+                latest = (db.query(MasterRun)
+                          .filter(MasterRun.status == "completed")
+                          .order_by(MasterRun.created_at.desc()).first())
+                if latest is None:
+                    raise ValueError(f"Scheduled report {sched.id} is a master "
+                                     f"report with no completed master run to report on")
+                master_run_id = latest.id
         report = Report(
             title=f"{sched.name} — {now.strftime('%Y-%m-%d')}",
             report_type=sched.report_type, format=(sched.format or "pdf").lower(),
             scan_id=scan_id, engine=engine, engine_run_id=engine_run_id,
+            master_run_id=master_run_id,
             status="generating", created_by=sched.created_by)
         db.add(report)
         db.commit()
@@ -185,6 +209,7 @@ def run_scheduled_report(db, sched, *, mail_sender=None, report_generator=None) 
                                       "scan_id": scan_id,
                                       "engine": engine,
                                       "engine_run_id": engine_run_id,
+                                      "master_run_id": str(master_run_id) if master_run_id else None,
                                       "sections": sections})
         generate = report_generator or generate_report_file
         path = generate(db, report)

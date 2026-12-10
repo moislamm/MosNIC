@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import re
 import time
 import urllib.request
@@ -109,22 +110,50 @@ def cache_path() -> str:
     return os.path.join(settings.REPORTS_DIR, "cvss_cache.json")
 
 
+# 1.35.1: mtime-keyed in-process cache (the KEV pattern below).
+# Bulk patch evaluation used to re-read and re-parse this file for
+# every device in the estate on every inventory request.
+_CACHE_LOCK = threading.Lock()
+_CACHE: dict | None = None  # {path, mtime_ns, size, data}
+
+
 def load_cache() -> dict:
+    global _CACHE
+    path = cache_path()
     try:
-        with open(cache_path()) as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:
+        st = os.stat(path)
+    except OSError:
         return {}
+    with _CACHE_LOCK:
+        cached = _CACHE
+        if (cached is not None and cached["path"] == path
+                and cached["mtime_ns"] == st.st_mtime_ns
+                and cached["size"] == st.st_size):
+            return cached["data"]
+        try:
+            with open(path) as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            return {}
+        _CACHE = {"path": path, "mtime_ns": st.st_mtime_ns,
+                  "size": st.st_size, "data": data}
+        return data
 
 
 def save_cache(cache: dict) -> None:
+    global _CACHE
     try:
         os.makedirs(settings.REPORTS_DIR, exist_ok=True)
-        tmp = cache_path() + f".tmp-{os.getpid()}"
+        tmp = cache_path() + f".tmp-{os.getpid()}-{threading.get_ident()}"
         with open(tmp, "w") as f:
             json.dump(cache, f)
         os.replace(tmp, cache_path())
+        st = os.stat(cache_path())
+        with _CACHE_LOCK:
+            _CACHE = {"path": cache_path(), "mtime_ns": st.st_mtime_ns,
+                      "size": st.st_size, "data": cache}
     except Exception:
         pass  # cache write failure must never fail a report
 

@@ -26,7 +26,9 @@ def test_nginx_health_route_does_not_hijack_spa():
               if ln.strip() and not ln.strip().startswith("#")]
     assert not any(ln.startswith("location = /health") for ln in active)
     assert any(ln.startswith("location = /api/health") for ln in active)
-    assert "proxy_pass http://backend/health" in conf
+    assert "rewrite ^ /health break;" in conf
+    assert "proxy_pass $backend_upstream;" in conf
+    assert "resolver 127.0.0.11" in conf
 
 
 def test_setup_status_and_first_admin(client):

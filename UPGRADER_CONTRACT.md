@@ -1,8 +1,9 @@
-# MosNIC Upgrader Contract — v1
+# MosNIC Upgrader Contract — v1 (Workstream 2, 2026-11-28)
 
-The single contract between the **upgrader sidecar**, the
-**backend snapshot/upgrade API**, and the **frontend**
-upgrade/rollback UI. If a later edit conflicts with the implementation, the
+The single contract between the **upgrader sidecar** (workstream 2, this
+file's author), the **backend snapshot/upgrade API** (workstream 1), and
+the **frontend** upgrade/rollback UI. Workstream 1 also reads/writes
+this file: if a later edit conflicts with the implementation, the
 implementation in `upgrader/` + `scripts/` wins and this file must be
 updated in the same change — never let the contract drift from the code
 (`tests/test_upgrader_contract.py` checks the endpoint list both ways).
@@ -34,7 +35,7 @@ the backend container:
 Base URL inside the Docker network: `http://upgrader:8899`.
 Public path (via nginx, same host/port as the app): `/upgrader/` —
 nginx strips the prefix, so `POST /upgrader/upgrade` reaches the
-upgrader as `POST /upgrade`. The backend proxy must
+upgrader as `POST /upgrade`. The backend proxy (workstream 1) must
 preserve the same paths (e.g. `POST /api/v1/admin/upgrade` →
 `POST http://upgrader:8899/upgrade`).
 
@@ -78,9 +79,11 @@ On failure: `{"error": "...", "failed_step": "...",
   `base64`/`json` in `upgrader/auth.py`): signature, `exp` expiry,
   `alg` must match `JWT_ALGORITHM`. No PyJWT dependency, so the
   image stays small.
-- Role check: the backend's `create_access_token()` (see
-  `backend/app/auth.py`) signs a `role` claim with the caller's
-  current role name. The upgrader resolves the role in two stages:
+- Role check — **known gap, read this before building the UI:**
+  the backend's `create_access_token()` (see
+  `backend/app/auth.py`) currently signs **only `{"sub": username,
+  "exp": ...}` — there is NO `role` claim in issued tokens**.
+  The upgrader therefore resolves the role in two stages:
   1. If the token payload carries a `role` claim, it must be
      `"superadmin"` (legacy `"admin"` is accepted as an alias, per
      `backend/app/permissions.py::LEGACY_ROLE_MAP`). Anything else
@@ -92,8 +95,13 @@ On failure: `{"error": "...", "failed_step": "...",
      resolved name must be `superadmin` (or legacy `admin`) → else
      `403`. If Postgres is unreachable the request is denied
      (fail closed, `503`).
-  - Fresh logins carry the `role` claim (stage 1); the DB lookup
-    is the fallback for older tokens without one.
+  - **Workstream 1 action (outstanding):** add a `role` claim to
+    `create_access_token()` so stage 1 applies to fresh logins and
+    the DB lookup becomes a fallback for pre-upgrade tokens only.
+    The claim value must be the **new** role name (`superadmin`,
+    not `admin`). Until that lands, stage 2 is the live path and
+    rollback auth still works while the backend is down (Postgres
+    is up — rollback needs it anyway).
   - API keys (`mosnic_...`) are **not** accepted by the upgrader —
     JWT only. A revoked user / changed role applies on the next
     request (stage 2 re-reads the DB every time; stage 1 is bound
@@ -136,7 +144,7 @@ returned by `GET /status`.
    bundle's version must differ from the running version (read
    from the project `VERSION` file) — a same-version upgrade is
    refused outright as a no-op that would still rebuild, migrate
-   and risk the stack (rule from the `VERSION` file,
+   and risk the stack (rule from workstream 1's `VERSION` file,
    implemented in `scripts/upgrade.sh`). The
    previous tree's `docker-compose.yml`, `.env` and `nginx/` are
    copied to `snapshots/previous-tree-<operation_id>/` first.
@@ -226,7 +234,7 @@ returned by `GET /status`.
 ## 5. Snapshots — the single implementation
 
 **`scripts/snapshot.sh` is the ONLY snapshot implementation.**
-The backend's snapshot service must shell out to
+The backend's snapshot service (workstream 1) must shell out to
 this exact script — `scripts/snapshot.sh [--id <id>]` from the
 project root — and parse its output; it must NOT re-implement
 snapshotting (a second implementation will drift and the rollback
@@ -370,15 +378,16 @@ a command line that gets echoed).
   workload. Do not expose it on a host port and do not put this
   stack on the public internet.
 
-## 9. Contract status
+## 9. What workstream 1 still owes this contract (outstanding)
 
-1. ~~`role` claim in `create_access_token()` (§2 stage 1)~~ — DONE: `create_access_token()` takes an
+1. ~~`role` claim in `create_access_token()` (§2 stage 1)~~ — DONE
+   2026-11-28 (workstream 1): `create_access_token()` takes an
    optional `role` and all three login paths (password, TOTP,
    RADIUS) pass the canonical new role name (`superadmin`, ...).
    Stage 1 now applies to fresh logins; the DB lookup is the
    fallback for pre-upgrade tokens only.
 2. ~~Backend snapshot service must call `scripts/snapshot.sh`
-   (§5)~~ — DONE:
+   (§5)~~ — DONE 2026-11-28 (workstream 1):
    `backend/app/services/snapshots.py::create_snapshot()` shells
    out to the script whenever it is present and parses its output;
    a clearly-labelled pure-Python fallback exists only for
@@ -388,7 +397,7 @@ a command line that gets echoed).
    project-dir mount, so on-demand snapshots need one (or routing
    through the upgrader).
 3. ~~Backend upgrade proxy must forward the caller's JWT unchanged
-   to `http://upgrader:8899`~~ — DONE:
+   to `http://upgrader:8899`~~ — DONE 2026-11-28 (workstream 1):
    the API passes the caller's raw Bearer token to the Celery
    task, which forwards it unchanged on every upgrader call
    (`worker/tasks.py::run_upgrade` / `run_rollback` via
@@ -396,11 +405,12 @@ a command line that gets echoed).
    the backend's `GET /api/v1/upgrades/status` (and can fall back
    to the direct `/upgrader/status/{id}` route when the backend is
    down, per §0).
-4. ~~No Alembic migration~~ — migration
-   0016 (`app_snapshots` + `upgrade_history`) is done; see §11.5.
-5. Same-version refusal (§3 step 4) comes from the backend's
+4. ~~No Alembic migration is part of this workstream~~ — migration
+   0016 (`app_snapshots` + `upgrade_history`) is workstream 1's
+   and is done; see §11.5.
+5. Same-version refusal (§3 step 4) comes from workstream 1's
    `VERSION` file and is implemented in `scripts/upgrade.sh` —
-   if that rule is ever dropped, it is a one-block removal
+   if the coordinator drops that rule, it is a one-block removal
    there plus this line. Note the consequence: `update.sh`
    building a bundle from the current tree and upgrading it will
    refuse unless `VERSION` was bumped (or `--target-version X`
@@ -408,12 +418,12 @@ a command line that gets echoed).
    release act.
 6. ~~Disk-guard threshold (§7): backend uses 1,000,000,000 bytes,
    upgrader uses 1 GiB — unify to one number at deploy time.~~ —
-   DONE: unified to **1 GiB =
+   DONE 2026-11-28 (deploy verification): unified to **1 GiB =
    1,073,741,824 bytes everywhere** — backend
    `UPGRADE_MIN_FREE_BYTES` changed to 1,073,741,824, matching the
    upgrader's `DISK_MIN_FREE_KB=1048576`.
 
-## 10. Verification
+## 10. Verification status (2026-11-28, build environment — no Docker)
 
 - `bash -n` passes on all scripts in scope; `python3 -m
   py_compile` passes on `upgrader/*.py`.
@@ -421,10 +431,17 @@ a command line that gets echoed).
   contract↔implementation endpoint consistency, JWT
   verify/role/expiry cases, snapshot-manifest schema, and
   `--dry-run` step-order checks. Run with `--noconftest` (the
-  repo `tests/conftest.py` imports the whole backend app).
-- Run `docker compose config -q` before `up -d` on a new host.
+  repo `tests/conftest.py` imports the whole backend app, which
+  needs FastAPI/SQLAlchemy — not installed on this VM).
+- `docker compose config -q` **NOT verified here** (no Docker on
+  this build environment) — must be run at deploy time, before `up -d`.
+- Live end-to-end upgrade → rollback has not been run anywhere
+  yet; the deploy coordinator must exercise it on the server
+  (snapshot → upgrade a test bundle → break the backend on
+  purpose → rollback via the direct `/upgrader/` route with the
+  backend down → verify data + health).
 
-## 11. Backend additions
+## 11. Workstream 1 additions (backend API, 2026-11-28)
 
 ### 11.1 Version endpoint (done)
 - `GET /api/v1/system/version` (any authenticated role) and
@@ -529,7 +546,7 @@ a command line that gets echoed).
   also enforces the standing rule that EVERY migration has a
   working downgrade().
 
-### 11.6 Safety fixes
+### 11.6 Pass 2 fixes (safe-upgrades Pass 2, 2026-11-28)
 
 Live verification found the Updates-page upgrade flow broken in
 five places at once; all five were fixed in this pass and shipped
@@ -692,7 +709,7 @@ by `GET /status`.
    The pin lives in `.env` because a bundle extract never
    overwrites it, so the pin survives full app upgrades; a pin
    edited only in `docker-compose.yml` would be reverted by the
-   next bundle deploy. The compose file resolves the image as
+   next bundle upgrade. The compose file resolves the image as
    `metasploitframework/metasploit-framework:${MSF_IMAGE_TAG:-6.5.13}`.
 6. `pull` — `docker compose pull metasploit`.
 7. `recreate_metasploit` — `docker compose up -d metasploit`

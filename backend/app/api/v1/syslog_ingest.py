@@ -40,6 +40,7 @@ descriptions never contain a fingerprint or a password.
 """
 from __future__ import annotations
 
+import copy
 import csv
 import io
 import ipaddress
@@ -69,6 +70,12 @@ from ...services.dashboard_widgets import parse_range_params
 logger = logging.getLogger("mosnic.syslog_ingest")
 
 router = APIRouter()
+
+# 1.35.3: 60 s overview cache (keyed by hours; the payload is not
+# user-specific and the permission dependency runs before the
+# handler). Copies in/out so callers cannot mutate the cache.
+_OVERVIEW_CACHE: dict = {}
+_OVERVIEW_CACHE_TTL = 60.0
 
 KINDS = ("opnsense", "generic", "pfsense", "suricata", "aegis", "unbound",
          "cisco-ios", "cisco-nxos", "cisco-asa", "paloalto", "fortigate",
@@ -163,7 +170,11 @@ def _source_out(source: SyslogIngestSource) -> dict:
     }
 
 
-def _rollup_out(row: SyslogMinuteRollup, device: Device | None = None) -> dict:
+def _rollup_out(row: SyslogMinuteRollup,
+                device_hostname: str | None = None) -> dict:
+    # Callers resolve device_id -> hostname with one scoped query
+    # (id + hostname columns only) and pass the hostname string;
+    # this serialiser must not expect a Device ORM object.
     return {
         "id": str(row.id), "source_id": str(row.source_id),
         "minute": _dt_out(row.minute), "src_ip": row.src_ip,
@@ -171,7 +182,7 @@ def _rollup_out(row: SyslogMinuteRollup, device: Device | None = None) -> dict:
         "action": row.action, "protocol": row.protocol,
         "ownership": row.ownership,
         "device_id": str(row.device_id) if row.device_id else None,
-        "device_hostname": device.hostname if device else None,
+        "device_hostname": device_hostname,
         "count": row.count, "bytes": row.bytes,
         "first_seen": _dt_out(row.first_seen),
         "last_seen": _dt_out(row.last_seen),
@@ -557,6 +568,9 @@ def get_overview(db: Session = Depends(get_db),
     """Overview tab: rate series (per-hour totals), top talkers (top
     20, with device match), rule hits, dst ports, source health, and
     the honest DNS note (§6.3 — nothing here is resolved)."""
+    _hit = _OVERVIEW_CACHE.get(hours)
+    if _hit is not None and time.monotonic() - _hit[0] < _OVERVIEW_CACHE_TTL:
+        return copy.deepcopy(_hit[1])
     now = datetime.utcnow()
     since = now - timedelta(hours=hours)
     hour = si._hour_bucket(db, SyslogMinuteRollup.minute)
@@ -576,8 +590,9 @@ def get_overview(db: Session = Depends(get_db),
     device_ids = {str(t[2]) for t in talkers if t[2]}
     devices = {}
     if device_ids:
-        for d in db.query(Device).filter(Device.id.in_(device_ids)).all():
-            devices[str(d.id)] = d
+        for did, hostname in db.query(Device.id, Device.hostname).filter(
+                Device.id.in_(device_ids)).all():
+            devices[str(did)] = hostname
     actions = db.query(
         SyslogMinuteRollup.action,
         func.sum(SyslogMinuteRollup.count).label("total"),
@@ -601,15 +616,15 @@ def get_overview(db: Session = Depends(get_db),
         SyslogReview.status == "pending").count()
     active_alerts = db.query(SyslogAlert).filter(
         SyslogAlert.status == "active").count()
-    return {
+    result = {
         "hours": hours,
         "series": [{"hour": _dt_out(r[0]), "count": int(r[1] or 0)}
                    for r in series],
         "top_talkers": [{
             "src_ip": t[0], "ownership": t[1],
             "device_id": str(t[2]) if t[2] else None,
-            "device_hostname": (devices.get(str(t[2])).hostname
-                                if t[2] and devices.get(str(t[2])) else None),
+            "device_hostname": (devices.get(str(t[2]))
+                                if t[2] else None),
             "count": int(t[3] or 0)} for t in talkers],
         "actions": [{"action": a[0], "count": int(a[1] or 0)}
                     for a in actions],
@@ -623,6 +638,10 @@ def get_overview(db: Session = Depends(get_db),
                     "or Resolve top talkers). Nothing on this page was "
                     "resolved automatically.",
     }
+    if len(_OVERVIEW_CACHE) > 16:
+        _OVERVIEW_CACHE.clear()
+    _OVERVIEW_CACHE[hours] = (time.monotonic(), copy.deepcopy(result))
+    return result
 
 
 # --- sources ------------------------------------------------------------------
@@ -875,8 +894,9 @@ def list_rollups(response: Response, db: Session = Depends(get_db),
     device_ids = {r.device_id for r in rows if r.device_id}
     devices = {}
     if device_ids:
-        for d in db.query(Device).filter(Device.id.in_(device_ids)).all():
-            devices[str(d.id)] = d
+        for did, hostname in db.query(Device.id, Device.hostname).filter(
+                Device.id.in_(device_ids)).all():
+            devices[str(did)] = hostname
     response.headers["X-Total-Count"] = str(total)
     return [_rollup_out(r, devices.get(str(r.device_id)) if r.device_id else None)
             for r in rows]
@@ -913,8 +933,9 @@ def export_rollups(db: Session = Depends(get_db),
     device_ids = {r.device_id for r in rows if r.device_id}
     devices = {}
     if device_ids:
-        for d in db.query(Device).filter(Device.id.in_(device_ids)).all():
-            devices[str(d.id)] = d
+        for did, hostname in db.query(Device.id, Device.hostname).filter(
+                Device.id.in_(device_ids)).all():
+            devices[str(did)] = hostname
     out = [_rollup_out(r, devices.get(str(r.device_id)) if r.device_id else None)
            for r in rows]
     if format == "json":
@@ -1196,7 +1217,7 @@ def aggregate_now(request: Request, db: Session = Depends(get_db),
 def purge_now(request: Request, db: Session = Depends(get_db),
               user=Depends(require_permission("syslog_ingest.run"))):
     """Run the purge step only (§3.3). Audit-logged."""
-    result = si.purge_syslog_data(db)
+    result = si.purge_syslog_data(db, force=True)
     audit_svc.write_audit(db, action="syslog_ingest_purge_now",
                           component="syslog_ingest",
                           description=f"Manual syslog purge: {result}",

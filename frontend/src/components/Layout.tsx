@@ -3,9 +3,10 @@ import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-do
 import { useAuth } from '../context/AuthContext'
 import { api, listEngines, type EngineInfo } from '../api/client'
 import { fetchMyAvatarUrl } from '../api/dashboard'
-import { applyTheme } from '../theme'
+import { applyTheme, currentTheme, isDarkTheme, storedTheme, subscribeTheme, toggleTheme, type ThemeId } from '../theme'
 import type { AppVersionInfo } from '../api/types'
 import GlobalSearch from './GlobalSearch'
+import CveWatchFeed from './CveWatchFeed'
 import { HelpGuideProvider } from './HelpGuide'
 
 const iconPaths: Record<string, string> = {
@@ -29,6 +30,7 @@ const iconPaths: Record<string, string> = {
   topology: 'M12 3a2 2 0 100 4 2 2 0 000-4zM5 21a2 2 0 100-4 2 2 0 000 4zM19 21a2 2 0 100-4 2 2 0 000 4zM12 7v3M12 10l-5.5 6M12 10l5.5 6',
   tags: 'M20.59 13.41l-7.17 7.17a2 2 0 01-2.83 0L2 12V2h10l8.59 8.59a2 2 0 010 2.82zM7 7h.01',
   help: 'M9.09 9a3 3 0 015.83 1c0 2-3 3-3 3M12 17h.01M12 22a10 10 0 100-20 10 10 0 000 20z',
+  rss: 'M4 11a9 9 0 019 9M4 4a16 16 0 0116 16M5 19h.01',
 }
 
 function Icon({ name, className = 'h-5 w-5' }: { name: string; className?: string }) {
@@ -39,7 +41,7 @@ function Icon({ name, className = 'h-5 w-5' }: { name: string; className?: strin
   )
 }
 
-export const NAV_ITEMS: { to: string; label: string; icon: string; perm: string; adminOnly?: boolean; disabledWhenOff?: string; disabledWhenSettingOff?: string; desc?: string; subgroup?: string }[] = [
+export const NAV_ITEMS: { to: string; label: string; icon: string; perm: string; adminOnly?: boolean; disabledWhenOff?: string; disabledWhenSettingOff?: string; hiddenWhenSettingOff?: string; desc?: string }[] = [
   { to: '/', label: 'Dashboard', icon: 'dashboard', perm: 'dashboard.view' },
   { to: '/scans/new', label: 'New Scan', icon: 'scan', perm: 'scans.create' },
   { to: '/scans', label: 'Live Scans', icon: 'live', perm: 'scans.view' },
@@ -51,6 +53,10 @@ export const NAV_ITEMS: { to: string; label: string; icon: string; perm: string;
   { to: '/timeline', label: 'Timeline', icon: 'history', perm: 'inventory.view' },
   { to: '/topology', label: 'Topology', icon: 'topology', perm: 'inventory.view' },
   { to: '/vulnerabilities', label: 'Vulnerabilities', icon: 'shield', perm: 'findings.view' },
+  // 1.30.13 CVE watch: the full feed behind the header dropdown.
+  // Not an engine — no toggle, so no greyed-out state; hidden
+  // without findings.view like Vulnerabilities beside it.
+  { to: '/cve-watch', label: 'CVE watch', icon: 'rss', perm: 'findings.view', desc: 'New CVEs for your watched vendors and products' },
   // 1.28.0 patch tracking: core inventory data, not an engine — no
   // engine toggle. The item greys out when the patch_tracking_enabled
   // setting is off instead (disabledWhenSettingOff reads GET /settings,
@@ -58,52 +64,82 @@ export const NAV_ITEMS: { to: string; label: string; icon: string; perm: string;
   // every off engine — greyed out, never hidden.
   { to: '/patches', label: 'Patch tracking', icon: 'update', perm: 'patch.view', disabledWhenSettingOff: 'patch_tracking_enabled', desc: 'Which devices are behind on updates, and the CVE that makes it urgent' },
   { to: '/exposure', label: 'External Exposure', icon: 'shield', perm: 'findings.view' },
-  // 1.10.0 engines (Discovery group): one page per engine, each
+  // 1.10.0 engines: one page per engine, each
   // guarded by its own <engine>.view permission. 1.30.1 D1: every
   // engine row carries disabledWhenOff, so an off engine greys out
   // in the nav (its page shows the disabled banner) instead of
   // vanishing — the single rule for all engines.
   // 1.17.3: Nmap has no engine page of its own — it IS the New Scan
   // flow, so /nmap renders the same NewScan component (see App.tsx).
-  // The thirteen engine rows carry a one-line desc + a subgroup
-  // heading (five subgroups, brief §3.5); desc/subgroup sit AFTER
-  // perm/disabledWhenOff on the same line so the parity test's
-  // to/label regex keeps parsing the row.
-  { to: '/nmap', label: 'Nmap', icon: 'scan', perm: 'scans.create', desc: 'Port and service scan — the thorough one, host by host', subgroup: 'Port scanning' },
-  { to: '/harvester', label: 'theHarvester', icon: 'scan', perm: 'harvester.view', disabledWhenOff: 'harvester', desc: 'Gathers emails, names and hosts about a domain from public sources', subgroup: 'DNS & domains' },
-  { to: '/masscan', label: 'Masscan', icon: 'ports', perm: 'masscan.view', disabledWhenOff: 'masscan', desc: 'Very fast port scan — whole subnets in seconds', subgroup: 'Port scanning' },
-  { to: '/amass', label: 'Amass', icon: 'topology', perm: 'amass.view', disabledWhenOff: 'amass', desc: 'Finds subdomains and maps the attack surface of an organisation', subgroup: 'DNS & domains' },
-  { to: '/whatweb', label: 'WhatWeb', icon: 'services', perm: 'whatweb.view', disabledWhenOff: 'whatweb', desc: 'Identifies what a website is built with', subgroup: 'Web' },
-  { to: '/nikto', label: 'Nikto', icon: 'shield', perm: 'nikto.view', disabledWhenOff: 'nikto', desc: 'Checks a web server for known problems', subgroup: 'Web' },
-  { to: '/gobuster', label: 'Gobuster', icon: 'scan', perm: 'gobuster.view', disabledWhenOff: 'gobuster', desc: 'Finds hidden files, folders and subdomains on a website', subgroup: 'Web' },
-  { to: '/ffuf', label: 'ffuf', icon: 'scan', perm: 'ffuf.view', disabledWhenOff: 'ffuf', desc: 'Fast web fuzzer — finds hidden pages and parameters', subgroup: 'Web' },
-  { to: '/snmp', label: 'SNMP', icon: 'health', perm: 'snmp.view', disabledWhenOff: 'snmp', desc: 'Reads device details over SNMP', subgroup: 'Network' },
-  { to: '/zmap', label: 'ZMap', icon: 'ports', perm: 'zmap.view', disabledWhenOff: 'zmap', desc: 'One port across whole networks, very fast', subgroup: 'Port scanning' },
+  // Engine rows carry a one-line desc AFTER perm/disabledWhenOff
+  // on the same line so the parity test's to/label regex keeps
+  // parsing the row. 1.30.12: the D5 subgroup headings are gone —
+  // engines are grouped by mode (Passive/Active Discovery).
+  // 1.30.11 Master Scan: one run chaining every tool in turn, with
+  // one combined report. Unlike the engines (1.30.1 D1 greyed-out
+  // rule), the master scan HIDES its nav item when masterscan_enabled
+  // is off (brief §8.2) — hiddenWhenSettingOff is read by isVisible
+  // below, against GET /settings.
+  { to: '/master-scans', label: 'Master Scan', icon: 'scan', perm: 'masterscan.view', hiddenWhenSettingOff: 'masterscan_enabled', desc: 'Run every tool in turn against your targets — one scan, one report' },
+  // 1.30.12 engine re-arrangement: mode entries are distinct routes
+  // rendering NewScan with that mode pre-selected (see App.tsx /
+  // NewScan preset). The nav perm is the mode's own permission, so an
+  // entry the user cannot run is hidden exactly like an engine page
+  // they cannot view; pre-selection never bypasses the toggle's own
+  // permission/confirmation gates. Nuclei (Full) joined in 1.33.1
+  // (Active Discovery); no ZAP (Passive scan) row — not built.
+  { to: '/nuclei-safe', label: 'Nuclei (Safe)', icon: 'shield', perm: 'vuln.run', desc: 'Nuclei checks for known weaknesses — safe templates only, no exploitation' },
+  { to: '/nuclei-full', label: 'Nuclei (Full)', icon: 'scan', perm: 'vuln.nuclei.full', desc: 'Nuclei including intrusive templates — confirmation required, can disrupt' },
+  { to: '/zap-active', label: 'ZAP (Active scan)', icon: 'scan', perm: 'pentest.zap', desc: 'Website attack probes at low strength, after spider and passive scan' },
+  { to: '/metasploit-check', label: 'Metasploit (Check)', icon: 'shield', perm: 'pentest.metasploit.check', desc: 'Auxiliary probes only — checks for a weakness, opens no session' },
+  { to: '/metasploit-prove', label: 'Metasploit (Prove)', icon: 'scan', perm: 'pentest.metasploit.prove', desc: 'Runs exploits to prove a weakness is real — confirmation required' },
+  { to: '/metasploit-full', label: 'Metasploit (Full)', icon: 'scan', perm: 'pentest.metasploit.full', desc: 'Full exploitation with sessions — confirmation required, can disrupt' },
+  { to: '/default-creds', label: 'Default credentials', icon: 'shield', perm: 'vuln.run', desc: 'Tries a small set of well-known default logins on open services' },
+  // 1.32.0 NetExec: active login-testing, so Active Discovery.
+  // Greyed out while off (disabledWhenOff reads GET /engines).
+  { to: '/netexec', label: 'NetExec', icon: 'shield', perm: 'netexec.view', disabledWhenOff: 'netexec', desc: 'Windows / AD checks in plain language — shares, users and weak logins' },
+  { to: '/nmap', label: 'Nmap', icon: 'scan', perm: 'scans.create', desc: 'Port and service scan — the thorough one, host by host' },
+  { to: '/harvester', label: 'theHarvester', icon: 'scan', perm: 'harvester.view', disabledWhenOff: 'harvester', desc: 'Gathers emails, names and hosts about a domain from public sources' },
+  { to: '/masscan', label: 'Masscan', icon: 'ports', perm: 'masscan.view', disabledWhenOff: 'masscan', desc: 'Very fast port scan — whole subnets in seconds' },
+  { to: '/amass', label: 'Amass', icon: 'topology', perm: 'amass.view', disabledWhenOff: 'amass', desc: 'Finds subdomains and maps the attack surface of an organisation' },
+  { to: '/whatweb', label: 'WhatWeb', icon: 'services', perm: 'whatweb.view', disabledWhenOff: 'whatweb', desc: 'Identifies what a website is built with' },
+  { to: '/nikto', label: 'Nikto', icon: 'shield', perm: 'nikto.view', disabledWhenOff: 'nikto', desc: 'Checks a web server for known problems' },
+  { to: '/gobuster', label: 'Gobuster', icon: 'scan', perm: 'gobuster.view', disabledWhenOff: 'gobuster', desc: 'Finds hidden files, folders and subdomains on a website' },
+  { to: '/ffuf', label: 'ffuf', icon: 'scan', perm: 'ffuf.view', disabledWhenOff: 'ffuf', desc: 'Fast web fuzzer — finds hidden pages and parameters' },
+  { to: '/snmp', label: 'SNMP', icon: 'health', perm: 'snmp.view', disabledWhenOff: 'snmp', desc: 'Reads device details over SNMP' },
+  { to: '/zmap', label: 'ZMap', icon: 'ports', perm: 'zmap.view', disabledWhenOff: 'zmap', desc: 'One port across whole networks, very fast' },
   // 1.27.0 Deep Discovery: one item per method, each gated by its
   // <slug>.view permission. 1.30.1 D1: the hide-when-off rule is
   // gone — an off method greys out in the nav (disabledWhenOff reads
   // GET /engines) and its page shows the disabled banner, like the
   // 1.10.0 engines. Correlation has no engine toggle; it follows
   // correlation_enabled via disabledWhenSettingOff instead.
-  { to: '/neighbours', label: 'Neighbours', icon: 'topology', perm: 'neighbours.view', disabledWhenOff: 'neighbours', desc: 'CDP / LLDP neighbours — confirmed links in the topology', subgroup: 'Deep Discovery' },
-  { to: '/wmi', label: 'WMI', icon: 'services', perm: 'wmi.view', disabledWhenOff: 'wmi', desc: 'Windows inventory over WMI / WinRM / CIM', subgroup: 'Deep Discovery' },
+  { to: '/neighbours', label: 'Neighbours', icon: 'topology', perm: 'neighbours.view', disabledWhenOff: 'neighbours', desc: 'CDP / LLDP neighbours — confirmed links in the topology' },
+  { to: '/wmi', label: 'WMI', icon: 'services', perm: 'wmi.view', disabledWhenOff: 'wmi', desc: 'Windows inventory over WMI / WinRM / CIM' },
+  // 1.33.0 BloodHound CE: read-only AD mapping, so Passive
+  // Discovery, after WMI. Greyed out while off (disabledWhenOff).
+  { to: '/bloodhound', label: 'BloodHound', icon: 'topology', perm: 'bloodhound.view', disabledWhenOff: 'bloodhound', desc: 'Active Directory map — who can become Domain Admin, in plain language' },
+  // 1.34.0 Traceroute: diagnostic probing, so Passive Discovery
+  // with the sends-probes caveat in the description. Greyed out
+  // while off (disabledWhenOff).
+  { to: '/traceroute', label: 'Traceroute', icon: 'topology', perm: 'traceroute.view', disabledWhenOff: 'traceroute', desc: 'Traffic path hop by hop — sends probe packets, exploits nothing' },
   // 1.28.0 SSH collector: Linux inventory over SSH — the Linux
   // equivalent of WMI. Same disabledWhenOff pattern as the other Deep
   // Discovery engines: greyed out while the engine is toggled off.
-  { to: '/ssh', label: 'SSH', icon: 'services', perm: 'ssh.view', disabledWhenOff: 'ssh', desc: 'Linux inventory over SSH — packages, services and configs, read-only', subgroup: 'Deep Discovery' },
-  { to: '/sweep', label: 'LAN sweep', icon: 'scan', perm: 'sweep.view', disabledWhenOff: 'sweep', desc: 'ARP + ICMP + DNS + NetBIOS + DHCP census of the LAN', subgroup: 'Deep Discovery' },
-  { to: '/zeroconf', label: 'mDNS / SSDP', icon: 'services', perm: 'zeroconf.view', disabledWhenOff: 'zeroconf', desc: 'Advertised services — mDNS / Bonjour and SSDP / UPnP', subgroup: 'Deep Discovery' },
-  { to: '/banner', label: 'Banner', icon: 'logs', perm: 'banner.view', disabledWhenOff: 'banner', desc: 'SSH and HTTP(S) banners and host-key fingerprints, no login', subgroup: 'Deep Discovery' },
-  { to: '/flow', label: 'Flow', icon: 'health', perm: 'flow.view', disabledWhenOff: 'flow', desc: 'NetFlow / sFlow / IPFIX listener — observed traffic only', subgroup: 'Deep Discovery' },
-  { to: '/correlation', label: 'Correlation', icon: 'shield', perm: 'correlation.view', disabledWhenSettingOff: 'correlation_enabled', desc: 'Cross-checked devices — conflicts waiting for your decision', subgroup: 'Deep Discovery' },
-  { to: '/firewall', label: 'Firewall', icon: 'shield', perm: 'firewall.view', disabledWhenOff: 'firewall', desc: 'OPNsense firewall discovery — rules, NAT, objects, VPN (read-only)', subgroup: 'Deep Discovery' },
+  { to: '/ssh', label: 'SSH', icon: 'services', perm: 'ssh.view', disabledWhenOff: 'ssh', desc: 'Linux inventory over SSH — packages, services and configs, read-only' },
+  { to: '/sweep', label: 'LAN sweep', icon: 'scan', perm: 'sweep.view', disabledWhenOff: 'sweep', desc: 'ARP + ICMP + DNS + NetBIOS + DHCP census of the LAN' },
+  { to: '/zeroconf', label: 'mDNS / SSDP', icon: 'services', perm: 'zeroconf.view', disabledWhenOff: 'zeroconf', desc: 'Advertised services — mDNS / Bonjour and SSDP / UPnP' },
+  { to: '/banner', label: 'Banner', icon: 'logs', perm: 'banner.view', disabledWhenOff: 'banner', desc: 'SSH and HTTP(S) banners and host-key fingerprints, no login' },
+  { to: '/flow', label: 'Flow', icon: 'health', perm: 'flow.view', disabledWhenOff: 'flow', desc: 'NetFlow / sFlow / IPFIX listener — observed traffic only' },
+  { to: '/correlation', label: 'Correlation', icon: 'shield', perm: 'correlation.view', disabledWhenSettingOff: 'correlation_enabled', desc: 'Cross-checked devices — conflicts waiting for your decision' },
+  { to: '/firewall', label: 'Firewall', icon: 'shield', perm: 'firewall.view', disabledWhenOff: 'firewall', desc: 'OPNsense firewall discovery — rules, NAT, objects, VPN (read-only)' },
   // 1.14.0 engine pack. 1.30.1 D1: the old hide-when-off rule
   // (the Master Scan pattern, brief §1) is gone — these rows grey
   // out like every other engine now. `disabledWhenOff` names the
   // engine slug; Layout reads GET /engines.
-  { to: '/prowler', label: 'Prowler', icon: 'shield', perm: 'prowler.view', disabledWhenOff: 'prowler', desc: 'Checks cloud accounts for misconfiguration — AWS, Azure and GCP, read-only', subgroup: 'Cloud' },
-  { to: '/massdns', label: 'massdns', icon: 'services', perm: 'massdns.view', disabledWhenOff: 'massdns', desc: 'Resolves thousands of names to IP addresses at once', subgroup: 'DNS & domains' },
-  { to: '/subfinder', label: 'subfinder', icon: 'topology', perm: 'subfinder.view', disabledWhenOff: 'subfinder', desc: 'Finds subdomains from public sources, without touching the target', subgroup: 'DNS & domains' },
+  { to: '/prowler', label: 'Prowler', icon: 'shield', perm: 'prowler.view', disabledWhenOff: 'prowler', desc: 'Checks cloud accounts for misconfiguration — AWS, Azure and GCP, read-only' },
+  { to: '/massdns', label: 'massdns', icon: 'services', perm: 'massdns.view', disabledWhenOff: 'massdns', desc: 'Resolves thousands of names to IP addresses at once' },
+  { to: '/subfinder', label: 'subfinder', icon: 'topology', perm: 'subfinder.view', disabledWhenOff: 'subfinder', desc: 'Finds subdomains from public sources, without touching the target' },
   { to: '/reports', label: 'Reports', icon: 'reports', perm: 'reports.view' },
   { to: '/reports/branding', label: 'Report Branding', icon: 'reports', perm: 'reports.view' },
   { to: '/reports/scheduled', label: 'Scheduled Reports', icon: 'reports', perm: 'reports.view' },
@@ -116,17 +152,22 @@ export const NAV_ITEMS: { to: string; label: string; icon: string; perm: string;
   // 1.29.0 Config drift: greys out when the engine is off
   // (disabledWhenOff reads GET /engines, which lists the
   // config_drift spec — 1.30.1 D1) and without config_drift.view.
-  // Discovery group, next to ARP sync.
+  // 1.30.12: Passive Discovery group.
   { to: '/config-drift', label: 'Config drift', icon: 'health', perm: 'config_drift.view', disabledWhenOff: 'config_drift', desc: 'What changed on your network gear since the approved baseline' },
   // 1.12.0 syslog / SIEM: same pattern — hidden without syslog.view.
   { to: '/syslog', label: 'Syslog / SIEM', icon: 'logs', perm: 'syslog.view' },
+  // RADIUS server (1.37.0): Administration; off by default,
+  // no ports published until explicitly enabled.
+  { to: '/radius-server', label: 'RADIUS server', icon: 'shield', perm: 'radius_server.view' },
+  { to: '/tacacs-server', label: 'TACACS+ server', icon: 'shield', perm: 'tacacs.view' },
   // 1.18.0 syslog ingest (INBOUND log collection — the receiver).
   // Greys out when the engine is off (disabledWhenOff reads
   // GET /engines, which lists the syslog_ingest spec — 1.30.1 D1)
   // and without syslog_ingest.view.
   { to: '/syslog-ingest', label: 'Syslog ingest', icon: 'logs', perm: 'syslog_ingest.view', disabledWhenOff: 'syslog_ingest', desc: 'Collects syslog from your own devices into per-minute rollups' },
-  // 1.30.5 NetFlow traffic analysis: the Traffic page, in the Logs
-  // group next to Syslog ingest. Greys out while traffic_enabled is
+  // 1.30.5 NetFlow traffic analysis: the Traffic page. 1.30.12: it
+  // sits in Passive Discovery (observed traffic only) now the Logs
+  // group is gone. Greys out while traffic_enabled is
   // off (disabledWhenSettingOff reads GET /settings directly —
   // there is no "traffic" ENGINE_SPECS slug, by design: only
   // traffic.view/traffic.manage keys exist).
@@ -149,10 +190,14 @@ export const NAV_ITEMS: { to: string; label: string; icon: string; perm: string;
 
 // Sidebar groups. Dashboard stays top-level and ungrouped; every other
 // NAV_ITEMS entry belongs to exactly one group, except "My settings"
-// and "Help index", which are top-level with the Dashboard (55 items
-// total: 3 top-level + 52 grouped).
-// 1.18.0: the new "Logs" group holds the one syslog ingest page;
-// Syslog / SIEM (outbound, 1.12.0) stays in Administration. Routes,
+// and "Help index", which are top-level with the Dashboard (67 items
+// total: 3 top-level + 64 grouped).
+// 1.30.12: group order is Scans, Discovery, Passive Discovery,
+// Active Discovery, Reports, Administration, System. The Deep
+// Discovery and Logs groups are gone — their rows moved into Passive
+// Discovery (Traffic with them: observed traffic only). Master Scan
+// stays in Discovery, where 1.30.11 placed it. Syslog / SIEM
+// (outbound, 1.12.0) stays in Administration. Routes,
 // labels, icons and permissions all come from NAV_ITEMS — groups only
 // decide ordering and grouping, so no page can be orphaned by a
 // grouping change. Judgement calls:
@@ -165,32 +210,33 @@ export const NAV_ITEMS: { to: string; label: string; icon: string; perm: string;
 // - API (was Integrations) needs only dashboard.view, so it sits in
 //   Administration with the other admin pages rather than System.
 // - 1.17.3: NetBox + ARP sync moved to Discovery (they are discovery
-//   outputs/sources, not admin); the engine paths below are ordered
-//   by subgroup — Port scanning, DNS & domains, Web, Network, Cloud —
-//   and the subgroup headings are produced by that order, not by a
-//   second data structure (see renderNav).
+//   outputs/sources, not admin). 1.30.12: Discovery keeps the
+//   results/inventory pages; the engines themselves live in Passive
+//   / Active Discovery, ordered as in the re-arrangement brief §2.
 // - "My settings" is top-level, not in Administration: it is every
 //   user's own page (dashboard.view), while "System settings" stays in
 //   Administration (settings.view, superadmin-only in practice).
-const NAV_GROUP_DEFS: { id: string; label: string; icon: string; paths: string[] }[] = [
+const NAV_GROUP_DEFS: { id: string; label: string; icon: string; paths: string[]; subtitle?: string }[] = [
   { id: 'scans', label: 'Scans', icon: 'scan', paths: ['/scans/new', '/scans', '/history', '/profiles', '/schedules'] },
-  { id: 'discovery', label: 'Discovery', icon: 'inventory', paths: ['/inventory', '/tags', '/topology', '/timeline', '/ports', '/services', '/vulnerabilities', '/patches', '/config-drift', '/exposure', '/netbox', '/arp-sync', '/nmap', '/masscan', '/zmap', '/amass', '/subfinder', '/massdns', '/harvester', '/whatweb', '/nikto', '/gobuster', '/ffuf', '/prowler'] },
-  // 1.27.0 Deep Discovery: its own group (SNMP lives here too — the
-  // deep-discovery SNMP engine is the same entry, extended in place).
-  // 1.28.0: SSH joins it, next to WMI (its Windows equivalent).
-  { id: 'deep-discovery', label: 'Deep Discovery', icon: 'topology', paths: ['/snmp', '/neighbours', '/wmi', '/ssh', '/sweep', '/zeroconf', '/banner', '/flow', '/correlation', '/firewall'] },
+  { id: 'discovery', label: 'Discovery', icon: 'inventory', paths: ['/master-scans', '/inventory', '/tags', '/topology', '/timeline', '/ports', '/services', '/vulnerabilities', '/cve-watch', '/exposure', '/netbox', '/arp-sync'] },
+  // 1.30.12 engine re-arrangement: engines grouped by mode, not tool
+  // name. Passive = find a weakness, do not exploit it. Active =
+  // prove it or exploit it. The subtitles carry that meaning in
+  // plain words — these are intent labels, not packet labels.
+  { id: 'passive-discovery', label: 'Passive Discovery', icon: 'shield', paths: ['/nmap', '/nuclei-safe', '/nikto', '/whatweb', '/prowler', '/snmp', '/neighbours', '/wmi', '/bloodhound', '/traceroute', '/ssh', '/sweep', '/zeroconf', '/banner', '/flow', '/correlation', '/firewall', '/masscan', '/zmap', '/harvester', '/amass', '/subfinder', '/massdns', '/syslog-ingest', '/traffic', '/config-drift', '/patches', '/metasploit-check'], subtitle: 'Find weaknesses — detection only, nothing is exploited' },
+  { id: 'active-discovery', label: 'Active Discovery', icon: 'scan', paths: ['/nuclei-full', '/zap-active', '/metasploit-prove', '/metasploit-full', '/default-creds', '/netexec', '/gobuster', '/ffuf'], subtitle: 'Prove weaknesses — tries logins, exploits and disruptive checks' },
   { id: 'reports', label: 'Reports', icon: 'reports', paths: ['/reports', '/reports/branding', '/reports/scheduled'] },
-  { id: 'logs', label: 'Logs', icon: 'logs', paths: ['/syslog-ingest', '/traffic'] },
-  { id: 'admin', label: 'Administration', icon: 'settings', paths: ['/updates', '/notifications', '/users', '/roles', '/settings', '/integrations', '/syslog'] },
+  { id: 'admin', label: 'Administration', icon: 'settings', paths: ['/updates', '/notifications', '/users', '/roles', '/settings', '/integrations', '/syslog', '/radius-server', '/tacacs-server'] },
   { id: 'system', label: 'System', icon: 'health', paths: ['/logs', '/health'] },
 ]
 
-export type NavGroup = { id: string; label: string; icon: string; items: typeof NAV_ITEMS }
+export type NavGroup = { id: string; label: string; icon: string; subtitle?: string; items: typeof NAV_ITEMS }
 
 export const NAV_GROUPS: NavGroup[] = NAV_GROUP_DEFS.map((g) => ({
   id: g.id,
   label: g.label,
   icon: g.icon,
+  subtitle: g.subtitle,
   items: g.paths.map((p) => NAV_ITEMS.find((i) => i.to === p)!).filter(Boolean),
 }))
 
@@ -225,35 +271,40 @@ function itemMatchesRoute(item: { to: string }, pathname: string): boolean {
   return pathname === item.to || pathname.startsWith(item.to + '/')
 }
 
+
+// Menu search (1.35.10): all-words match over label/description/path
+// (and group label/subtitle for grouped items).
+export function navMatchesQuery(text: string, query: string): boolean {
+  const tokens = query.toLowerCase().split(/\s+/).filter(Boolean)
+  if (tokens.length === 0) return true
+  const hay = text.toLowerCase()
+  return tokens.every((t) => hay.includes(t))
+}
+export function navItemMatches(
+  item: { label: string; desc?: string; to: string },
+  query: string,
+  groupText = '',
+): boolean {
+  return navMatchesQuery(`${item.label} ${item.desc ?? ''} ${item.to} ${groupText}`, query)
+}
+
 function useTheme() {
-  // 1.27.0: a named theme owns the dark class (midnight-teal and
-  // graphite-violet are dark, daylight and mosnic-current are light).
-  // The old light/dark toggle only applies to mosnic-current; using
-  // it while a named theme is active returns to mosnic-current
-  // first, so the toggle never fights the theme picker.
-  const [dark, setDark] = useState<boolean>(() => {
-    const named = document.documentElement.dataset.theme
-    if (named === 'midnight-teal' || named === 'graphite-violet') return true
-    if (named === 'daylight' || named === 'mosnic-current') return false
-    const saved = localStorage.getItem('mosnic_theme')
-    if (saved) return saved === 'dark'
-    return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false
-  })
-  useEffect(() => {
-    const named = document.documentElement.dataset.theme
-    if (named && named !== 'mosnic-current') return
-    document.documentElement.classList.toggle('dark', dark)
-    localStorage.setItem('mosnic_theme', dark ? 'dark' : 'light')
-  }, [dark])
+  // 1.35.2: the named per-user theme is the single source of
+  // truth. The header toggle switches named themes
+  // (light -> Midnight teal, dark -> Daylight) and persists to
+  // /my-settings; there is no separate dark-class state or
+  // legacy-key read that can disagree with AppearancePicker.
+  const [theme, setTheme] = useState<ThemeId>(() => currentTheme())
+  useEffect(() => subscribeTheme(setTheme), [])
   return {
-    dark,
+    theme,
+    dark: isDarkTheme(theme),
     toggle: () => {
-      const named = document.documentElement.dataset.theme
-      if (named && named !== 'mosnic-current') {
-        // Return to the current theme, then flip light/dark.
-        applyTheme('mosnic-current')
-      }
-      setDark((d) => !d)
+      const next = toggleTheme()
+      setTheme(next)
+      // Persist for this user; local apply already happened, so a
+      // transient failure must not flip the page back.
+      void api.put('/my-settings', { theme: next }).catch(() => {})
     },
   }
 }
@@ -263,7 +314,9 @@ export default function Layout() {
   const navigate = useNavigate()
   const location = useLocation()
   const { dark, toggle } = useTheme()
+  useEffect(() => { applyTheme(storedTheme()) }, [location.pathname])
   const [mobileOpen, setMobileOpen] = useState(false)
+  const [menuQuery, setMenuQuery] = useState('')
   // Collapsible desktop sidebar: remembered across reloads in
   // localStorage under NAV_COLLAPSED_KEY. Collapsed = icons only
   // (labels become title tooltips + aria-labels); expanded = full
@@ -301,6 +354,8 @@ export default function Layout() {
     }
   }, [openGroups])
   const [version, setVersion] = useState<AppVersionInfo | null>(null)
+  const [engineStates, setEngineStates] = useState<EngineInfo[] | null>(null)
+  const [settings, setSettings] = useState<Record<string, string> | null>(null)
   // 1.13.0: the signed-in user's avatar (blob URL, fetched with auth —
   // a plain <img src> cannot send the Bearer token). Null = initials
   // circle, as before. The sidebar / mobile top bar / login page keep
@@ -323,19 +378,25 @@ export default function Layout() {
       alive = false
     }
   }, [user])
-  // App version for the sidebar footer: read once at login from
-  // GET /upgrades/version; falls back to 'dev' when the endpoint is
-  // not deployed yet — a failed call must never break the layout.
+  // Bootstrap (1.35.3): version + engine states + settings in one
+  // parallel fan-out, each settling independently — a failed call
+  // must never break the layout. /engines and /settings are
+  // TTL-cached/deduped in the API client, so the page asking for
+  // them in the same tick shares these fetches. While a fetch is
+  // pending (null) nav items show enabled — no-flash principle.
+  // App version falls back to 'dev' when not deployed yet.
   useEffect(() => {
     let alive = true
-    api
-      .getVersion()
-      .then((v) => {
-        if (alive) setVersion(v)
-      })
-      .catch(() => {
-        if (alive) setVersion(null)
-      })
+    void Promise.allSettled([
+      api.getVersion(),
+      listEngines(),
+      api.get<Record<string, string>>('/settings'),
+    ]).then(([v, engines, s]) => {
+      if (!alive) return
+      setVersion(v.status === 'fulfilled' ? v.value : null)
+      setEngineStates(engines.status === 'fulfilled' ? engines.value : [])
+      setSettings(s.status === 'fulfilled' ? s.value : {})
+    })
     return () => {
       alive = false
     }
@@ -355,29 +416,17 @@ export default function Layout() {
   // below decides the greyed-out state from GET /engines (loaded once
   // at login) and GET /settings. While a fetch is pending (null), the
   // item shows enabled — same no-flash principle.
-  const [engineStates, setEngineStates] = useState<EngineInfo[] | null>(null)
-  useEffect(() => {
-    let alive = true
-    listEngines()
-      .then((rows) => { if (alive) setEngineStates(rows) })
-      .catch(() => { if (alive) setEngineStates([]) })
-    return () => { alive = false }
-  }, [])
-  // 1.28.0: settings payload for disabledWhenSettingOff nav items
-  // (patch tracking greys out when patch_tracking_enabled is off;
-  // correlation when correlation_enabled is off). Loaded once at
-  // login, like the engine states; while pending (null) the items
-  // show enabled — same no-flash principle.
-  const [settings, setSettings] = useState<Record<string, string> | null>(null)
-  useEffect(() => {
-    let alive = true
-    api
-      .get<Record<string, string>>('/settings')
-      .then((s) => { if (alive) setSettings(s) })
-      .catch(() => { if (alive) setSettings({}) })
-    return () => { alive = false }
-  }, [])
+  // 1.28.0: settings (loaded in the bootstrap above) drives
+  // disabledWhenSettingOff nav items — patch tracking greys out
+  // when patch_tracking_enabled is off; correlation likewise.
   const isVisible = (i: (typeof NAV_ITEMS)[number]) => {
+    // 1.30.11 Master Scan: hidden (not greyed out) while its Settings
+    // toggle reads 'false'. While the settings fetch is pending
+    // (null), the item shows — same no-flash principle as the
+    // disabled rule below.
+    if (i.hiddenWhenSettingOff && settings !== null) {
+      if (String(settings[i.hiddenWhenSettingOff]) === 'false') return false
+    }
     // 1.30.1 D1: permission only — an off engine stays visible (greyed
     // out via isDisabled below); it is never hidden for being off.
     return !meLoaded || hasPermission(i.perm) || (i.adminOnly === true && isAdmin)
@@ -407,6 +456,10 @@ export default function Layout() {
 
   function toggleGroup(id: string) {
     setOpenGroups((prev) => ({ ...prev, [id]: !(prev[id] ?? false) }))
+  }
+
+  function setAllGroups(open: boolean) {
+    setOpenGroups(Object.fromEntries(NAV_GROUPS.map((g) => [g.id, open])))
   }
 
   function renderNavItem(item: (typeof NAV_ITEMS)[number], indented: boolean, collapsed: boolean) {
@@ -479,26 +532,77 @@ export default function Layout() {
   // mobile drawer reuses this nav always expanded, while the desktop
   // sidebar passes the persisted preference.
   function renderNav(collapsed: boolean) {
+    const searching = !collapsed && menuQuery.trim().length > 0
+    const itemShown = (item: (typeof NAV_ITEMS)[number], groupText = '') =>
+      !searching || navItemMatches(item, menuQuery, groupText) ||
+      itemMatchesRoute(item, location.pathname)
+    const shownTop = topLevelItems.filter((i) => itemShown(i))
+    const shownDashboard = isVisible(dashboardItem) && itemShown(dashboardItem)
+    const shownGroups = visibleGroups
+      .map((group) => {
+        const groupText = `${group.label} ${group.subtitle ?? ''}`
+        const groupMatches = searching && navMatchesQuery(groupText, menuQuery)
+        const items = group.items.filter(
+          (i) => !searching || groupMatches || itemShown(i, groupText))
+        return { group, items, groupMatches }
+      })
+      .filter(({ items }) => items.length > 0)
+    const noResults = searching && !shownDashboard && shownTop.length === 0 &&
+      shownGroups.length === 0
     return (
       <nav className="flex flex-col gap-1 px-3 py-4" aria-label="Main navigation">
-        {isVisible(dashboardItem) && renderNavItem(dashboardItem, false, collapsed)}
-        {topLevelItems.map((item) => renderNavItem(item, false, collapsed))}
-        {visibleGroups.map((group) => {
+        {!collapsed && (
+          <div className="relative mb-2 px-1">
+            <label htmlFor="mosnic-menu-search" className="sr-only">Search menu</label>
+            <input
+              id="mosnic-menu-search"
+              type="search"
+              value={menuQuery}
+              onChange={(e) => setMenuQuery(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Escape') setMenuQuery('') }}
+              placeholder="Search menu"
+              autoComplete="off"
+              className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-3 pr-8 text-sm text-slate-900 placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-teal-500/40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+            />
+            {menuQuery && (
+              <button
+                type="button"
+                onClick={() => setMenuQuery('')}
+                aria-label="Clear menu search"
+                title="Clear menu search"
+                className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-slate-500 hover:text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-500/40 dark:text-slate-400 dark:hover:text-white"
+              >
+                <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2} aria-hidden="true">
+                  <path strokeLinecap="round" d="M6 6l12 12M18 6L6 18" />
+                </svg>
+              </button>
+            )}
+          </div>
+        )}
+        {noResults && (
+          <p className="px-3 py-2 text-sm text-slate-500 dark:text-slate-400" role="status">
+            No menu items match “{menuQuery.trim()}”.
+          </p>
+        )}
+        {shownDashboard && renderNavItem(dashboardItem, false, collapsed)}
+        {shownTop.map((item) => renderNavItem(item, false, collapsed))}
+        {shownGroups.map(({ group, items }) => {
           // 1.10.6: closed unless explicitly stored open — EXCEPT the
           // group holding the active route, which always expands so
-          // the user can see where they are. On first load (Dashboard
-          // is top-level, in no group) every group starts collapsed.
-          const isOpen = openGroups[group.id] === true || group.items.some((i) => itemMatchesRoute(i, location.pathname))
+          // the user can see where they are. Searching auto-expands
+          // matching groups without changing the persisted state.
           const groupHasActive = group.items.some((i) => itemMatchesRoute(i, location.pathname))
+          const isOpen = searching || openGroups[group.id] === true || groupHasActive
           return (
             <div key={group.id} className="mt-2 first:mt-0">
               <button
                 type="button"
                 onClick={() => toggleGroup(group.id)}
                 aria-expanded={isOpen}
+                aria-controls={`mosnic-nav-group-${group.id}`}
                 aria-label={`${group.label} group`}
                 title={collapsed ? `${group.label} — ${isOpen ? 'collapse group' : 'expand group'}` : undefined}
-                className={`flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-xs font-semibold uppercase tracking-wider transition-colors ${
+                className={`flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-xs font-semibold uppercase tracking-wider transition-colors focus:outline-none focus:ring-2 focus:ring-teal-500/40 ${
                   collapsed ? 'justify-center px-0' : ''
                 } ${
                   groupHasActive
@@ -525,27 +629,14 @@ export default function Layout() {
                   </>
                 )}
               </button>
+              {isOpen && !collapsed && group.subtitle && (
+                <p className="ml-4 px-3 pt-1 text-xs font-normal normal-case tracking-normal text-slate-500 dark:text-slate-400">{group.subtitle}</p>
+              )}
               {isOpen && (
-                <div className="mt-1 flex flex-col gap-1">
-                  {group.items.map((item, idx) => {
-                    // 1.17.3: subgroup headings are visual only — a
-                    // heading is emitted whenever the subgroup changes
-                    // between consecutive (visible) items, so the
-                    // headings come from the NAV_GROUP_DEFS order.
-                    // Collapsed (icons only) hides them like labels.
-                    const prevSubgroup = idx > 0 ? group.items[idx - 1].subgroup : undefined
-                    const showSubgroup = !collapsed && item.subgroup && item.subgroup !== prevSubgroup
-                    return (
-                      <Fragment key={item.to}>
-                        {showSubgroup && (
-                          <div className="ml-4 mt-2 px-3 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                            {item.subgroup}
-                          </div>
-                        )}
-                        {renderNavItem(item, true, collapsed)}
-                      </Fragment>
-                    )
-                  })}
+                <div id={`mosnic-nav-group-${group.id}`} className="mt-1 flex flex-col gap-1">
+                  {items.map((item) => (
+                    <Fragment key={item.to}>{renderNavItem(item, true, collapsed)}</Fragment>
+                  ))}
                 </div>
               )}
             </div>
@@ -585,6 +676,7 @@ export default function Layout() {
         </div>
         <div className="flex-1 overflow-y-auto">{renderNav(navCollapsed)}</div>
         <div className="border-t border-slate-200 px-3 py-3 dark:border-slate-800">
+          <div className={`flex items-center gap-1 ${navCollapsed ? 'flex-col' : ''}`}>
           <button
             type="button"
             onClick={() => setNavCollapsed((c) => !c)}
@@ -592,7 +684,7 @@ export default function Layout() {
             aria-controls="mosnic-sidebar"
             aria-label={navCollapsed ? 'Expand navigation menu' : 'Collapse navigation menu'}
             title={navCollapsed ? 'Expand menu' : 'Collapse menu'}
-            className={`flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium text-slate-600 transition-colors hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white ${
+            className={`flex min-w-0 flex-1 items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium text-slate-600 transition-colors hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white ${
               navCollapsed ? 'justify-center px-0' : ''
             }`}
           >
@@ -610,6 +702,25 @@ export default function Layout() {
             </svg>
             {!navCollapsed && <span>Collapse menu</span>}
           </button>
+          <button
+            type="button"
+            onClick={() => setAllGroups(false)}
+            aria-label="Collapse all sections"
+            title="Collapse all sections"
+            className="shrink-0 rounded-lg px-2 py-2 text-base font-semibold leading-none text-slate-600 transition-colors hover:bg-slate-200/70 hover:text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-500/40 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
+          >
+            −
+          </button>
+          <button
+            type="button"
+            onClick={() => setAllGroups(true)}
+            aria-label="Expand all sections"
+            title="Expand all sections"
+            className="shrink-0 rounded-lg px-2 py-2 text-base font-semibold leading-none text-slate-600 transition-colors hover:bg-slate-200/70 hover:text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-500/40 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
+          >
+            +
+          </button>
+          </div>
           {!navCollapsed && (
             <div className="mt-2 px-3 text-xs text-slate-500 dark:text-slate-400">
               <p>Mo's network intelligence</p>
@@ -646,7 +757,11 @@ export default function Layout() {
           </button>
           <div className="flex min-w-0 flex-1 items-center gap-2">
             <img src="/mo-icon.png" alt="Mo" className="h-7 w-7 shrink-0 rounded-full object-cover lg:hidden" />
-            <p className="truncate text-sm font-semibold">Network Operations Centre</p>
+            <p className="min-w-0 truncate text-sm font-semibold">Network Operations Centre</p>
+            {/* 1.30.13 CVE watch feed: immediately right of the title,
+                shrink-0 so it survives the title truncating at 390px;
+                renders nothing without findings.view. */}
+            <CveWatchFeed />
           </div>
           {/* 1.17.0 global search: one field, top-right, on every page. */}
           <GlobalSearch />

@@ -106,8 +106,9 @@ def test_widgets_registry_21_and_defaults(client, auth_headers):
     r = client.get("/api/v1/dashboard/widgets", headers=auth_headers)
     assert r.status_code == 200, r.text
     body = r.json()
-    # 38 since 1.30.0 (25 built-ins + 13 engine-summary widgets).
-    assert len(body["widgets"]) == 42  # + 4 traffic widgets (1.30.5)
+    # 38 since 1.30.0, + 4 traffic (1.30.5), + 9 in 1.30.20,
+    # + NetExec/BloodHound summaries, + Traceroute summary (1.34.0).
+    assert len(body["widgets"]) == 57  # + radius-server (placeholder)
     keys = [w["key"] for w in body["widgets"]]
     assert "kpi-total-devices" in keys and "engine-status" in keys
     assert "master-scan-progress" in keys and "upcoming-scans" in keys
@@ -146,26 +147,29 @@ def test_widgets_registry_21_and_defaults(client, auth_headers):
         assert re.search(rf"key: '{key}', title: '[^']+', permission: '{perm}'",
                          fallback), key
     # Fresh user (§2.6, 1.15.0): the dashboard starts EMPTY — every
-    # widget hidden, default "off" for all 38; default sizes, registry
+    # widget hidden, default "off" for all 51; default sizes, registry
     # titles.
     assert all(not w["visible"] for w in body["widgets"])
     assert all(w["default"] == "off" for w in body["widgets"])
     assert all(w["label"] == w["title"] for w in body["widgets"])
     assert body["custom_widgets"] == []
     master = [w for w in body["widgets"] if w["key"] == "master-scan-progress"][0]
-    assert master["available"] is False
+    # 1.30.20: Master Scan landed (1.30.11) — the widget is available.
+    assert master["available"] is True
 
 
-def test_features_master_scan_false_netbox_true(client, auth_headers):
+def test_features_master_scan_true_netbox_true(client, auth_headers):
     r = client.get("/api/v1/features", headers=auth_headers)
     assert r.status_code == 200, r.text
-    assert r.json()["master_scan"] is False
+    # 1.30.11: Master Scan has landed (still off by default via the
+    # masterscan_enabled setting; the feature itself exists).
+    assert r.json()["master_scan"] is True
     assert r.json()["netbox_lookup"] is True
 
 
-def test_rbac_catalogue_210_and_new_keys_everywhere():
+def test_rbac_catalogue_219_and_new_keys_everywhere():
     from backend.app.permissions import ALL_PERMISSIONS, BASE_ROLES
-    assert len(ALL_PERMISSIONS) == 212
+    assert len(ALL_PERMISSIONS) == 263
     assert "dashboard.customise" in ALL_PERMISSIONS
     assert "profile.edit" in ALL_PERMISSIONS
     assert "inventory.customise" in ALL_PERMISSIONS
@@ -197,10 +201,16 @@ def test_rbac_catalogue_210_and_new_keys_everywhere():
     # catalogues masterscan.view as UNGRANTED (not in ALL_PERMISSIONS
     # and in no BASE_ROLES set — Master Scan has not landed).
     # junior/senior/manager unchanged (38/184/197); superadmin 209 -> 210.
-    assert len(BASE_ROLES["junior"]["permissions"]) == 39  # + traffic.view (1.30.5)
-    assert len(BASE_ROLES["senior"]["permissions"]) == 185  # + traffic.view (1.30.5)
-    assert len(BASE_ROLES["manager"]["permissions"]) == 198  # + traffic.view (1.30.5)
-    assert len(BASE_ROLES["superadmin"]["permissions"]) == 212
+    # 1.30.11 adds the 7 Master Scan keys (212 -> 219): junior gains
+    # masterscan.view (39 -> 40); senior gains all 7 (185 -> 192);
+    # manager likewise (198 -> 205); superadmin gains all 7 (212 -> 219).
+    # 1.34.0 adds the 8 traceroute keys (240 -> 248): junior gains
+    # view+run (43 -> 45); senior gains 7 (212 -> 219, no delete);
+    # manager/superadmin gain all 8 (226 -> 234 / 240 -> 248).
+    assert len(BASE_ROLES["junior"]["permissions"]) == 48
+    assert len(BASE_ROLES["senior"]["permissions"]) == 225
+    assert len(BASE_ROLES["manager"]["permissions"]) == 246
+    assert len(BASE_ROLES["superadmin"]["permissions"]) == 263
 
 
 # --- Layout validation (§2.1/§7.1) ------------------------------------------
@@ -215,7 +225,7 @@ def test_layout_save_400s(client, auth_headers):
         ({"hidden": [], "sizes": {"chart-os": [3, 4]}}, "rows > 3"),
         ({"hidden": [], "labels": {"chart-os": "x" * 61}}, "61-char label"),
         ({"hidden": [], "sizes": {"no-such-widget": [2, 2]}}, "unknown size key"),
-        ({"hidden": ["x"] * 51}, "too many hidden"),
+        ({"hidden": ["x"] * 101}, "too many hidden"),
     ]
     for layout, _why in cases:
         body = dict(base)
@@ -332,7 +342,8 @@ def test_reset_returns_to_empty_and_keeps_custom_widgets(client, auth_headers):
     assert r.json()["dashboard_layout"] == {"hidden": expected_hidden,
                                             "sizes": {}, "labels": {},
                                             "order": [], "display": {},
-                                            "text_size": {}}
+                                            "text_size": {},
+                                            "chart_type": {}}
     assert r.json()["dashboard_range"]["preset"] == "24h"
     r = client.get("/api/v1/dashboard/widgets", headers=auth_headers)
     assert len(r.json()["custom_widgets"]) == 1

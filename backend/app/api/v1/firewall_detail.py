@@ -1,6 +1,7 @@
-"""Firewall Discovery detail API (Deep Discovery 1.27.0, brief §2.8).
+"""Firewall Discovery detail API (Deep Discovery 1.27.0, brief §2.8;
+multi-vendor 1.31.0).
 
-OPNsense ONLY in v1. Read-only in v1 — MosNIC NEVER pushes, edits,
+Read-only always — MosNIC NEVER pushes, edits,
 deletes or reorders a rule.
 
 This module is the DETAIL router (per-firewall rules/NAT/VPN/
@@ -84,6 +85,37 @@ def _audit_view(db: Session, user: User, request: Request, what: str,
                     f"({count} row(s))",
         user=user,
         ip_address=request.client.host if request.client else None)
+
+
+@router.get("/firewall")
+def list_firewalls(request: Request, vendor: str | None = Query(default=None),
+                   db: Session = Depends(get_db),
+                   user: User = Depends(get_current_user)):
+    """Discovered firewalls (1.31.0): devices with stored firewall
+    rows, vendor from the stored rules. Existence/status only —
+    rule contents stay behind firewall.rules."""
+    _require("firewall.view", "junior", user)
+    _require_enabled(db)
+    rows = (db.query(FirewallRule.device_id, FirewallRule.vendor)
+            .distinct().all())
+    vendor_by_device = {str(d): (v or "opnsense") for d, v in rows}
+    out = []
+    for device_id, fw_vendor in sorted(vendor_by_device.items()):
+        if vendor and fw_vendor != vendor.strip().lower():
+            continue
+        device = db.query(Device).filter(
+            Device.id == uuid.UUID(device_id)).first()
+        if device is None:
+            continue
+        out.append({
+            "id": str(device.id), "device_id": str(device.id),
+            "ip": device.ip, "hostname": device.hostname,
+            "vendor": fw_vendor, "model": None, "firmware": None,
+            "status": "up" if device.status == "active" else device.status,
+            "ha_state": None,
+            "last_seen_at": device.last_seen.isoformat() if device.last_seen else None,
+        })
+    return out
 
 
 @router.get("/firewall/{device_id}")

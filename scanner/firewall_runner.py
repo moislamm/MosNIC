@@ -1,5 +1,5 @@
-"""Firewall Discovery — OPNsense ONLY in v1 (MosNIC 1.27.0 Deep
-Discovery, §2.8, Rev. 3).
+"""Firewall Discovery — multi-vendor (MosNIC 1.31.0; OPNsense
+collector from 1.27.0 Deep Discovery, §2.8, Rev. 3).
 
 Fingerprint FIRST — never trust the user's word alone. A device is
 an OPNsense firewall only when its sysDescr, API banner or HTTP
@@ -51,7 +51,7 @@ _ensure_project_root()
 
 logger = logging.getLogger("mosnic.firewall")
 
-FIREWALL_VERSION = "firewall 1.29.1 (OPNsense only)"
+FIREWALL_VERSION = "firewall 1.31.0 (12 vendors, read-only)"
 VENDOR = "opnsense"
 
 # Write endpoints that must NEVER be called by this module. The test
@@ -592,7 +592,8 @@ def ssh_run_commands(host: str, username: str, password: str | None,
 
 def _store_firewall_tables(db, device_ip: str, rules: list[dict],
                            nats: list[dict], objects: list[dict],
-                           vpns: list[dict], notes: list[str]) -> None:
+                           vpns: list[dict], notes: list[str],
+                           vendor: str = VENDOR) -> None:
     """Upsert firewall_rules / firewall_nat / firewall_objects /
     firewall_vpn (migration 0038, coordinator). Missing models ->
     note + run results only, never invented."""
@@ -623,7 +624,7 @@ def _store_firewall_tables(db, device_ip: str, rules: list[dict],
                   "log": bool(rule.get("log", False)),
                   "hit_count": rule.get("hit_count"),
                   "description": str(rule.get("description") or ""),
-                  "vendor": VENDOR, "last_seen_at": now}
+                  "vendor": vendor, "last_seen_at": now}
         if existing:
             for k, v in values.items():
                 setattr(existing, k, v)
@@ -678,6 +679,185 @@ def _store_firewall_tables(db, device_ip: str, rules: list[dict],
     db.commit()
 
 
+
+# ---------------------------------------------------------------------------
+# Multi-vendor dispatch (1.31.0)
+# ---------------------------------------------------------------------------
+
+def _vendor_ssh_runner(allow_list):
+    """paramiko runner restricted to a vendor's read-only allow-list.
+    Signature matches the vendor modules' ssh_runner seam."""
+    def _run(host, username, password, commands, timeout=15):
+        for cmd in commands:
+            if cmd not in allow_list:
+                raise ValueError(
+                    f"SSH command not on the read-only allow-list: {cmd!r}")
+        if not username or not password:
+            raise ValueError("no SSH username/password supplied for the firewall")
+        import paramiko
+        client = paramiko.SSHClient()
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        outputs: dict[str, str] = {}
+        try:
+            client.connect(hostname=host, username=username,
+                           password=password, timeout=timeout,
+                           allow_agent=False, look_for_keys=False)
+            for cmd in commands:
+                logger.info("firewall SSH %s: running read-only command %r",
+                            host, cmd)
+                _stdin, stdout, _stderr = client.exec_command(
+                    cmd, timeout=timeout)
+                outputs[cmd] = stdout.read().decode("utf-8", "replace")
+        finally:
+            client.close()
+        return outputs
+    return _run
+
+
+def _run_vendor_run(db, run, result_model, options, host, secrets,
+                    timeout, unused_days, methods, vendor_pick):
+    """Collect one non-OPNsense vendor. Fingerprint-first: a signal
+    naming a different vendor refuses collection; with no pre-signal
+    the vendor's authenticated API/SSH evidence is the fingerprint,
+    and rows are discarded if that evidence never arrives."""
+    from scanner.firewall_vendors import VENDORS, fingerprint_vendor, load_vendor_module
+    label = VENDORS[vendor_pick]["label"]
+    notes: list[str] = []
+    cred_name = str(options.get("credential_name") or "")
+    fw = (secrets or {}).get("firewall") if isinstance(
+        (secrets or {}).get("firewall"), dict) else {}
+    secret_values = [str(fw.get("secret") or ""),
+                     str((secrets or {}).get("ssh_password") or "")]
+    communities = [str(c) for c in ((secrets or {}).get("communities") or [])
+                   if str(c).strip()]
+    secret_values.extend(communities)
+
+    # Pre-signals: SNMP sysDescr + HTTP title (cloud/manager vendors
+    # fingerprint by authenticated API instead — see below).
+    sysdescr = None
+    for community in communities:
+        try:
+            vals = snmp_get(host, [OID_SYSNAME, "1.3.6.1.2.1.1.1.0"],
+                            {"version": "v2c", "community": community},
+                            timeout=timeout)
+            sysdescr = vals.get("1.3.6.1.2.1.1.1.0")
+            break
+        except Exception:  # noqa: BLE001 — next method
+            continue
+    ids = dict(fw.get("identifiers") or {})
+    base_url = str(fw.get("base_url") or ids.get("base_url") or "")
+    http_title = fetch_http_title(base_url, timeout=timeout) if base_url else None
+    signalled = fingerprint_vendor(sysdescr=sysdescr, http_title=http_title)
+    if signalled and signalled != vendor_pick:
+        notes.append(
+            f"Fingerprint says {VENDORS[signalled]['label']}, pick was "
+            f"{label} — check the vendor pick. No rules/NAT/VPN were "
+            "collected under a disputed fingerprint.")
+        run.options = {**options, "notes": notes[:50], "vendor": "unknown",
+                       "vendor_pick": vendor_pick}
+        db.commit()
+        record_engine_version(db, "firewall", FIREWALL_VERSION,
+                              f"fingerprint mismatch for {vendor_pick}",
+                              status="current")
+        return finish_run(db, run, counts={"hosts": 0, "results": 0})
+
+    module = load_vendor_module(vendor_pick)
+    cred = {"username": str(fw.get("username") or ids.get("username") or ""),
+            "secret": str(fw.get("secret") or ""),
+            "identifiers": ids, "base_url": base_url}
+    ssh_user = str((secrets or {}).get("ssh_username") or cred["username"])
+    ssh_pass = str((secrets or {}).get("ssh_password") or cred["secret"])
+    # Vendor modules that collect over SSH use cred username/secret
+    # through the seam; pass the SSH login explicitly when distinct.
+    if ssh_user and ssh_pass and (ssh_user != cred["username"]
+                                  or ssh_pass != cred["secret"]):
+        # A-modules read identifiers ssh_username/ssh_password for
+        # their SSH fallback; SSH-primary modules (srx/pfsense) use
+        # cred username/secret, so override those directly.
+        cred = {**cred, "ssh_username": ssh_user, "ssh_password": ssh_pass,
+                "identifiers": {**ids, "ssh_username": ssh_user,
+                                "ssh_password": ssh_pass}}
+        if vendor_pick in ("srx", "pfsense"):
+            cred = {**cred, "username": ssh_user, "secret": ssh_pass}
+    collected = module.collect(
+        cred, host, timeout=timeout,
+        ssh_runner=_vendor_ssh_runner(tuple(getattr(module, "SSH_ALLOW_LIST", ()))))
+    notes.extend(str(n) for n in (collected.get("notes") or []))
+    evidence = str(collected.get("evidence") or "")
+    authenticated = bool(collected.get("authenticated"))
+    if signalled == vendor_pick:
+        notes.append(f"Fingerprinted as {label}: "
+                     f"{'SNMP sysDescr' if sysdescr else 'HTTP title'}")
+    elif evidence or authenticated:
+        notes.append(f"Fingerprinted as {label}: "
+                     f"{evidence or 'authenticated vendor API call succeeded'}")
+    else:
+        notes.append(
+            f"Not fingerprinted as {label} (no SNMP sysDescr, HTTP "
+            "title or authenticated vendor API/SSH evidence said so) "
+            "— no rules/NAT/VPN were collected. Check the vendor "
+            "pick and the read-only credential"
+            + (f" '{cred_name}'" if cred_name else "") + ".")
+        run.options = {**options, "notes": notes[:50], "vendor": "unknown",
+                       "vendor_pick": vendor_pick}
+        db.commit()
+        record_engine_version(db, "firewall", FIREWALL_VERSION,
+                              f"not fingerprinted as {vendor_pick}",
+                              status="current")
+        return finish_run(db, run, counts={"hosts": 0, "results": 0})
+
+    rules = list(collected.get("rules") or [])
+    nats = list(collected.get("nats") or [])
+    objects = list(collected.get("objects") or [])
+    vpns = list(collected.get("vpns") or [])
+    for rule in rules:
+        rule["vendor"] = vendor_pick
+    if rules and all(r.get("hit_count") is None for r in rules):
+        notes.append("Unused-rule check not collected — this vendor "
+                     "collection reported no rule hit counts.")
+    rows: list[dict] = []
+    for kind, items, key in (("rule", rules, "rule_uuid"),
+                             ("nat", nats, "nat_id"),
+                             ("object", objects, "name"),
+                             ("vpn", vpns, "tunnel_id"),
+                             ("zone", list(collected.get("zones") or []), "name"),
+                             ("interface", list(collected.get("interfaces") or []), "name"),
+                             ("ha", list(collected.get("ha") or []), "name")):
+        for item in items:
+            extra = scrub_secrets({**dict(item), "vendor": vendor_pick})
+            rows.append({"kind": kind,
+                         "value": str(item.get(key) or item.get("name") or kind),
+                         "source": "firewall", "extra": extra})
+    findings: list[dict] = []
+    findings.extend(analyse_rules(rules, unused_days=unused_days))
+    findings.extend(analyse_nat(nats, rules))
+    findings.extend(analyse_vpn(vpns))
+    for f in findings:
+        f["host"] = host
+        f["source"] = ("firewall-nat" if "nat" in f["template_id"]
+                       else "firewall-vpn" if "vpn" in f["template_id"]
+                       else "firewall-rules")
+        f["matched_at"] = host
+        f["plain_summary"] = f["description"]
+        f["remediation"] = (f"Review this in the {label} UI — MosNIC "
+                            "never changes firewall rules.")
+    _store_firewall_tables(db, host, rules, nats, objects, vpns, notes,
+                           vendor=vendor_pick)
+    stored = store_results(db, run, rows, result_model)
+    for f in findings:
+        store_findings_for_engine(db, [f], f.pop("source"),
+                                  engine_run_id=run.id)
+    run.options = {**options, "notes": [redact_secrets(n, secret_values)
+                                        for n in notes[:50]],
+                   "vendor": vendor_pick, "vendor_pick": vendor_pick}
+    db.commit()
+    record_engine_version(db, "firewall", FIREWALL_VERSION,
+                          f"{vendor_pick}: {len(rules)} rule(s), "
+                          f"{len(nats)} NAT, {len(vpns)} VPN",
+                          status="current")
+    return finish_run(db, run, counts={"hosts": 1, "results": stored})
+
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
@@ -686,7 +866,7 @@ def run_firewall_run(run_id: str, *, db_factory=None,
                      secrets: dict | None = None) -> dict:
     """Run one firewall discovery against a host. Fingerprint first;
     a device that is not OPNsense completes with 0 results and a
-    plain note (OPNsense-only in v1 — never a guess, never faked).
+    plain note (never a guess, never faked).
     Read-only throughout: no rule is pushed, edited, deleted or
     reordered by any code path here."""
     _ensure_project_root()
@@ -709,7 +889,16 @@ def run_firewall_run(run_id: str, *, db_factory=None,
             or "api,snmp,ssh")).split(",") if m.strip()]
         host = str(run.target or "").strip()
         if not host:
-            raise ValueError("no firewall host — give the OPNsense IP/hostname")
+            raise ValueError("no firewall host — give the firewall IP/hostname")
+        # 1.31.0: vendor pick (run form / per-device / global —
+        # resolved by the factory into options.vendor).
+        vendor_pick = str(options.get("vendor")
+                          or engine_setting(db, "firewall_vendor", "opnsense")
+                          or "opnsense").strip().lower()
+        if vendor_pick != "opnsense":
+            return _run_vendor_run(db, run, result_model, options, host,
+                                   secrets, timeout, unused_days, methods,
+                                   vendor_pick)
         notes: list[str] = []
         rows: list[dict] = []
         findings: list[dict] = []
@@ -783,12 +972,19 @@ def run_firewall_run(run_id: str, *, db_factory=None,
             sysdescr=sysdescr, http_title=http_title,
             api_product=api_product, api_authenticated=api_authenticated)
         if not is_fw:
-            notes.append("Not fingerprinted as OPNsense (no SNMP sysDescr, API "
-                         "product, authenticated API call or HTTP title said "
-                         "OPNsense) — firewall discovery is OPNsense-only in "
-                         "v1, so no rules/NAT/VPN were collected. The host "
-                         "remains a valid device target for SNMP interface/route "
-                         "discovery.")
+            from scanner.firewall_vendors import VENDORS as _VENDORS
+            from scanner.firewall_vendors import fingerprint_vendor as _fp
+            _signalled = _fp(sysdescr=sysdescr, http_title=http_title)
+            if _signalled and _signalled != "opnsense":
+                notes.append(
+                    f"Fingerprint says {_VENDORS[_signalled]['label']}, pick "
+                    "was OPNsense — check the vendor pick. No rules/NAT/VPN "
+                    "were collected under a disputed fingerprint.")
+            else:
+                notes.append("Not fingerprinted as OPNsense (no SNMP sysDescr, API "
+                             "product, authenticated API call or HTTP title said "
+                             "OPNsense) — no rules/NAT/VPN were collected. Check "
+                             "the vendor pick and the read-only credential.")
             _record_api_login_failure()
             run.options = {**options, "notes": notes[:50], "vendor": "unknown"}
             db.commit()
@@ -912,13 +1108,13 @@ def run_firewall_run(run_id: str, *, db_factory=None,
                            else "firewall-vpn")
             f["matched_at"] = host
             f["plain_summary"] = f["description"]
-            f["remediation"] = ("Review this rule in the OPNsense UI — MosNIC "
+            f["remediation"] = ("Review this rule in the firewall UI — MosNIC "
                                 "never changes firewall rules.")
         _store_firewall_tables(db, host, rules, nats, objects, vpns, notes)
         stored = store_results(db, run, rows, result_model)
         if findings:
             for f in findings:
-                store_findings_for_engine(db, [f], f.pop("source"))
+                store_findings_for_engine(db, [f], f.pop("source"), engine_run_id=run.id)
         _record_api_login_failure()
         run.options = {**options, "notes": notes[:50], "vendor": vendor,
                        "api_fingerprint": secret_fingerprint(api_key) if api_key else None}

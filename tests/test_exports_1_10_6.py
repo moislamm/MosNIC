@@ -231,7 +231,7 @@ def test_findings_export_honours_filters(client, auth_headers):
     rows = _rows(client.get("/api/v1/findings/export?severity=high",
                             headers=auth_headers))
     assert rows[0].keys() == {"host", "port", "protocol", "severity",
-                              "source", "template_id", "name",
+                              "source", "full_mode", "template_id", "name",
                               "cve_ids", "cvss_score", "created_at"}
     assert rows[0]["host"] == "192.168.99.41"
     # CVE enrichment runs in the export, same as the list: the CVE id

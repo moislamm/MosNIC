@@ -22,6 +22,7 @@ import {
 // App.tsx as raw text (vite ?raw) — the completeness test parses the
 // real route table, so a route added without a guide fails here.
 import APP_TSX from '../App.tsx?raw'
+import { GUIDE_TITLES } from './guideMeta'
 
 function appRoutes(): Set<string> {
   const out = new Set<string>()
@@ -30,8 +31,12 @@ function appRoutes(): Set<string> {
 }
 
 describe('guide shape', () => {
-  it('has 61 guides: the brief’s 59 plus the Help index itself plus Traffic (1.30.5)', () => {
-    expect(GUIDES).toHaveLength(61)
+  it('has 76 guides: the brief’s 59 plus the Help index itself plus Traffic (1.30.5) plus the two Master Scan guides (1.30.11) plus the six mode guides (1.30.12) plus CVE watch (1.30.13) plus NetExec (1.32.1) plus BloodHound (1.33.0) plus Nuclei Full (1.33.1) plus Traceroute (1.34.0) plus RADIUS server (1.37.0) plus TACACS+ server (1.38.0)', () => {
+    expect(GUIDES).toHaveLength(76)
+  })
+
+  it('lightweight GUIDE_TITLES metadata matches the full registry (1.35.3 lazy help)', () => {
+    expect(GUIDE_TITLES).toEqual(Object.fromEntries(GUIDES.map((g) => [g.id, g.title])))
   })
 
   it('has no duplicate ids', () => {
@@ -50,7 +55,7 @@ describe('guide shape', () => {
       expect(g.subtitle.trim()).not.toBe('')
       expect(g.route).toMatch(/^\//)
       expect(GUIDE_GROUPS).toContain(g.group)
-      expect(g.versionLine).toContain('Updated 5 December 2026')
+      expect(g.versionLine).toMatch(/Updated [0-9]+ December 2026/)
     }
   })
 
@@ -68,7 +73,7 @@ describe('guide shape', () => {
   it('non-engine guides carry the app version line', () => {
     for (const g of GUIDES) {
       if (g.id in ENGINE_CONFIGS) continue
-      expect(g.versionLine).toContain('Guide covers MosNIC 1.30.10')
+      expect(g.versionLine).toContain('Guide covers MosNIC 1.38.0')
     }
   })
 })
@@ -101,6 +106,19 @@ describe('registry completeness', () => {
     expect(guideIdForPath('/devices/42')).toBe('host-detail')
     expect(guideIdForPath('/firewall/7')).toBe('firewall-detail')
     expect(guideIdForPath('/nmap')).toBe('new-scan')
+    // 1.30.12 mode routes resolve to their own guides.
+    expect(guideIdForPath('/nuclei-safe')).toBe('nuclei-safe')
+    expect(guideIdForPath('/zap-active')).toBe('zap-active')
+    expect(guideIdForPath('/metasploit-check')).toBe('metasploit-check')
+    expect(guideIdForPath('/metasploit-prove')).toBe('metasploit-prove')
+    expect(guideIdForPath('/metasploit-full')).toBe('metasploit-full')
+    expect(guideIdForPath('/default-creds')).toBe('default-creds')
+    expect(guideIdForPath('/cve-watch')).toBe('cve-watch')
+    expect(guideIdForPath('/netexec')).toBe('netexec')
+    expect(guideIdForPath('/bloodhound')).toBe('bloodhound')
+    expect(guideIdForPath('/traceroute')).toBe('traceroute')
+    expect(guideIdForPath('/master-scans')).toBe('master-scan')
+    expect(guideIdForPath('/master-scans/abc123')).toBe('master-scan-detail')
     expect(guideIdForPath('/firewall')).toBe('firewall-page')
     expect(guideIdForPath('/firewall-engine')).toBe('firewall')
     expect(guideIdForPath('/login')).toBeNull()

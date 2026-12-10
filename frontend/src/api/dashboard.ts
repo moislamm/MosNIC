@@ -22,6 +22,13 @@ export type WidgetKind = 'range-aware' | 'current-state' | 'tool'
 export type DisplayMode = 'stats' | 'graphical' | 'both'
 export const DISPLAY_MODES: DisplayMode[] = ['stats', 'graphical', 'both']
 
+/** Chart type (1.30.20): the picture form a chartable widget draws.
+ *  Only the forms a widget's data can honestly draw are offered
+ *  (registry `chart_types`); trend is the area chart, line the same
+ *  series without the fill. */
+export type ChartType = 'pie' | 'bar' | 'line' | 'trend'
+export const CHART_TYPES: ChartType[] = ['pie', 'bar', 'line', 'trend']
+
 /** Text size (1.24.0, §4; 1.26.0 numeric): per widget, in px —
  *  10/12/14/16/18/20, steps of 2, agreed with the user 2026-12-03
  *  (the 1.24.0 S/M/L steps felt flat). 14 is the default, exactly
@@ -60,8 +67,8 @@ export interface WidgetEntry {
   visible: boolean
   size: [number, number]
   label: string
-  /** False only for a widget whose feature has not landed yet
-   *  (Master Scan) — it renders "not available yet" and is never
+  /** False only for a widget whose feature has not landed yet —
+   *  it renders "not available yet" and is never
    *  permission-gated. Absent means true. */
   available?: boolean
   /** When present, the widget is permitted when the caller holds ANY
@@ -76,6 +83,11 @@ export interface WidgetEntry {
   modes?: DisplayMode[]
   /** The mode rendered when the layout stores none for this widget. */
   default_display?: DisplayMode
+  /** Chart forms the widget offers (1.30.20); absent/empty means no
+   *  chart choice. The server sends this from the registry. */
+  chart_types?: ChartType[]
+  /** The chart form rendered when the layout stores none. */
+  default_chart_type?: ChartType
 }
 
 export type CustomWidgetType = 'note' | 'rss' | 'links'
@@ -122,6 +134,9 @@ export interface DashboardLayout {
   display: Record<string, DisplayMode>
   /** Text size per widget (1.24.0): only non-Medium choices stored. */
   text_size: Record<string, TextSize>
+  /** Chart type per widget (1.30.20): only non-default choices are
+   *  stored — a missing entry means the widget's default chart. */
+  chart_type: Record<string, ChartType>
 }
 
 /** Text-size scale (1.24.0, brief §4 D3; 1.26.0 numeric): one table
@@ -145,11 +160,13 @@ export const TEXT_SIZE_SCALE: Record<
 }
 
 /** Display modes a widget offers, resolved from the entry (server
- *  registry) with the key-based fallback for entries that predate
- *  the field. */
+ *  registry) with the fallback-registry mirror for entries that
+ *  predate the field. An explicit server value always wins. */
 export function entryModes(entry: WidgetEntry): DisplayMode[] {
   if (entry.modes && entry.modes.length > 0)
     return entry.modes.filter((m) => DISPLAY_MODES.includes(m))
+  const def = FALLBACK_REGISTRY.find((w) => w.key === entry.key)
+  if (def?.modes && def.modes.length > 0) return def.modes
   if (entry.key === 'posture' || entry.key.startsWith('chart-'))
     return ['stats', 'graphical', 'both']
   return ['stats']
@@ -159,6 +176,8 @@ export function entryModes(entry: WidgetEntry): DisplayMode[] {
 export function entryDefaultDisplay(entry: WidgetEntry): DisplayMode {
   const modes = entryModes(entry)
   if (entry.default_display && modes.includes(entry.default_display)) return entry.default_display
+  const def = FALLBACK_REGISTRY.find((w) => w.key === entry.key)
+  if (def?.default_display && modes.includes(def.default_display)) return def.default_display
   if (entry.key === 'posture') return 'both'
   return modes.includes('graphical') ? 'graphical' : 'stats'
 }
@@ -170,6 +189,39 @@ export function displayModeFor(layout: DashboardLayout, entry: WidgetEntry): Dis
   const modes = entryModes(entry)
   if (stored && modes.includes(stored)) return stored
   return entryDefaultDisplay(entry)
+}
+
+/** Chart forms a widget offers (1.30.20), resolved from the entry
+ *  (server registry) with the fallback mirror for entries that
+ *  predate the field. An explicit server list — even an empty one —
+ *  always wins; a widget with no chart forms offers no choice. */
+export function entryChartTypes(entry: WidgetEntry): ChartType[] {
+  if (Array.isArray(entry.chart_types))
+    return entry.chart_types.filter((c) => CHART_TYPES.includes(c))
+  const def = FALLBACK_REGISTRY.find((w) => w.key === entry.key)
+  return def?.chart_types ? [...def.chart_types] : []
+}
+
+/** The chart form a widget renders with when the layout stores
+ *  none, or null when it offers no chart choice. */
+export function entryDefaultChartType(entry: WidgetEntry): ChartType | null {
+  const types = entryChartTypes(entry)
+  if (types.length === 0) return null
+  if (entry.default_chart_type && types.includes(entry.default_chart_type))
+    return entry.default_chart_type
+  const def = FALLBACK_REGISTRY.find((w) => w.key === entry.key)
+  if (def?.default_chart_type && types.includes(def.default_chart_type))
+    return def.default_chart_type
+  return types[0]
+}
+
+/** Effective chart type for a widget: the stored choice when it is
+ *  one the widget offers, else the widget's default (null when the
+ *  widget offers no chart choice). */
+export function chartTypeFor(layout: DashboardLayout, entry: WidgetEntry): ChartType | null {
+  const stored = layout.chart_type?.[entry.key]
+  if (stored && entryChartTypes(entry).includes(stored)) return stored
+  return entryDefaultChartType(entry)
 }
 
 /** Effective text size for a widget: the stored choice, else 14.
@@ -428,26 +480,29 @@ export const ROW_SPAN_CLASS: Record<number, string> = {
 
 /** Fallback registry (brief §3) — used only when GET /dashboard/widgets 404s. */
 export const FALLBACK_REGISTRY: Omit<WidgetEntry, 'visible' | 'size' | 'label'>[] = [
-  { key: 'kpi-total-devices', title: 'Total Devices', permission: 'dashboard.view', kind: 'current-state', sizes: [[1, 1]], default_size: [1, 1], scope: 'global' },
-  { key: 'kpi-active-hosts', title: 'Active Hosts', permission: 'dashboard.view', kind: 'current-state', sizes: [[1, 1]], default_size: [1, 1], scope: 'global' },
-  { key: 'kpi-open-ports', title: 'Open Ports', permission: 'dashboard.view', kind: 'current-state', sizes: [[1, 1]], default_size: [1, 1], scope: 'global' },
-  { key: 'kpi-services', title: 'Services', permission: 'dashboard.view', kind: 'current-state', sizes: [[1, 1]], default_size: [1, 1], scope: 'global' },
-  { key: 'kpi-scans', title: 'Scans', permission: 'dashboard.view', kind: 'range-aware', sizes: [[1, 1]], default_size: [1, 1], scope: 'global' },
-  { key: 'kpi-vulnerabilities', title: 'Vulnerabilities', permission: 'dashboard.view', kind: 'range-aware', sizes: [[1, 1]], default_size: [1, 1], scope: 'global' },
-  { key: 'kpi-unknown-devices', title: 'Unknown Devices', permission: 'dashboard.view', kind: 'current-state', sizes: [[1, 1]], default_size: [1, 1], scope: 'global' },
-  { key: 'posture', title: 'Security posture', permission: 'dashboard.view', kind: 'current-state', sizes: [[2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 2] },
-  { key: 'vuln-summary', title: 'Vulnerabilities', permission: 'findings.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 2] },
-  { key: 'chart-hosts-discovered', title: 'Hosts discovered', permission: 'dashboard.view', kind: 'range-aware', sizes: [[2, 1], [3, 1], [3, 2], [6, 1]], default_size: [3, 2] },
-  { key: 'chart-top-ports', title: 'Top open ports', permission: 'dashboard.view', kind: 'current-state', sizes: [[2, 1], [3, 1], [3, 2], [6, 1]], default_size: [3, 2] },
-  { key: 'chart-os', title: 'OS distribution', permission: 'dashboard.view', kind: 'current-state', sizes: [[2, 1], [3, 1], [3, 2], [6, 1]], default_size: [3, 2] },
-  { key: 'chart-scan-outcomes', title: 'Scan outcomes', permission: 'dashboard.view', kind: 'range-aware', sizes: [[2, 1], [3, 1], [3, 2], [6, 1]], default_size: [3, 2] },
-  { key: 'chart-severity-donut', title: 'Findings by severity', permission: 'findings.view', kind: 'range-aware', sizes: [[2, 1], [3, 1], [3, 2], [6, 1]], default_size: [3, 2] },
-  { key: 'chart-top-services', title: 'Top services', permission: 'dashboard.view', kind: 'current-state', sizes: [[2, 1], [3, 1], [3, 2], [6, 1]], default_size: [3, 2] },
+  { key: 'kpi-total-devices', title: 'Total Devices', permission: 'dashboard.view', kind: 'current-state', sizes: [[1, 1], [2, 1]], default_size: [1, 1], scope: 'global' },
+  { key: 'kpi-active-hosts', title: 'Active Hosts', permission: 'dashboard.view', kind: 'current-state', sizes: [[1, 1], [2, 1]], default_size: [1, 1], scope: 'global' },
+  { key: 'kpi-open-ports', title: 'Open Ports', permission: 'dashboard.view', kind: 'current-state', sizes: [[1, 1], [2, 1]], default_size: [1, 1], scope: 'global' },
+  { key: 'kpi-services', title: 'Services', permission: 'dashboard.view', kind: 'current-state', sizes: [[1, 1], [2, 1]], default_size: [1, 1], scope: 'global' },
+  { key: 'kpi-scans', title: 'Scans', permission: 'dashboard.view', kind: 'range-aware', sizes: [[1, 1], [2, 1]], default_size: [1, 1], scope: 'global' },
+  { key: 'kpi-vulnerabilities', title: 'Vulnerabilities', permission: 'dashboard.view', kind: 'range-aware', sizes: [[1, 1], [2, 1]], default_size: [1, 1], scope: 'global' },
+  { key: 'kpi-unknown-devices', title: 'Unknown Devices', permission: 'dashboard.view', kind: 'current-state', sizes: [[1, 1], [2, 1]], default_size: [1, 1], scope: 'global' },
+  { key: 'posture', title: 'Security posture', permission: 'dashboard.view', kind: 'current-state', sizes: [[2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 2], modes: ['stats', 'graphical', 'both'], default_display: 'both', chart_types: ['trend', 'line', 'bar'], default_chart_type: 'trend' },
+  { key: 'vuln-summary', title: 'Vulnerabilities (summary + by source)', permission: 'findings.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 2] },
+  { key: 'chart-hosts-discovered', title: 'Hosts discovered', permission: 'dashboard.view', kind: 'range-aware', sizes: [[2, 1], [3, 1], [3, 2], [6, 1]], default_size: [3, 2], modes: ['stats', 'graphical', 'both'], default_display: 'graphical', chart_types: ['trend', 'line', 'bar'], default_chart_type: 'trend' },
+  { key: 'chart-top-ports', title: 'Top open ports', permission: 'dashboard.view', kind: 'current-state', sizes: [[2, 1], [3, 1], [3, 2], [6, 1]], default_size: [3, 2], modes: ['stats', 'graphical', 'both'], default_display: 'graphical', chart_types: ['bar', 'pie'], default_chart_type: 'bar' },
+  { key: 'chart-os', title: 'OS distribution', permission: 'dashboard.view', kind: 'current-state', sizes: [[2, 1], [3, 1], [3, 2], [6, 1]], default_size: [3, 2], modes: ['stats', 'graphical', 'both'], default_display: 'graphical', chart_types: ['pie', 'bar'], default_chart_type: 'pie' },
+  { key: 'chart-scan-outcomes', title: 'Scan outcomes', permission: 'dashboard.view', kind: 'range-aware', sizes: [[2, 1], [3, 1], [3, 2], [6, 1]], default_size: [3, 2], modes: ['stats', 'graphical', 'both'], default_display: 'graphical', chart_types: ['pie', 'bar'], default_chart_type: 'pie' },
+  { key: 'chart-severity-donut', title: 'Findings by severity', permission: 'findings.view', kind: 'range-aware', sizes: [[2, 1], [3, 1], [3, 2], [6, 1]], default_size: [3, 2], modes: ['stats', 'graphical', 'both'], default_display: 'graphical', chart_types: ['pie', 'bar'], default_chart_type: 'pie' },
+  { key: 'chart-top-services', title: 'Top services', permission: 'dashboard.view', kind: 'current-state', sizes: [[2, 1], [3, 1], [3, 2], [6, 1]], default_size: [3, 2], modes: ['stats', 'graphical', 'both'], default_display: 'graphical', chart_types: ['bar', 'pie'], default_chart_type: 'bar' },
   { key: 'activity-feed', title: 'Recent activity', permission: 'dashboard.view', kind: 'range-aware', sizes: [[1, 2], [2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 3] },
   { key: 'latest-devices', title: 'Latest devices', permission: 'dashboard.view', kind: 'current-state', sizes: [[1, 2], [2, 2], [3, 2]], default_size: [3, 2] },
   { key: 'engine-status', title: 'Engine status', permission: 'dashboard.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2], engine_permissions: ['whatweb.view', 'nikto.view', 'findings.view', 'scans.view'] },
   { key: 'netbox-lookup', title: 'NetBox lookup', permission: 'inventory.view', kind: 'tool', sizes: [[2, 1], [3, 2], [6, 1]], default_size: [3, 2] },
-  { key: 'master-scan-progress', title: 'Master Scan progress', permission: 'masterscan.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2], available: false },
+  { key: 'netbox-writeback', title: 'NetBox write-back', permission: 'netbox.view', kind: 'current-state', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2] },
+  { key: 'radius-server', title: 'RADIUS server', permission: 'radius_server.view', kind: 'current-state', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2] },
+  { key: 'tacacs-server', title: 'TACACS+ server', permission: 'tacacs.view', kind: 'current-state', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2] },
+  { key: 'master-scan-progress', title: 'Master Scan progress', permission: 'masterscan.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2], available: true },
   { key: 'upcoming-scans', title: 'Upcoming scheduled scans', permission: 'schedules.manage', kind: 'current-state', sizes: [[2, 1], [2, 2], [3, 2]], default_size: [3, 2] },
   // Engine summary widgets (1.17.7): one per tabbed engine, scoped
   // to its own tab (and addable on Global). Sizes Large/Grand/Tower/
@@ -465,18 +520,43 @@ export const FALLBACK_REGISTRY: Omit<WidgetEntry, 'visible' | 'size' | 'label'>[
   { key: 'engine-ffuf-summary', title: 'ffuf summary', permission: 'ffuf.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 2], scope: 'ffuf' },
   { key: 'engine-snmp-summary', title: 'SNMP summary', permission: 'snmp.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 2], scope: 'snmp' },
   { key: 'engine-prowler-summary', title: 'Prowler summary', permission: 'prowler.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 2], scope: 'prowler' },
+  // 1.32.0 NetExec summary widget, scoped to its own tab.
+  { key: 'engine-netexec-summary', title: 'NetExec summary', permission: 'netexec.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 2], scope: 'netexec' },
+  // 1.33.0 BloodHound summary widget, scoped to its own tab.
+  { key: 'engine-bloodhound-summary', title: 'BloodHound summary', permission: 'bloodhound.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 2], scope: 'bloodhound' },
+  // 1.34.0 Traceroute summary widget, scoped to its own tab.
+  { key: 'engine-traceroute-summary', title: 'Traceroute summary', permission: 'traceroute.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3], [6, 2]], default_size: [3, 2], scope: 'traceroute' },
   // 1.28.0 patch tracking: counts by patch state, gated by
   // patch.view, current-state (not range-aware — patch status is a
   // now-view, not a trend). Not in any default layout.
-  { key: 'patch-status', title: 'Patch status', permission: 'patch.view', kind: 'current-state', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2] },
+  { key: 'patch-status', title: 'Patch status', permission: 'patch.view', kind: 'current-state', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2], modes: ['stats', 'graphical', 'both'], default_display: 'stats', chart_types: ['pie', 'bar'], default_chart_type: 'pie' },
   // 1.30.0 audit G10: config-drift, syslog-ingest and flow summary
   // widgets — same shape as patch-status (current-state, not
   // range-aware), gated by their engine's .view permission.
   // 1.30.1 D2: all three are scoped to the "Deep Discovery" tab
   // (and addable on Global, like an engine-summary widget).
-  { key: 'config-drift-summary', title: 'Config drift', permission: 'config_drift.view', kind: 'current-state', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2], scope: 'deep-discovery' },
-  { key: 'syslog-ingest', title: 'Syslog ingest', permission: 'syslog_ingest.view', kind: 'current-state', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2], scope: 'deep-discovery' },
-  { key: 'flow-summary', title: 'Flow', permission: 'flow.view', kind: 'current-state', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2], scope: 'deep-discovery' },
+  { key: 'config-drift-summary', title: 'Config drift', permission: 'config_drift.view', kind: 'current-state', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2], scope: 'deep-discovery', modes: ['stats', 'graphical', 'both'], default_display: 'stats', chart_types: ['pie', 'bar'], default_chart_type: 'pie' },
+  { key: 'syslog-ingest', title: 'Syslog ingest', permission: 'syslog_ingest.view', kind: 'current-state', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2], scope: 'deep-discovery', modes: ['stats', 'graphical', 'both'], default_display: 'stats', chart_types: ['trend', 'line', 'bar'], default_chart_type: 'trend' },
+  { key: 'flow-summary', title: 'Flow', permission: 'flow.view', kind: 'current-state', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2], scope: 'deep-discovery', modes: ['stats', 'graphical', 'both'], default_display: 'stats', chart_types: ['trend', 'line', 'bar'], default_chart_type: 'trend' },
+  // 1.30.5 NetFlow traffic widgets (traffic.view, scope all) — in
+  // the server registry since 1.30.5; the mirror gains them in
+  // 1.30.20 (it was stale at 38 and they never rendered).
+  { key: 'traffic-top-talkers', title: 'Top talkers (traffic)', permission: 'traffic.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2], modes: ['stats', 'graphical', 'both'], default_display: 'both', chart_types: ['bar', 'pie'], default_chart_type: 'bar' },
+  { key: 'traffic-top-apps', title: 'Top applications (traffic)', permission: 'traffic.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2], modes: ['stats', 'graphical', 'both'], default_display: 'both', chart_types: ['bar', 'pie'], default_chart_type: 'bar' },
+  { key: 'traffic-over-time', title: 'Traffic over time', permission: 'traffic.view', kind: 'range-aware', sizes: [[2, 1], [3, 1], [3, 2], [6, 1]], default_size: [3, 2], modes: ['stats', 'graphical', 'both'], default_display: 'graphical', chart_types: ['trend', 'line', 'bar'], default_chart_type: 'line' },
+  { key: 'traffic-top-domains', title: 'Top domains (traffic)', permission: 'traffic.view', kind: 'range-aware', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2], modes: ['stats', 'graphical', 'both'], default_display: 'both', chart_types: ['bar', 'pie'], default_chart_type: 'bar' },
+  // 1.30.20: seven more Deep Discovery method widgets (scope
+  // deep-discovery, like the three 1.30.0 widgets) plus threat
+  // feeds and the network map (scope all). All start hidden.
+  { key: 'neighbours-summary', title: 'Neighbours', permission: 'neighbours.view', kind: 'current-state', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2], scope: 'deep-discovery' },
+  { key: 'firewall-summary', title: 'Firewall', permission: 'firewall.view', kind: 'current-state', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2], scope: 'deep-discovery' },
+  { key: 'sweep-summary', title: 'LAN sweep', permission: 'sweep.view', kind: 'current-state', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2], scope: 'deep-discovery' },
+  { key: 'wmi-summary', title: 'WMI', permission: 'wmi.view', kind: 'current-state', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2], scope: 'deep-discovery' },
+  { key: 'zeroconf-summary', title: 'mDNS / SSDP', permission: 'zeroconf.view', kind: 'current-state', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2], scope: 'deep-discovery' },
+  { key: 'banner-summary', title: 'Banner', permission: 'banner.view', kind: 'current-state', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2], scope: 'deep-discovery' },
+  { key: 'correlation-summary', title: 'Correlation', permission: 'correlation.view', kind: 'current-state', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2], scope: 'deep-discovery' },
+  { key: 'ioc-summary', title: 'Threat feeds', permission: 'findings.view', kind: 'current-state', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2], scope: 'all' },
+  { key: 'topology-summary', title: 'Network map', permission: 'inventory.view', kind: 'current-state', sizes: [[2, 2], [3, 2], [3, 3]], default_size: [3, 2], scope: 'all' },
 ]
 
 /**
@@ -508,6 +588,9 @@ export const DASHBOARD_TABS: { slug: string; label: string; perm: string; hideWh
   { slug: 'ffuf', label: 'ffuf', perm: 'ffuf.view' },
   { slug: 'snmp', label: 'SNMP', perm: 'snmp.view' },
   { slug: 'prowler', label: 'Prowler', perm: 'prowler.view', hideWhenOff: 'prowler' },
+  { slug: 'netexec', label: 'NetExec', perm: 'netexec.view', hideWhenOff: 'netexec' },
+  { slug: 'bloodhound', label: 'BloodHound', perm: 'bloodhound.view', hideWhenOff: 'bloodhound' },
+  { slug: 'traceroute', label: 'Traceroute', perm: 'traceroute.view', hideWhenOff: 'traceroute' },
   { slug: 'deep-discovery', label: 'Deep Discovery', perm: 'dashboard.view' },
 ]
 
@@ -617,21 +700,20 @@ export const DEFAULT_LAYOUT: DashboardLayout = {
   order: [],
   display: {},
   text_size: {},
+  chart_type: {},
 }
 
-// Display modes (1.24.0): the six chart widgets + posture offer all
-// three; everything else is stats-only. Defaults: chart widgets
-// graphical, posture both — mirroring the server registry.
+// Display modes + chart types: entries that declare them above
+// keep them (explicit registry values are never overwritten); the
+// rest are stats-only with no chart choice. Chart widgets default
+// to graphical and posture to both, mirroring the server registry.
 for (const w of FALLBACK_REGISTRY) {
-  if (w.key === 'posture') {
-    w.modes = ['stats', 'graphical', 'both']
-    w.default_display = 'both'
-  } else if (w.key.startsWith('chart-')) {
-    w.modes = ['stats', 'graphical', 'both']
-    w.default_display = 'graphical'
-  } else {
-    w.modes = ['stats']
-    w.default_display = 'stats'
+  if (!w.modes) {
+    if (w.key === 'posture' || w.key.startsWith('chart-')) w.modes = ['stats', 'graphical', 'both']
+    else w.modes = ['stats']
+  }
+  if (!w.default_display) {
+    w.default_display = w.key === 'posture' ? 'both' : w.modes.includes('graphical') ? 'graphical' : 'stats'
   }
 }
 
@@ -670,7 +752,7 @@ export function parseLayout(raw: unknown): DashboardLayout {
   // hidden. A stored value is parsed as before — a stored row with
   // hidden: [] is a user who chose to show everything, not a default.
   if (raw === undefined || raw === null || raw === '') {
-    return { hidden: [...DEFAULT_LAYOUT.hidden], sizes: {}, labels: {}, order: [], display: {}, text_size: {} }
+    return { hidden: [...DEFAULT_LAYOUT.hidden], sizes: {}, labels: {}, order: [], display: {}, text_size: {}, chart_type: {} }
   }
   const v = parseSettingValue<Partial<DashboardLayout>>(raw, {})
   const registryKeys = new Set(FALLBACK_REGISTRY.map((w) => w.key))
@@ -689,6 +771,21 @@ export function parseLayout(raw: unknown): DashboardLayout {
       if (registryKeys.has(k) && size !== null && size !== DEFAULT_TEXT_SIZE) text_size[k] = size
     }
   }
+  // Chart type (1.30.20): silent-drop, exactly like the backend —
+  // unknown widget, unknown value, a form the widget does not
+  // offer, or the widget's default (implicit) never survives a
+  // parse, and never fails the whole layout.
+  const chart_type: Record<string, ChartType> = {}
+  if (v.chart_type && typeof v.chart_type === 'object') {
+    for (const [k, c] of Object.entries(v.chart_type as Record<string, unknown>)) {
+      const def = FALLBACK_REGISTRY.find((w) => w.key === k)
+      if (!def || typeof c !== 'string' || !CHART_TYPES.includes(c as ChartType)) continue
+      const offered = def.chart_types ?? []
+      if (!offered.includes(c as ChartType)) continue
+      if (c === def.default_chart_type) continue
+      chart_type[k] = c as ChartType
+    }
+  }
   return {
     hidden: Array.isArray(v.hidden) ? v.hidden.map(String) : [],
     sizes: v.sizes && typeof v.sizes === 'object' ? (v.sizes as Record<string, [number, number]>) : {},
@@ -696,6 +793,7 @@ export function parseLayout(raw: unknown): DashboardLayout {
     order: normaliseOrder(v.order),
     display,
     text_size,
+    chart_type,
   }
 }
 
@@ -791,6 +889,13 @@ export function normaliseWidgetsResponse(data: unknown, layout: DashboardLayout)
       typeof w?.default_display === 'string' && DISPLAY_MODES.includes(w.default_display as DisplayMode)
         ? (w.default_display as DisplayMode)
         : def.default_display
+    const chartTypes = Array.isArray(w?.chart_types)
+      ? (w.chart_types as ChartType[]).filter((c) => CHART_TYPES.includes(c))
+      : def.chart_types
+    const defaultChartType =
+      typeof w?.default_chart_type === 'string' && CHART_TYPES.includes(w.default_chart_type as ChartType)
+        ? (w.default_chart_type as ChartType)
+        : def.default_chart_type
     return {
       key: def.key,
       title: typeof w?.title === 'string' && w.title ? (w.title as string) : def.title,
@@ -806,6 +911,8 @@ export function normaliseWidgetsResponse(data: unknown, layout: DashboardLayout)
       scope,
       modes: modes && modes.length > 0 ? modes : def.modes,
       default_display: defaultDisplay,
+      chart_types: chartTypes,
+      default_chart_type: defaultChartType,
     }
   })
   const custom: CustomWidget[] = (rawCustom as CustomWidget[]).filter(
@@ -822,8 +929,9 @@ export function normaliseWidgetsResponse(data: unknown, layout: DashboardLayout)
  * be held. The render filter AND the save path must both use this —
  * `hasPermission(w.permission)` alone is wrong for engine-status
  * (permission is dashboard.view, gating is per engine) and for
- * master-scan-progress (masterscan.view does not exist yet, so a plain
- * check would hide a widget that must render "not available yet").
+ * master-scan-progress: available since 1.30.20 (the component
+ * handles the engine-off 403 and the empty state), so it is gated
+ * on masterscan.view like any other widget.
  */
 export function widgetPermitted(
   entry: WidgetEntry,

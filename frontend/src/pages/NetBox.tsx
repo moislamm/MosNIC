@@ -5,6 +5,7 @@ import type { Scan } from '../api/types'
 import { Badge, Button, Card, CardHeader, EmptyState, ErrorBox, Field, Skeleton, inputCls, statusColor, useToast } from '../components/ui'
 import { PageHeader } from '../components/Layout'
 import { HelpGuideLink } from '../components/HelpGuide'
+import NetBoxWriteback from './NetBoxWriteback'
 
 /** NetBox browser (read-only): lists devices from the user's own NetBox
  *  instance and turns a selection into scan targets. The NetBox API
@@ -168,7 +169,7 @@ export default function NetBox() {
   // Tab state lives in the URL (?tab=lookup&q=...) so a lookup link
   // can be shared and the back button works (brief §5).
   const [params, setParams] = useSearchParams()
-  const tab = params.get('tab') === 'lookup' ? 'lookup' : 'devices'
+  const tab = params.get('tab') === 'lookup' ? 'lookup' : params.get('tab') === 'writeback' ? 'writeback' : 'devices'
   const [status, setStatus] = useState<NetBoxStatus | null>(null)
   const [devices, setDevices] = useState<NetBoxDevice[]>([])
   const [total, setTotal] = useState(0)
@@ -303,7 +304,7 @@ export default function NetBox() {
     <div>
       <PageHeader
         title="NetBox"
-        sub="Browse your NetBox device inventory (read-only) and scan the devices you pick"
+        sub="Browse NetBox, look up IPAM, and write SNMP/CDP/LLDP discoveries back (review-first, off by default)"
         actions={<HelpGuideLink guideId="netbox" />}
       />
       {error && <ErrorBox message={error} />}
@@ -354,16 +355,31 @@ export default function NetBox() {
               IPAM lookup is disabled (System settings → NetBox)
             </span>
           )}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'writeback'}
+            onClick={() => setParams({ tab: 'writeback' }, { replace: true })}
+            className={
+              tab === 'writeback'
+                ? 'border-b-2 border-teal-600 px-3 py-2 text-sm font-medium text-teal-700 dark:text-teal-300'
+                : 'px-3 py-2 text-sm text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'
+            }
+          >
+            Write-back
+          </button>
         </div>
       )}
 
-      {status && !status.configured ? (
+      {status && !status.configured && tab !== 'writeback' ? (
         <Card className="p-5">
           <EmptyState
             title="NetBox is not configured"
             sub="Connect your NetBox in My settings → Integrations — NetBox, or ask a superadmin to set the shared system connection in System settings → NetBox — system default."
           />
         </Card>
+      ) : tab === 'writeback' ? (
+        <NetBoxWriteback />
       ) : tab === 'lookup' && status?.lookup_enabled !== false ? (
         <NetBoxLookup />
       ) : (

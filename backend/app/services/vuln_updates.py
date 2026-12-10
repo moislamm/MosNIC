@@ -879,6 +879,23 @@ _ENGINE_VERSION_SOURCES = (
     ("subfinder", "subfinder", "github",
      "https://api.github.com/repos/projectdiscovery/subfinder/releases/latest",
      ("tag_name",)),
+    # 1.32.0 NetExec: newest GitHub release vs the pinned nxc
+    # version (ENGINE_SPECS). Update arrives on scanner-image
+    # rebuild — never in place (brief §2.10).
+    ("netexec", "NetExec", "github",
+     "https://api.github.com/repos/Pennyw0rth/NetExec/releases/latest",
+     ("tag_name",)),
+    # 1.33.0 BloodHound CE: newest GitHub release vs the pinned CE
+    # image version (ENGINE_SPECS 9.10.1). Update arrives on image
+    # bump — never in place.
+    ("bloodhound", "BloodHound CE", "github",
+     "https://api.github.com/repos/SpecterOps/BloodHound/releases/latest",
+     ("tag_name",)),
+    # 1.34.0 Traceroute: deliberately NO entry here. The probe tool
+    # is a native scanner-image binary (like masscan/zmap/snmp), not
+    # a PyPI/GitHub-pinned release, so there is no upstream version
+    # to check — its Updates row comes from ENGINE_SPECS in
+    # _data_sources below and changes only on scanner-image rebuild.
 )
 
 
@@ -1595,6 +1612,11 @@ def _data_sources(last_run: dict | None,
                 elif _vc.get("error") and _e_status == "never_run":
                     _e_note += (f" (Newest-version check failed: "
                                 f"{_vc.get('error')})")
+        if _slug == "traceroute" and _e_status != "failed":
+            # 1.34.0: native scanner-image tool — no in-place or
+            # upstream-release update path (see _ENGINE_VERSION_SOURCES).
+            _e_note = (_e_note + " Native tool in the scanner image — "
+                       "it changes only when the image is rebuilt.")
         rows.append(_source_row(
             _slug, _label, _e_last, _detail, _e_status, _e_note,
             error=_rec.get("error") if _e_status == "failed" else None))

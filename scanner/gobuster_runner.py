@@ -224,7 +224,7 @@ def run_gobuster_run(run_id: str, *, db_factory=None, secrets: dict | None = Non
                         "module": "gobuster-sensitive-path",
                     })
         if findings:
-            store_findings_for_engine(db, findings, "gobuster")
+            store_findings_for_engine(db, findings, "gobuster", engine_run_id=run.id)
         record_engine_version(db, "gobuster", GOBUSTER_VERSION,
                               f"Gobuster {GOBUSTER_VERSION}", status="current")
         return finish_run(db, run, counts={

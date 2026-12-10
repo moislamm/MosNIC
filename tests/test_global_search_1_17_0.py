@@ -226,15 +226,15 @@ def test_device_by_vendor(client, auth_headers):
 
 def test_device_cap_five_and_show_all(client, auth_headers):
     _seed()
-    groups = _groups(client, auth_headers, "192.168.1.")
+    groups = _groups(client, auth_headers, "192.168.1")
     dev = groups["device"]
     # HA + six nodes = 7 matches; the ghost is archived, the printer
-    # is on another subnet so it does not match.
+    # is on .10 so it does not match.
     assert dev["total"] == 7
     assert len(dev["results"]) == 5
     assert dev["show_all"] == {
         "label": "Show all 7 devices",
-        "to": "/inventory?search=192.168.1."}
+        "to": "/inventory?search=192.168.1"}
 
 
 # --- Scans ------------------------------------------------------------------
@@ -329,7 +329,7 @@ def test_setting_by_title_key_and_keyword(client, auth_headers):
     assert row["anchor"] == "email"
     assert "smtp_provider" in row["subtitle"]
     groups = _groups(client, auth_headers, "radius")
-    assert groups["setting"]["results"][0]["title"] == "RADIUS authentication"
+    assert groups["setting"]["results"][0]["title"] == "Authentication"  # unified 1.36.0
     groups = _groups(client, auth_headers, "yahoo")
     assert groups["setting"]["results"][0]["title"] == "Email / SMTP"
     groups = _groups(client, auth_headers, "smtp_password")
@@ -360,7 +360,7 @@ def test_group_order_is_fixed(client, auth_headers):
     original six, so the six-kind order is untouched)."""
     _seed()
     fixed = ["page", "setting", "device", "scan", "finding", "report", "drift_finding"]
-    for q in ("192.168.1.18", "scan", "smtp", "192.168.1.", "Team leads",
+    for q in ("192.168.1.18", "scan", "smtp", "192.168.1", "Team leads",
               "nginx", "masscan"):
         kinds = _kinds_in_order(client, auth_headers, q)
         assert kinds == sorted(kinds, key=fixed.index), (q, kinds)
@@ -567,10 +567,9 @@ def _section_cards():
             r"<EngineRow \{\.\.\.engineRowProps\(\{ id: '([^']+)', name: '([^']+)'",
             src):
         out[m.group(1)] = m.group(2)
-    for m in re.finditer(
-            r"<Card id=\"section-totp\"[^>]*>[\s\S]{0,1500}?<h2[^>]*>([^<]+)</h2>",
-            src):
-        out["totp"] = m.group(1)
+    # 1.36.0: the TOTP policy moved into the unified Authentication
+    # SectionCard; the own-setup card (section-totp-own) is per-user,
+    # not a settings section, so it is not captured here.
     return out
 
 
@@ -607,13 +606,13 @@ def test_parity_pages():
         else:
             assert item["to"] in ("/", "/my-settings", "/help"), item
     # No extra entries except /profile (not in NAV_ITEMS by design)
-    # and the 14 dashboard-tab routes (1.17.7 + 1.30.1 D2, reached from
+    # and the dashboard-tab routes (1.17.7 + 1.30.1 D2, reached from
     # the tab strip, not the nav). Each tab route's label, perm and
     # hide_when_off must match the frontend's DASHBOARD_TABS, and the
     # backend TAB_ORDER must list the same slugs in the same order.
     from backend.app.services.dashboard_widgets import TAB_ORDER
     tabs = _dashboard_tabs()
-    assert len(tabs) == 14, tabs
+    assert len(tabs) == 17, tabs  # + Traceroute 1.34.0
     assert [t["slug"] for t in tabs] == TAB_ORDER, tabs
     tab_routes = {f"/dashboard/{t['slug']}" for t in tabs}
     extra = set(registry) - {i["to"] for i in nav}
@@ -680,44 +679,26 @@ def _nav_descs():
 
 
 def test_nav_engine_subgroups():
-    """1.17.3: every subgrouped nav row has a short plain-language
-    desc, and the subgroups are exactly the five in the brief — a
-    typo in a subgroup name would silently create a sixth heading.
-    1.27.0: Deep Discovery adds a sixth subgroup (its eight methods)
-    — the count moves 14 -> 22.
-    1.28.0: /ssh (SSH collector, Deep Discovery subgroup) and
-    /patches (Patch tracking, Discovery group, no subgroup — the same
-    carve-out as /syslog-ingest) bring the count 22 -> 24.
-    1.29.0: /config-drift (Config drift, Discovery group, no subgroup
-    — the /patches carve-out again) brings the count 24 -> 25.
-    1.30.5: /traffic (Traffic, Logs group, no subgroup — the
-    /syslog-ingest carve-out again) brings the count 25 -> 26."""
+    """1.30.12 engine re-arrangement: the D5 subgroup headings are
+    gone — engines are grouped by mode (Passive/Active Discovery in
+    NAV_GROUP_DEFS). Every desc-carrying row still has a short,
+    quote-free plain-language desc, and no row carries a subgroup.
+    The six mode entries bring the desc count 27 -> 33; CVE watch (1.30.13) makes 34."""
     descs = _nav_descs()
-    # 1.18.0: the Syslog ingest row (Logs group) is the 14th.
-    # 1.27.0: the eight Deep Discovery rows are the 15th-22nd.
-    # 1.28.0: /ssh is the 23rd, /patches the 24th.
-    # 1.29.0: /config-drift is the 25th.
-    # 1.30.5: /traffic is the 26th.
-    assert len(descs) == 26, descs
+    assert len(descs) == 38  # + Traceroute 1.34.0, descs
     assert set(descs) == {
         "/nmap", "/masscan", "/zmap", "/amass", "/subfinder", "/massdns",
         "/harvester", "/whatweb", "/nikto", "/gobuster", "/ffuf", "/snmp",
         "/prowler", "/syslog-ingest",
         "/neighbours", "/wmi", "/sweep", "/zeroconf", "/banner", "/flow",
         "/correlation", "/firewall", "/ssh", "/patches", "/config-drift",
-        "/traffic"}
-    # Rows without a subgroup are excluded: 1.18.0 /syslog-ingest is a
-    # top-level Logs page, not a subgrouped engine row.
-    assert {s for _, s in descs.values() if s is not None} == {
-        "Port scanning", "DNS & domains", "Web", "Network", "Cloud",
-        "Deep Discovery"}
+        "/traffic", "/master-scans", "/cve-watch",
+        "/nuclei-safe", "/nuclei-full", "/zap-active", "/metasploit-check",
+        "/metasploit-prove", "/metasploit-full", "/default-creds",
+        "/netexec", "/bloodhound", "/traceroute"}
+    assert {sub for _, sub in descs.values() if sub is not None} == set()
     for route, (desc, sub) in descs.items():
         assert desc, route
         assert 0 < len(desc) <= 80, (route, desc)
         assert "'" not in desc, (route, desc)
-        # /syslog-ingest, /patches, /config-drift and /traffic carry a
-        # desc but no subgroup: they are top-level/group pages, not
-        # subgrouped engine rows.
-        if route not in ("/syslog-ingest", "/patches", "/config-drift",
-                         "/traffic"):
-            assert sub, route
+        assert sub is None, route

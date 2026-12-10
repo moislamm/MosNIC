@@ -794,7 +794,7 @@ def test_engines_endpoint_lists_syslog_ingest(client, auth_headers):
     nav = (ROOT / "frontend/src/components/Layout.tsx").read_text()
     assert "{ to: '/syslog-ingest', label: 'Syslog ingest'" in nav
     assert "disabledWhenOff: 'syslog_ingest'" in nav
-    assert len([ln for ln in nav.splitlines() if "{ to: '" in ln]) == 56  # 43 + 8 Deep Discovery pages (1.27.0) + 2 for 1.28.0 (/patches + /ssh) + 1 for 1.29.0 (/config-drift) + 1 for 1.30.4 (/help) + 1 for 1.30.5 (/traffic)
+    assert len([ln for ln in nav.splitlines() if "{ to: '" in ln]) == 70  # + TACACS+ server 1.38.0; 43 + 8 Deep Discovery pages (1.27.0) + 2 for 1.28.0 (/patches + /ssh) + 1 for 1.29.0 (/config-drift) + 1 for 1.30.4 (/help) + 1 for 1.30.5 (/traffic) + 1 for 1.30.11 (/master-scans) + 6 mode entries (1.30.12) + 1 for 1.30.13 (/cve-watch)
 
 
 def test_syslog_graph_shape(db):

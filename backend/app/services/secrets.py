@@ -64,3 +64,28 @@ def secret_fingerprint(secret: str) -> str:
     """Display/dedup fingerprint only: sha256 hex, first 12 chars.
     Never a substitute for the secret itself."""
     return hashlib.sha256(secret.encode("utf-8")).hexdigest()[:12]
+
+
+def looks_like_fernet_token(value: str | None) -> bool:
+    """True when ``value`` is plausibly a Fernet token (urlsafe-b64
+    whose first decoded byte is the 0x80 version marker)."""
+    if not value:
+        return False
+    try:
+        raw = base64.urlsafe_b64decode(value.encode("utf-8"))
+    except Exception:
+        return False
+    return len(raw) > 57 and raw[0] == 0x80
+
+
+def decrypt_secret_or_legacy(value: str | None) -> str:
+    """Fernet-decrypt when possible; a non-Fernet value is legacy
+    plaintext (radius_secret before 1.36.0) and is used as-is — the
+    settings save path re-encrypts it. A Fernet-looking value that
+    fails decryption is unusable (SECRET_KEY rotated) -> ""."""
+    if not value:
+        return ""
+    plain = decrypt_secret(value)
+    if plain is not None:
+        return plain
+    return "" if looks_like_fernet_token(value) else value

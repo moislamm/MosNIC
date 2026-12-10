@@ -21,24 +21,20 @@ backend.
 3. **Self-contained auth.** The upgrader validates the JWT signature
    itself with the shared `SECRET_KEY` from `.env` (stdlib
    `hmac`/`hashlib`, no PyJWT). A token issued before the upgrade
-   stays valid for the rollback afterwards. Role: the backend
-   signs a `role` claim into its JWTs; the upgrader checks that
-   claim first and falls back to a read-only Postgres lookup
-   for tokens without one (see `UPGRADER_CONTRACT.md` §2).
+   stays valid for the rollback afterwards. Role: `role` claim if
+   present, else a read-only Postgres lookup (see
+   `UPGRADER_CONTRACT.md` §2 — the backend does not yet put a
+   `role` claim in its tokens; workstream 1 owes that).
 
 ## Endpoints
 
 | Method & path | Auth | Notes |
 |---|---|---|
 | `GET /health` | none | Liveness. |
-| `POST /snapshot` | superadmin JWT | Take a snapshot now → 202, async. |
 | `POST /upgrade` | superadmin JWT | `{bundle_path, target_version, snapshot_id?, operation_id?}` → 202, async. |
 | `POST /rollback` | superadmin JWT | `{snapshot_id, operation_id?}` → 202, async. |
-| `POST /msf-update` | superadmin JWT | Update the Metasploit image pin and recreate its container → 202, async. |
-| `POST /syslog/reload` | superadmin JWT | Reload the syslog receiver configuration → 202, async. |
 | `GET /status/{operation_id}` | superadmin JWT | `{state, step, log_lines, result}`. |
 | `GET /snapshots` | superadmin JWT | Verified snapshots, newest first. |
-| `GET /bundles` | superadmin JWT | Available release bundles. |
 
 Full request/response schemas, step lists, the snapshot format and
 the disk-guard/retention rules live in
@@ -52,9 +48,8 @@ root-equivalent control of the Docker host — that is precisely what
 rollback needs (stop/start/rebuild containers, restore the DB). It
 is contained by:
 
-- **No host port.** Reachable only via nginx (`/upgrader/` on
-  the published web ports) or from inside the `mosnic-net`
-  network. Internal port 8899 is not published.
+- **No host port.** Reachable only via nginx on the LAN (port 8080)
+  or from inside the `mosnic-net` network.
 - **Superadmin JWT on every request** except `/health`, validated
   against the shared `SECRET_KEY`; API keys are not accepted.
 - **Single-purpose, stdlib-only code** — no third-party
@@ -84,7 +79,7 @@ the server, so the HTTP path and the manual path cannot drift:
   `--dry-run` to print the steps without executing docker commands.
 - `prune-snapshots.sh` — retention (last 3 verified snapshots).
 
-## Running / debugging
+## Running / debugging on the server
 
 ```bash
 docker compose ps upgrader

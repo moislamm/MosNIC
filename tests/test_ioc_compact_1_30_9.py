@@ -260,3 +260,29 @@ def test_dict_from_store_round_trips():
     rebuilt["indicators"]["176.120.22.24"]["feeds"].append("botvrij")
     assert ioc.lookup_ioc(store, ip="176.120.22.24")[
         "matches"][0]["feeds"] == ["circl"]
+
+
+def test_lookup_ips_bulk_matches_lookup_ioc():
+    """1.30.16: bulk verdicts (topology map) must agree with the
+    single-IP lookup for exact, CIDR-contained, clean, private and
+    DNS-resolver addresses."""
+    cache = _gen_cache_dict(400)
+    cache["indicators"]["45.33.32.9"] = {
+        "value": "45.33.32.9", "type": "ip", "feeds": ["circl"],
+        "first_seen": "2026-08-14", "last_seen": "2026-08-14",
+        "c2_or_botnet": False, "context": {}}
+    cache["indicators"]["45.33.33.0/24"] = {
+        "value": "45.33.33.0/24", "type": "cidr", "feeds": ["drop"],
+        "first_seen": "2026-08-14", "last_seen": "2026-08-14",
+        "c2_or_botnet": False, "context": {}}
+    cache["fetched_at"] = "2026-12-07T00:00:00Z"
+    store = ioc._compact_from_dict(cache)
+    ips = ["45.33.32.9", "45.33.33.77", "45.33.34.77",
+           "192.168.1.10", "8.8.8.8", "45.33.32.156"]
+    bulk = ioc.lookup_ips_bulk(store, ips)
+    for ip in ips:
+        single = bool(ioc.lookup_ioc(store, ip=ip).get("found"))
+        assert bulk[ip] == single, ip
+    assert bulk["45.33.32.9"] is True
+    assert bulk["45.33.33.77"] is True
+    assert bulk["45.33.34.77"] is False

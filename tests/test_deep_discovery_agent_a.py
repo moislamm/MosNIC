@@ -254,7 +254,7 @@ def test_firewall_analysis_flags():
 
 def test_firewall_fingerprint_never_guesses():
     assert fingerprint_firewall("OPNsense 24.7", "OPNsense") == "opnsense"
-    assert fingerprint_firewall("pfSense 2.7", "pfSense") == "unknown"
+    assert fingerprint_firewall("pfSense 2.7", "pfSense") == "pfsense"  # 1.31.0 multi-vendor
     assert fingerprint_firewall("Linux", "Login") == "unknown"
     assert fingerprint_firewall() == "unknown"
 

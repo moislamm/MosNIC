@@ -148,3 +148,13 @@ rollback).
   `GET /api/v1/logs` (there is no `/api/v1/alerts` endpoint).
 - Container logs are the fallback audit trail:
   `docker compose logs backend nmap-scanner`.
+
+## AAA servers (RADIUS/TACACS+)
+
+Both servers are off by default, run only under explicit compose
+profiles, and must stay on a trusted LAN: legacy TACACS+ is
+obfuscation, not encryption. Bind `HOST_LAN_IP` to the LAN address,
+never WAN-forward UDP 1812/1813 or TCP 49, and keep a local
+break-glass admin on every network device. External login methods
+(RADIUS/TACACS+ client, Entra ID) are off by default and fall
+through to local accounts.

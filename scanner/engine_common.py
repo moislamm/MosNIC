@@ -267,16 +267,22 @@ def cancel_run(db, run) -> dict:
     return {"cancelled": True, "run_id": str(run.id)}
 
 
-def store_findings_for_engine(db, rows: list[dict], source: str) -> int:
+def store_findings_for_engine(db, rows: list[dict], source: str,
+                              engine_run_id=None) -> int:
     """Write VulnerabilityFinding rows for an engine run (WhatWeb,
     Nikto, Gobuster sensitive paths, ffuf, SNMP community hits).
 
     Unlike nmap_runner._store_findings these findings belong to NO
     scan (scan_id is NULL — the finding's run lives in its own engine
     table, and pointing scan_id at a run UUID would violate the FK).
-    device_id is resolved from the finding's host IP when it is in
-    the inventory. Severity is normalised to the five known values.
-    No CVSS is ever invented here — callers leave it empty.
+    Since Alembic 0048 the finding DOES carry engine_run_id — the
+    UUID of the engine run row — so a master-scan report can
+    attribute findings exactly (services/reports.py _finding_rows).
+    Callers without a run (the MISP IOC backfill in services/ioc.py)
+    leave it NULL. device_id is resolved from the finding's host IP
+    when it is in the inventory. Severity is normalised to the five
+    known values. No CVSS is ever invented here — callers leave it
+    empty.
     """
     from backend.app.models import Device, VulnerabilityFinding
     count = 0
@@ -293,6 +299,7 @@ def store_findings_for_engine(db, rows: list[dict], source: str) -> int:
         device = db.query(Device).filter(Device.ip == str(host)).first()
         db.add(VulnerabilityFinding(
             scan_id=None,
+            engine_run_id=engine_run_id,
             device_id=device.id if device else None,
             host=str(host), port=row.get("port"),
             protocol=str(row.get("protocol") or "tcp").lower(),

@@ -147,7 +147,7 @@ step "restore_db"
 # 1.18.0: stop mosnic-syslog too — a receiver started before a failed
 # upgrade would otherwise orphan-hold ports 5514/6514 while the
 # restored tree has no receiver service.
-docker compose stop backend nmap-scanner worker scheduler frontend nginx mosnic-syslog 2>/dev/null || true
+docker compose stop backend nmap-scanner worker scheduler frontend nginx mosnic-syslog mosnic-bloodhound mosnic-bloodhound-graph mosnic-bloodhound-db 2>/dev/null || true
 docker compose up -d postgres || fail "could not start postgres for the restore"
 for _ in $(seq 1 30); do
     if docker compose exec -T postgres pg_isready -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" >/dev/null 2>&1; then

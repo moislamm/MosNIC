@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import {
   asArray,
@@ -17,7 +17,8 @@ import {
 } from '../api/client'
 import type { ArpConflict, ArpEntry, ArpPurgeIn, ArpSource, ArpSyncRun } from '../api/types'
 import { ARP_KIND_LABELS, ARP_METHOD_LABELS } from '../api/types'
-import { Badge, Button, Card, EmptyState, ErrorBox, Modal, Skeleton, formatDateTime, useToast } from '../components/ui'
+import { Badge, Button, Card, CollapseToggle, EmptyState, ErrorBox, Modal, Skeleton, formatDateTime, useToast } from '../components/ui'
+import { useCollapsedCards } from '../components/collapsibleCards'
 import { PageHeader } from '../components/Layout'
 import { HelpGuideLink } from '../components/HelpGuide'
 import { PermissionNote } from '../components/Access'
@@ -372,6 +373,38 @@ function ArpPurgeModal({
   )
 }
 
+type ArpCardId = 'verification' | 'sources' | 'runs' | 'entries' | 'conflicts' | 'retention'
+
+const ARP_CARD_DEFAULTS: Record<ArpCardId, boolean> = {
+  // Primary status/tables visible; explanatory + retention folded.
+  verification: true, sources: false, runs: false, entries: false,
+  conflicts: false, retention: true,
+}
+
+/** Collapsible ARP section header (1.35.9): accessible toggle,
+ *  title + key summary/count/status always visible (errors and
+ *  conflicts are never hidden by collapsing), filters stay in the
+ *  header so collapsing never loses them. */
+function ArpSectionHeader({ id, title, summary, collapsed, onToggle, children }: {
+  id: string
+  title: string
+  summary?: ReactNode
+  collapsed: boolean
+  onToggle: () => void
+  children?: ReactNode
+}) {
+  return (
+    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <CollapseToggle collapsed={collapsed} label={title} onToggle={onToggle} />
+        <h2 className="text-base font-semibold">{title}</h2>
+        {summary}
+      </div>
+      {children}
+    </div>
+  )
+}
+
 export default function ArpSync() {
   const { hasPermission } = useAuth()
   const { push } = useToast()
@@ -385,6 +418,8 @@ export default function ArpSync() {
   // gate as the backend — reports.generate AND arpsync.view. It opens
   // the one report form (Reports page) with the type in location
   // state; the Reports page reads it once on mount.
+  const { isCollapsed, toggleCard, setAllCollapsed } = useCollapsedCards(
+    'mosnic.arpSyncCollapsed', ARP_CARD_DEFAULTS)
   const [sources, setSources] = useState<ArpSource[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -671,7 +706,32 @@ export default function ArpSync() {
         </div>
       )}
 
+      <div className="mb-4 flex flex-wrap items-center gap-2">
+        <Button type="button" variant="secondary"
+          onClick={() => setAllCollapsed(false,
+            [...Object.keys(ARP_CARD_DEFAULTS),
+             ...sources.map((src) => `source:${src.id}`)])}>
+          Expand all
+        </Button>
+        <Button type="button" variant="secondary"
+          onClick={() => setAllCollapsed(true,
+            [...Object.keys(ARP_CARD_DEFAULTS),
+             ...sources.map((src) => `source:${src.id}`)])}>
+          Collapse all
+        </Button>
+        <span className="text-sm text-slate-500 dark:text-slate-400">
+          Cards collapse/expand individually and are remembered in this browser.
+        </span>
+      </div>
+
       {/* Verification status + the two guarantees, in plain words. */}
+      <ArpSectionHeader
+        id="verification" title="Verification status"
+        summary={<span className="text-sm text-slate-500 dark:text-slate-400">OPNsense live-verified · Cisco stub-verified only</span>}
+        collapsed={isCollapsed('verification')}
+        onToggle={() => toggleCard('verification')}
+      />
+      {!isCollapsed('verification') && (
       <Card className="mb-4 p-4">
         <p className="text-sm">
           <strong>Live-verified:</strong> OPNsense — one API call covers every VLAN on this network.
@@ -686,10 +746,22 @@ export default function ArpSync() {
           recently simply ages out of the ARP table.
         </p>
       </Card>
+      )}
 
       <div className="grid gap-4">
         <section aria-label="ARP sources">
-          <h2 className="mb-2 text-base font-semibold">Sources</h2>
+          <ArpSectionHeader
+            id="sources" title="Sources"
+            summary={<span className="text-sm text-slate-500 dark:text-slate-400">
+              {sources.filter((src) => src.enabled).length} enabled / {sources.length} total
+              {sources.some((src) => src.last_error)
+                ? <span className="text-red-600 dark:text-red-400"> · {sources.filter((src) => src.last_error).length} with errors</span>
+                : ''}
+            </span>}
+            collapsed={isCollapsed('sources')}
+            onToggle={() => toggleCard('sources')}
+          />
+          {!isCollapsed('sources') && (<>
           {sources.length === 0 ? (
             <EmptyState
               title="No ARP sources yet"
@@ -709,7 +781,12 @@ export default function ArpSync() {
                 return (
                   <Card key={s.id} className="p-4">
                     <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div className="min-w-0">
+                      <CollapseToggle
+                        collapsed={isCollapsed(`source:${s.id}`)}
+                        label={`source ${s.name}`}
+                        onToggle={() => toggleCard(`source:${s.id}`)}
+                      />
+                      <div className="min-w-0 flex-1">
                         <p className="flex flex-wrap items-center gap-2 text-sm font-semibold">
                           <span>{s.name}</span>
                           <Badge color={s.enabled ? 'green' : 'slate'}>{s.enabled ? 'Enabled' : 'Disabled'}</Badge>
@@ -719,6 +796,7 @@ export default function ArpSync() {
                             {s.port ? `:${s.port}` : ''}
                           </span>
                         </p>
+                        {!isCollapsed(`source:${s.id}`) && (<>
                         <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
                           {s.last_sync_at
                             ? `Last sync ${formatDateTime(s.last_sync_at)}`
@@ -726,6 +804,7 @@ export default function ArpSync() {
                           {s.last_sync_rows != null ? ` · ${s.last_sync_rows} rows seen` : ''}
                           {s.interval_minutes ? ` · every ${s.interval_minutes} min` : ' · every 15 min (default)'}
                         </p>
+                        </>)}
                         {s.last_error && (
                           <p className="mt-1 text-sm text-red-600 dark:text-red-400" role="alert">
                             Last error: {s.last_error}
@@ -748,11 +827,18 @@ export default function ArpSync() {
               })}
             </div>
           )}
+          </>)}
         </section>
 
         <section aria-label="Recent sync runs">
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-base font-semibold">Recent sync runs</h2>
+          <ArpSectionHeader
+            id="runs" title="Recent sync runs"
+            summary={<span className="text-sm text-slate-500 dark:text-slate-400">
+              {runsTotal} run(s){runsError ? <span className="text-red-600 dark:text-red-400"> · error loading runs</span> : ''}
+            </span>}
+            collapsed={isCollapsed('runs')}
+            onToggle={() => toggleCard('runs')}
+          >
             <div className="flex flex-wrap items-center gap-2">
               <select
                 className={selectCls}
@@ -792,7 +878,8 @@ export default function ArpSync() {
                 </Button>
               )}
             </div>
-          </div>
+          </ArpSectionHeader>
+          {!isCollapsed('runs') && (<>
           <p className="mb-2 text-sm text-slate-500 dark:text-slate-400">{runFilterWords}</p>
           {canPurge && tickedRuns.size > 0 && (
             <div className="mb-2">
@@ -896,11 +983,18 @@ export default function ArpSync() {
                 : `Run history keeps the last ${keepLast} runs per source (System settings → Data retention).`}
             </p>
           )}
+          </>)}
         </section>
 
         <section aria-label="ARP entries">
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-base font-semibold">Entries</h2>
+          <ArpSectionHeader
+            id="entries" title="Entries"
+            summary={<span className="text-sm text-slate-500 dark:text-slate-400">
+              {entriesTotal} entr{entriesTotal === 1 ? 'y' : 'ies'}{entriesError ? <span className="text-red-600 dark:text-red-400"> · error loading entries</span> : ''}
+            </span>}
+            collapsed={isCollapsed('entries')}
+            onToggle={() => toggleCard('entries')}
+          >
             <div className="flex flex-wrap items-center gap-2">
               <input
                 className={selectCls}
@@ -962,7 +1056,8 @@ export default function ArpSync() {
                 </Button>
               )}
             </div>
-          </div>
+          </ArpSectionHeader>
+          {!isCollapsed('entries') && (<>
           <p className="mb-2 text-sm text-slate-500 dark:text-slate-400">{entryFilterWords}</p>
           {canPurge && tickedEntries.size > 0 && (
             <div className="mb-2">
@@ -1077,13 +1172,19 @@ export default function ArpSync() {
               </span>
             </div>
           )}
+          </>)}
         </section>
 
         <section aria-label="MAC conflicts to review">
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-base font-semibold">
-              Conflicts to review {conflicts.length > 0 && `(${conflicts.length})`}
-            </h2>
+          <ArpSectionHeader
+            id="conflicts"
+            title={`Conflicts to review${conflicts.length > 0 ? ` (${conflicts.length})` : ''}`}
+            summary={conflicts.length > 0
+              ? <Badge color="amber">{conflicts.length} pending</Badge>
+              : <span className="text-sm text-slate-500 dark:text-slate-400">none pending</span>}
+            collapsed={isCollapsed('conflicts')}
+            onToggle={() => toggleCard('conflicts')}
+          >
             <select
               className={selectCls}
               value={conflictSourceFilter}
@@ -1097,7 +1198,8 @@ export default function ArpSync() {
                 </option>
               ))}
             </select>
-          </div>
+          </ArpSectionHeader>
+          {!isCollapsed('conflicts') && (<>
           <p className="mb-2 text-sm text-slate-500 dark:text-slate-400">
             A source reported a different MAC for an IP that already has one. The stored MAC stays until you decide —
             a change can mean the IP was reassigned, a device was replaced, or something is pretending to be it.
@@ -1152,11 +1254,22 @@ export default function ArpSync() {
               ))}
             </ul>
           )}
+          </>)}
         </section>
 
         {canPurge && (
           <section aria-label="Data retention">
-            <h2 className="mb-2 text-base font-semibold">Data retention</h2>
+            <ArpSectionHeader
+              id="retention" title="Data retention"
+              summary={<span className="text-sm text-slate-500 dark:text-slate-400">
+                {keepLast === null ? 'retention in System settings'
+                  : keepLast === 0 ? 'run history kept without limit'
+                  : `keeps last ${keepLast} runs per source`}
+              </span>}
+              collapsed={isCollapsed('retention')}
+              onToggle={() => toggleCard('retention')}
+            />
+            {!isCollapsed('retention') && (
             <Card className="p-4">
               <p className="text-sm">
                 {keepLast === null
@@ -1183,6 +1296,7 @@ export default function ArpSync() {
                 </Button>
               </div>
             </Card>
+            )}
           </section>
         )}
       </div>

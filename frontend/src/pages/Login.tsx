@@ -7,7 +7,7 @@ import { Button, Field, inputCls, useToast } from '../components/ui'
 import TotpSection from '../components/TotpSection'
 
 export default function Login() {
-  const { login, completeTotpLogin } = useAuth()
+  const { login, completeTotpLogin, completeSsoLogin } = useAuth()
   const navigate = useNavigate()
   const location = useLocation()
   const { push } = useToast()
@@ -26,6 +26,8 @@ export default function Login() {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [radiusEnabled, setRadiusEnabled] = useState(false)
+  const [tacacsEnabled, setTacacsEnabled] = useState(false)
+  const [ssoEnabled, setSsoEnabled] = useState(false)
   // TOTP second step: set once the password is accepted for a
   // TOTP-enabled user. totpToken is the short-lived single-use token
   // from /auth/login (5 minutes, 5 attempts); no JWT is stored yet.
@@ -36,9 +38,30 @@ export default function Login() {
 
   useEffect(() => {
     api
-      .get<{ radius_enabled?: boolean }>('/auth/config')
-      .then((cfg) => setRadiusEnabled(cfg.radius_enabled === true))
-      .catch(() => setRadiusEnabled(false))
+      .get<{ radius_enabled?: boolean; tacacs_enabled?: boolean; sso_enabled?: boolean }>('/auth/config')
+      .then((cfg) => {
+        setRadiusEnabled(cfg.radius_enabled === true)
+        setTacacsEnabled(cfg.tacacs_enabled === true)
+        setSsoEnabled(cfg.sso_enabled === true)
+      })
+      .catch(() => { setRadiusEnabled(false); setTacacsEnabled(false); setSsoEnabled(false) })
+  }, [])
+
+  // Entra SSO handoff: /login?sso_token=<single-use> from the
+  // callback. Exchange it for the MosNIC JWT, then strip it from
+  // the address bar (history replace) so it never lingers.
+  useEffect(() => {
+    const params = new URLSearchParams(location.search)
+    const ssoToken = params.get('sso_token')
+    if (!ssoToken) return
+    window.history.replaceState(null, '', '/login')
+    completeSsoLogin(ssoToken)
+      .then(() => {
+        push('success', 'Signed in successfully')
+        navigate('/', { replace: true })
+      })
+      .catch((err) => setError(getErrorMessage(err)))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   async function onSubmit(e: FormEvent) {
@@ -101,6 +124,11 @@ export default function Login() {
           {radiusEnabled && (
             <p className="mx-auto mt-3 inline-block rounded-full border border-teal-300 bg-teal-50 px-3 py-1 text-xs font-medium text-teal-800 dark:border-teal-800 dark:bg-teal-950 dark:text-teal-200">
               RADIUS authentication enabled — sign in with your network credentials
+            </p>
+          )}
+          {tacacsEnabled && (
+            <p className="mx-auto mt-3 inline-block rounded-full border border-teal-300 bg-teal-50 px-3 py-1 text-xs font-medium text-teal-800 dark:border-teal-800 dark:bg-teal-950 dark:text-teal-200">
+              TACACS+ authentication enabled — sign in with your network credentials
             </p>
           )}
         </div>
@@ -175,6 +203,21 @@ export default function Login() {
           <Button type="submit" className="w-full" disabled={busy}>
             {busy ? 'Signing in…' : 'Sign in'}
           </Button>
+          {ssoEnabled && (
+            <>
+              <div className="my-4 flex items-center gap-3 text-xs text-slate-400">
+                <span className="h-px flex-1 bg-slate-200 dark:bg-slate-700" />or
+                <span className="h-px flex-1 bg-slate-200 dark:bg-slate-700" />
+              </div>
+              <Button type="button" variant="secondary" className="w-full"
+                onClick={() => { window.location.href = '/api/v1/auth/entra/login' }}>
+                Sign in with Microsoft
+              </Button>
+              <p className="mt-2 text-center text-xs text-slate-500 dark:text-slate-400">
+                Signing out of MosNIC does not sign you out of Microsoft.
+              </p>
+            </>
+          )}
         </form>
         )}
         <p className="mt-4 text-center text-sm text-slate-500 dark:text-slate-400">

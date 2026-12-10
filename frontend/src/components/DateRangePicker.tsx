@@ -15,6 +15,9 @@ const MAX_DAYS = 365
 
 type Preset = 'today' | '7d' | '30d' | 'all' | 'custom'
 
+/** The named presets (everything except a hand-picked range). */
+export type DateRangePreset = Exclude<Preset, 'custom'>
+
 const PRESETS: { key: Exclude<Preset, 'custom'>; label: string }[] = [
   { key: 'today', label: 'Today' },
   { key: '7d', label: 'Last 7 days' },
@@ -58,13 +61,19 @@ export default function DateRangePicker({
   to,
   onChange,
   label,
+  initialPreset,
 }: {
   from?: string | null
   to?: string | null
   onChange: (value: DateRangeValue) => void
   label?: string
+  /** Preset to highlight on first render when the caller already
+   *  knows the range came from that preset (e.g. a saved default) —
+   *  otherwise a from/to pair reads as "custom". Remount (key) to
+   *  apply a preset learned after mount. */
+  initialPreset?: DateRangePreset
 }) {
-  const [preset, setPreset] = useState<Preset>(from || to ? 'custom' : 'all')
+  const [preset, setPreset] = useState<Preset>(initialPreset ?? (from || to ? 'custom' : 'all'))
   const [fromLocal, setFromLocal] = useState(() => fromIso(from ?? undefined))
   const [toLocal, setToLocal] = useState(() => fromIso(to ?? undefined))
   const [error, setError] = useState('')

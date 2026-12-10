@@ -669,7 +669,7 @@ def run_wmi_run(run_id: str, *, db_factory=None,
             logger.info("WMI %s answered via %s", host, used_transport)
         stored = store_results(db, run, rows, result_model)
         if findings:
-            store_findings_for_engine(db, findings, "wmi")
+            store_findings_for_engine(db, findings, "wmi", engine_run_id=run.id)
         run.options = {**options,
                        "username": used_username,
                        "username_fingerprint": secret_fingerprint(used_username or ""),

@@ -154,7 +154,9 @@ def test_radius_secret_masked_in_settings_get(client, auth_headers):
     db = SessionLocal()
     try:
         row = db.query(Setting).filter(Setting.key == "radius_secret").first()
-        assert row is not None and row.value == "s3cret-shared"
+        # 1.36.0: Fernet-encrypted at rest, decrypts to the secret.
+        from backend.app.services.secrets import decrypt_secret
+        assert row is not None and decrypt_secret(row.value) == "s3cret-shared"
     finally:
         db.close()
     # Sending an empty value also keeps it; a real new value replaces it.
@@ -162,7 +164,8 @@ def test_radius_secret_masked_in_settings_get(client, auth_headers):
     db = SessionLocal()
     try:
         row = db.query(Setting).filter(Setting.key == "radius_secret").first()
-        assert row.value == "s3cret-shared"
+        from backend.app.services.secrets import decrypt_secret
+        assert decrypt_secret(row.value) == "s3cret-shared"
     finally:
         db.close()
     r = client.put("/api/v1/settings", json={"radius_secret": "new-secret"}, headers=auth_headers)
@@ -170,7 +173,8 @@ def test_radius_secret_masked_in_settings_get(client, auth_headers):
     db = SessionLocal()
     try:
         row = db.query(Setting).filter(Setting.key == "radius_secret").first()
-        assert row.value == "new-secret"
+        from backend.app.services.secrets import decrypt_secret
+        assert decrypt_secret(row.value) == "new-secret"
     finally:
         db.close()
 
@@ -196,10 +200,10 @@ def test_radius_settings_validation(client, auth_headers):
 def test_auth_config_endpoint(client, auth_headers):
     # Public: no token needed, and it only exposes the enabled flag.
     r = client.get("/api/v1/auth/config")
-    assert r.status_code == 200 and r.json() == {"radius_enabled": False}
+    assert r.status_code == 200 and r.json() == {"radius_enabled": False, "tacacs_enabled": False, "sso_enabled": False, "setup_complete": True}
     _enable_radius(client, auth_headers)
     r = client.get("/api/v1/auth/config")
-    assert r.status_code == 200 and r.json() == {"radius_enabled": True}
+    assert r.status_code == 200 and r.json()["radius_enabled"] is True
     assert "radius_host" not in r.text and "s3cret" not in r.text
 
 

@@ -540,11 +540,12 @@ def test_regression_superadmin_view_unchanged(client, auth_headers):
     assert r.status_code == 200
     r2 = client.get("/api/v1/devices", headers=auth_headers)
     assert r.json() == r2.json()
-    # RBAC catalogue: 210 keys (1.27.0 added 56 Deep Discovery keys
+    # RBAC catalogue: 229 keys (1.27.0 added 56 Deep Discovery keys
     # on top of the 137 at 1.18.0; 1.28.0 adds 7 ssh keys + 1 patch.view;
-    # 1.29.0 adds 8 config drift keys; 1.30.0 adds updates.manage).
+    # 1.29.0 adds 8 config drift keys; 1.30.0 adds updates.manage;
+    # 1.30.5 adds 2 traffic keys; 1.30.11 adds 7 Master Scan keys).
     from backend.app.permissions import ALL_PERMISSIONS
-    assert len(ALL_PERMISSIONS) == 212
+    assert len(ALL_PERMISSIONS) == 263
     # Scheduled reports are untouched by this build: the superadmin
     # can still list them.
     r = client.get("/api/v1/scheduled-reports", headers=auth_headers)

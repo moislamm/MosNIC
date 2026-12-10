@@ -135,6 +135,34 @@ def test_chunked_equals_single_pass(s, monkeypatch):
     assert out_single["hours_rolled"] == out_chunked["hours_rolled"]
 
 
+def test_all_digit_uuid_flow_aggregates(s):
+    """Regression: a flow id whose 32 hex chars are all digits must
+    survive the SQLite test DB. The Postgres-dialect UUID type
+    compiled to a SQLite column named "UUID" (NUMERIC affinity), so
+    such an id was stored as a REAL and aggregate_traffic crashed
+    with AttributeError: 'float' object has no attribute 'replace'
+    when SQLAlchemy tried to rebuild the UUID. Models now use the
+    generic Uuid type (native UUID on Postgres, CHAR(32) on
+    SQLite)."""
+    _set(s, "traffic_enabled", "true")
+    _set(s, "syslog_ingest_owned_networks", "192.168.1.0/24")
+    base = datetime.utcnow().replace(minute=0, second=0, microsecond=0)
+    all_digit = uuid.UUID("12345678123442348234567812345678")
+    assert all_digit.hex.isdigit()
+    s.bulk_insert_mappings(FlowRecord, [{
+        "id": all_digit, "src_ip": "192.168.1.10",
+        "dst_ip": "93.184.216.34", "dst_port": 443, "protocol": 6,
+        "bytes": 100, "packets": 1, "created_at": base,
+        "exporter_ip": "192.168.1.1", "flow_version": "netflow5"}])
+    s.commit()
+    # The id round-trips as the same UUID, not a float.
+    assert s.query(FlowRecord.id).scalar() == all_digit
+    out = svc.aggregate_traffic(
+        s, now=base + timedelta(hours=3), force=True)
+    assert out["rows_read"] == 1
+    assert out["rows_aggregated"] == 1
+
+
 def test_no_orm_objects_in_hot_loop(s, monkeypatch):
     """A multi-chunk tick materialises no FlowRecord ORM objects:
     the session identity map holds no FlowRecord keys (the old

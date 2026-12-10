@@ -258,6 +258,7 @@ def run_now(schedule_id: uuid.UUID, request: Request, db: Session = Depends(get_
                 lldp_discovery=_seed["lldp_discovery"],
                 wmi_discovery=_seed["wmi_discovery"],
                 public_confirmed=bool(getattr(s, "public_confirmed", False)),
+                nuclei_full_mode=False, nuclei_full_confirmed=False,
                 created_by=user.id)
     db.add(scan)
     s.last_run = datetime.utcnow()

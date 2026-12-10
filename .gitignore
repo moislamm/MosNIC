@@ -13,6 +13,8 @@ venv/
 *.db
 .DS_Store
 nginx/certs/
+# DB-IP Lite databases: downloaded on the server, never bundled/committed
+data/geo/
 
 # Internal project/publish records (never public)
 STATE.md

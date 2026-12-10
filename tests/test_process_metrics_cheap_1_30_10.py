@@ -134,7 +134,7 @@ def test_process_metrics_ioc_estimate_stable(client, auth_headers,
                        headers=auth_headers)
         assert r.status_code == 200, r.text
         body = r.json()
-        assert body["version"] == "1.30.10"
+        assert body["version"] == "1.38.0"
         ioc_ = body["caches"]["ioc"]
         assert ioc_["form"] == "compact-tuple"
         assert ioc_["indicators"] > 130000

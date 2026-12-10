@@ -117,3 +117,8 @@ endpoint, `GET /api/v1/topology`.)
 | `429` | Too many scans running (`MAX_CONCURRENT_SCANS` reached) or account locked after 5 failed logins. |
 
 Error bodies follow FastAPI's convention: `{"detail": "…"}`.
+
+Newer API areas (see live `/openapi.json` for the contract):
+Master Scan, multi-vendor firewall, NetExec, BloodHound, Nuclei
+Full, traceroute, NetBox write-back, CVE watch, dashboard widgets,
+topology display, `/radius-server/...` and `/tacacs-server/...`.

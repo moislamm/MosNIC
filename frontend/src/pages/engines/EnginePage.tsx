@@ -24,7 +24,7 @@
  * and a disabled engine (Settings toggle off) shows the "enable it
  * in Settings" notice instead of an empty list.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import {
   api,
@@ -79,7 +79,9 @@ import ForceGraph, { type ForceGraphHandle, type GraphEdge, type GraphNode } fro
 import { IntelButton, type IntelKind } from '../../components/IntelLookup'
 import { PageHeader } from '../../components/Layout'
 import { HelpGuideLink } from '../../components/HelpGuide'
-import { Badge, Button, Card, CardHeader, EmptyState, ErrorBox, Pagination, Skeleton, formatDateTime, formatDuration, statusColor, useToast } from '../../components/ui'
+import { usePoll } from '../../components/usePoll'
+import { Badge, Button, Card, CardHeader, CollapseToggle, EmptyState, ErrorBox, Pagination, Skeleton, formatDateTime, formatDuration, statusColor, useToast } from '../../components/ui'
+import { useCollapsedCards } from '../../components/collapsibleCards'
 import { PermissionNote } from '../../components/Access'
 import { countHosts, estimateScan, formatApproxDuration, formatScanEstimate, timeoutClause } from './scanEstimate'
 
@@ -114,6 +116,9 @@ export interface EngineField {
    *  these kinds (e.g. firewall_api for the firewall run form).
    *  Unset = every vault row, as before. */
   credentialKinds?: string[]
+  /** 1.31.0: credential kinds depend on another field's value
+   *  (firewall vendor picker -> that vendor's credential kind). */
+  credentialKindsByField?: { field: string; map: Record<string, string[]> }
 }
 
 export interface EngineConfig {
@@ -139,6 +144,44 @@ export interface EngineConfig {
   defaultPorts?: string
   defaultRate?: string
   showBanners?: boolean
+  /** 1.32.0 NetExec: a dedicated plain-language run form replaces
+   *  the generic field form; history / detail / graph / export /
+   *  import below stay the generic EnginePage surface. */
+  runFormComponent?: ComponentType<{ canRun: boolean; onCreated: (run: EngineRun) => void }>
+  /** 1.33.0 BloodHound: a dedicated answers view rendered above the
+   *  generic results table (path steps / question answers in plain
+   *  words). Search, pagination, graph and export stay generic. */
+  resultsComponent?: ComponentType<{
+    results: EngineResult[]
+    /** 1.34.0 Traceroute: the selected run (options carry the
+     *  normalised destination/source/summary) and the history list
+     *  (for its compare picker). Older results views ignore both. */
+    run?: EngineRun | null
+    runs?: EngineRun[]
+    /** Visual traceroute: page card search + collapse/expand-all
+     *  signal, so the results cards follow the page controls. */
+    cardSearch?: string
+    collapseSignal?: { value: boolean; n: number } | null
+  }>
+  /** Visual traceroute: run-history filter form rendered in its own
+   *  card; values are sent to the runs list as query params. */
+  runFiltersComponent?: ComponentType<{
+    value: Record<string, string>
+    onChange: (v: Record<string, string>) => void
+  }>
+  /** Visual traceroute: page cards collapse/expand (persisted),
+   *  expand/collapse all, and a page search that filters/highlights
+   *  cards without unmounting them (form/filter state preserved). */
+  collapsibleCards?: boolean
+  /** 1.34.0 Traceroute: the custom results view IS the results
+   *  table (hop cards + detail table), so the generic Kind/Value
+   *  table, its search/kind filter and pagination are hidden. */
+  resultsReplaceGeneric?: boolean
+  /** 1.34.0 Traceroute: no graph tab — hops are observed path
+   *  evidence, not topology links. */
+  hideGraphTab?: boolean
+  /** Results page size override (Traceroute loads a whole path). */
+  resultsPageSize?: number
 }
 
 type AnyRun = EngineRun | Scan
@@ -212,8 +255,18 @@ function isHostResult(r: EngineResult): boolean {
 /** Results page size — the backend list endpoint's default (50). */
 const RESULTS_PAGE_SIZE = 50
 
+const ENGINE_CARD_DEFAULTS = { runForm: false, filters: false, runs: false, results: false }
+
+const ENGINE_CARD_SEARCH: Record<string, string> = {
+  runForm: 'new run destination probe protocol start import form',
+  filters: 'filters date time destination ip subnet protocol status reached asn isp country city keyword loss latency hop owner archived',
+  runs: 'runs history owner archived delete bulk destination status started',
+  results: 'results map geo path hop details table interpretation compare whois asn isp latency loss jitter destination reached',
+}
+
 export default function EnginePage({ config }: { config: EngineConfig }) {
   const { slug } = config
+  const resultsPageSize = config.resultsPageSize ?? RESULTS_PAGE_SIZE
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
   const { hasPermission, roleName } = usePermissions()
@@ -267,6 +320,17 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
   // selection can never reach the BULK_MAX (1,000) cap from here.
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const [bulkDeleting, setBulkDeleting] = useState(false)
+  const [singleDeleting, setSingleDeleting] = useState(false)
+  const [runFilters, setRunFilters] = useState<Record<string, string>>({})
+  const [debouncedRunFilters, setDebouncedRunFilters] = useState<Record<string, string>>({})
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedRunFilters(runFilters), 400)
+    return () => window.clearTimeout(t)
+  }, [runFilters])
+  const [cardSearch, setCardSearch] = useState('')
+  const [collapseSignal, setCollapseSignal] = useState<{ value: boolean; n: number } | null>(null)
+  const { isCollapsed, setCardCollapsed, setAllCollapsed } = useCollapsedCards(
+    `mosnic.${slug}Collapsed`, ENGINE_CARD_DEFAULTS)
   const [bulkBusy, setBulkBusy] = useState(false)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [detail, setDetail] = useState<AnyRun | null>(null)
@@ -283,6 +347,14 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
   // `mib_groups` run option, so a run records exactly what it walked.
   const [mibGroups, setMibGroups] = useState<string[]>(SNMP_MIB_GROUPS.map((g) => g.key))
   const [search, setSearch] = useState('')
+  // 1.35.3: the results search hits the backend per keystroke —
+  // debounce the server query 300 ms (the input and the local
+  // scan-port filter stay instant on `search`).
+  const [debouncedSearch, setDebouncedSearch] = useState('')
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedSearch(search), 300)
+    return () => window.clearTimeout(t)
+  }, [search])
   const [kindFilter, setKindFilter] = useState('')
   const [formError, setFormError] = useState('')
   const [submitting, setSubmitting] = useState(false)
@@ -320,7 +392,7 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
     try {
       const list = config.isScanEngine
         ? await listScanEngineRuns(slug, { archived: showArchived, limit: 50, owner: ownerFilter || undefined, from: dateFrom, to: dateTo })
-        : await listEngineRuns(slug, { archived: showArchived, limit: 50, owner: ownerFilter || undefined, from: dateFrom, to: dateTo })
+        : await listEngineRuns(slug, { archived: showArchived, limit: 50, owner: ownerFilter || undefined, from: dateFrom, to: dateTo, extra: debouncedRunFilters })
       setRuns(list as AnyRun[])
       // Prune a bulk selection to rows still present (e.g. after a
       // bulk delete, or when the archived filter flips).
@@ -341,7 +413,7 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
     } finally {
       setLoading(false)
     }
-  }, [config.isScanEngine, slug, showArchived, ownerFilter, dateFrom, dateTo])
+  }, [config.isScanEngine, slug, showArchived, ownerFilter, dateFrom, dateTo, debouncedRunFilters])
 
   // 1.21.0: the owner filter's user list (superadmins only).
   useEffect(() => {
@@ -396,38 +468,51 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
       try {
         const { rows, total } = await listEngineResults(slug, selectedId, {
           kind: kindFilter || undefined,
-          search: search.trim() || undefined,
-          skip: (resultsPage - 1) * RESULTS_PAGE_SIZE,
-          limit: RESULTS_PAGE_SIZE,
+          search: debouncedSearch.trim() || undefined,
+          skip: (resultsPage - 1) * resultsPageSize,
+          limit: resultsPageSize,
         })
         setResults(rows)
         // Fallback when the backend omits X-Total-Count (Inventory
         // pattern): the count is then exact only up to this page.
         setResultsTotal(
-          total ?? (resultsPage - 1) * RESULTS_PAGE_SIZE + rows.length + (rows.length === RESULTS_PAGE_SIZE ? 1 : 0),
+          total ?? (resultsPage - 1) * resultsPageSize + rows.length + (rows.length === resultsPageSize ? 1 : 0),
         )
       } catch (e) {
         if (!quiet) setError(getErrorMessage(e))
       }
     },
-    [config.isScanEngine, slug, selectedId, kindFilter, search, resultsPage],
+    [config.isScanEngine, slug, selectedId, kindFilter, debouncedSearch, resultsPage, resultsPageSize],
   )
 
   const loadDetail = useCallback(
     async (id: string, quiet = false) => {
       if (!quiet) setDetailLoading(true)
       try {
+        // 1.35.3: detail + graph are independent — fetch in
+        // parallel. allSettled keeps the old failure shape: a
+        // graph failure still shows the run detail, then errors.
         if (config.isScanEngine) {
-          const scan = await getScanEngineRun(slug, id)
-          setDetail(scan)
-          const topo = await getScanEngineTopology(slug, id)
-          setGraph(topo)
+          const [scanRes, topoRes] = await Promise.allSettled([
+            getScanEngineRun(slug, id),
+            getScanEngineTopology(slug, id),
+          ])
+          if (scanRes.status === 'rejected') throw scanRes.reason
+          setDetail(scanRes.value)
           setResults([])
           setResultsTotal(0)
+          if (topoRes.status === 'rejected') throw topoRes.reason
+          setGraph(topoRes.value)
         } else {
-          const run = await getEngineRun(slug, id)
-          setDetail(run)
-          setGraph(await getEngineGraph(slug, id))
+          const [runRes, graphRes] = await Promise.allSettled([
+            getEngineRun(slug, id),
+            // Engines with no graph tab (Traceroute) never fetch one.
+            config.hideGraphTab ? Promise.resolve(null) : getEngineGraph(slug, id),
+          ])
+          if (runRes.status === 'rejected') throw runRes.reason
+          setDetail(runRes.value)
+          if (graphRes.status === 'rejected') throw graphRes.reason
+          setGraph(graphRes.value)
         }
       } catch (e) {
         if (!quiet) setError(getErrorMessage(e))
@@ -435,22 +520,20 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
         if (!quiet) setDetailLoading(false)
       }
     },
-    [config.isScanEngine, slug],
+    [config.isScanEngine, config.hideGraphTab, slug],
   )
 
   // Live progress: poll while any visible run is pending/running.
   const anyActive = runs.some((r) => isActiveStatus(runStatus(r)))
-  useEffect(() => {
-    if (!anyActive) return
-    const t = setInterval(() => {
-      loadRuns()
-      if (selectedId) {
-        void loadDetail(selectedId, true)
-        void loadResults(true)
-      }
-    }, 5000)
-    return () => clearInterval(t)
-  }, [anyActive, selectedId, loadRuns, loadDetail, loadResults])
+  usePoll(
+    () =>
+      Promise.all([
+        loadRuns(),
+        ...(selectedId ? [loadDetail(selectedId, true), loadResults(true)] : []),
+      ]),
+    5000,
+    anyActive,
+  )
 
   useEffect(() => {
     if (selectedId) void loadDetail(selectedId)
@@ -856,6 +939,7 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
     const node = graph?.nodes.find((n) => n.id === id)
     if (node) {
       setSearch(node.label)
+      setDebouncedSearch(node.label)
       setResultsPage(1)
       setTab('results')
     }
@@ -966,6 +1050,24 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
     )
   }
 
+  const cardQuery = cardSearch.trim().toLowerCase()
+  const cardMatches = (id: string) => {
+    if (!config.collapsibleCards || !cardQuery) return true
+    return cardQuery.split(/\s+/).every((w) => ENGINE_CARD_SEARCH[id]?.includes(w))
+  }
+  const cardClass = (id: string, base = 'mb-6') =>
+    `${base}${config.collapsibleCards && cardQuery && cardMatches(id) ? ' ring-2 ring-teal-500' : ''}${config.collapsibleCards && !cardMatches(id) ? ' hidden' : ''}`
+  const cardBodyClass = (id: string) =>
+    config.collapsibleCards && !cardQuery && isCollapsed(id) ? 'hidden' : undefined
+  const cardToggle = (id: string, label: string) =>
+    config.collapsibleCards ? (
+      <CollapseToggle
+        collapsed={!cardQuery && isCollapsed(id)}
+        label={label}
+        onToggle={() => setCardCollapsed(id, !isCollapsed(id))}
+      />
+    ) : undefined
+
   if (disabled) {
     return (
       <div>
@@ -1009,9 +1111,62 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
           the notes are folded into the matching guide sections). */}
       {error && <ErrorBox message={error} onRetry={() => { setLoading(true); loadRuns() }} />}
 
+      {config.collapsibleCards && (
+        <div className="mb-4 flex flex-wrap items-center gap-2">
+          <input
+            value={cardSearch}
+            onChange={(e) => setCardSearch(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Escape') setCardSearch('') }}
+            placeholder="Search cards… (map, filters, runs, hop details)"
+            aria-label="Search cards on this page"
+            className="min-w-56 flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-600 dark:bg-slate-800"
+          />
+          {cardSearch && (
+            <Button type="button" variant="secondary" onClick={() => setCardSearch('')}>Clear search</Button>
+          )}
+          <Button type="button" variant="secondary" onClick={() => { setAllCollapsed(false); setCollapseSignal({ value: false, n: Date.now() }) }}>Expand all cards</Button>
+          <Button type="button" variant="secondary" onClick={() => { setAllCollapsed(true); setCollapseSignal({ value: true, n: Date.now() }) }}>Collapse all cards</Button>
+        </div>
+      )}
+
       {/* Run form */}
-      <Card className="mb-6">
-        <CardHeader title="New run" sub={config.targetHelp} />
+      <Card className={cardClass('runForm')}>
+        <CardHeader title="New run" sub={config.targetHelp} actions={cardToggle('runForm', 'New run')} />
+        <div className={cardBodyClass('runForm')}>
+        {config.runFormComponent ? (
+          <>
+            {(() => {
+              const CustomRunForm = config.runFormComponent
+              return (
+                <CustomRunForm
+                  canRun={canRun}
+                  onCreated={(run) => {
+                    setRuns((prev) => [run as AnyRun, ...prev])
+                    selectRun(run.id)
+                  }}
+                />
+              )
+            })()}
+            {canImport && (
+              <div className="mt-4 flex flex-wrap items-center gap-2">
+                <Button type="button" variant="secondary" onClick={() => fileRef.current?.click()} disabled={actionBusy === 'import'}>
+                  Import file…
+                </Button>
+                <input
+                  ref={fileRef}
+                  type="file"
+                  accept={config.importAccept}
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0]
+                    if (file) void importFile(file)
+                  }}
+                />
+                <p className="text-xs text-slate-500">{config.importHelp}</p>
+              </div>
+            )}
+          </>
+        ) : (
         <form onSubmit={submitRun} className="mt-4 space-y-4">
           <div>
             <label htmlFor={`${slug}-target`} className="mb-1 block text-sm font-medium">
@@ -1206,7 +1361,13 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
                     >
                       <option value="">— Pick a credential set —</option>
                       {credentials
-                        .filter((c) => !f.credentialKinds || f.credentialKinds.includes(c.kind))
+                        .filter((c) => {
+                          const byField = f.credentialKindsByField
+                            ? f.credentialKindsByField.map[String(fieldValues[f.credentialKindsByField.field] ?? '')]
+                            : undefined
+                          const kinds = byField || f.credentialKinds
+                          return !kinds || kinds.includes(c.kind)
+                        })
                         .map((c) => (
                           <option key={c.id} value={c.id}>{c.name} ({c.provider})</option>
                         ))}
@@ -1251,7 +1412,25 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
           </div>
           <p className="text-xs text-slate-500">{config.importHelp}</p>
         </form>
+        )}
+        </div>
       </Card>
+
+      {config.runFiltersComponent && (
+        <Card className={cardClass('filters')}>
+          <CardHeader
+            title="Run filters"
+            sub="Filter the run history by destination, IP/subnet, protocol, status, provider and hop evidence. Date, owner and archived controls are in the Runs header."
+            actions={cardToggle('filters', 'Run filters')}
+          />
+          <div className={cardBodyClass('filters')}>
+            {(() => {
+              const RunFilters = config.runFiltersComponent
+              return <RunFilters value={runFilters} onChange={setRunFilters} />
+            })()}
+          </div>
+        </Card>
+      )}
 
       {/* Wordlists (Gobuster / ffuf) */}
       {config.wordlists && (
@@ -1313,11 +1492,12 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
       )}
 
       {/* History */}
-      <Card className="mb-6">
+      <Card className={cardClass('runs')}>
         <CardHeader
           title="Runs"
           actions={
             <div className="flex flex-wrap items-center gap-2">
+              {cardToggle('runs', 'Runs')}
               {/* 1.21.0: superadmins can narrow to one owner's runs. */}
               {isSuperadmin && (
                 <select aria-label="Filter runs by owner" className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-sm dark:border-slate-600 dark:bg-slate-800" value={ownerFilter} onChange={(e) => setOwnerFilter(e.target.value)}>
@@ -1342,6 +1522,7 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
             </div>
           }
         />
+        <div className={cardBodyClass('runs')}>
         {canDelete && (
           <LifecycleBar
             count={selectedIds.size}
@@ -1445,16 +1626,18 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
             </table>
           </div>
         )}
+        </div>
       </Card>
 
       {/* Detail */}
       {selected && (
-        <Card>
+        <Card className={cardClass('results', '')}>
           <CardHeader
             title={`Run — ${runTarget(selected)}`}
             sub={`${selectedStatus}${selected.started_at ? ` · started ${formatDateTime(selected.started_at)}` : ''}${selected.elapsed_seconds != null ? ` · ${formatDuration(selected.elapsed_seconds)}` : ''}`}
             actions={
               <div className="flex flex-wrap gap-2">
+                {cardToggle('results', 'Run results')}
                 {canExport && (
                   <>
                     <Button variant="secondary" disabled={actionBusy === 'export-csv'} onClick={() => void exportRun('csv')}>
@@ -1517,12 +1700,7 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
                   <Button
                     variant="danger"
                     disabled={actionBusy === 'delete'}
-                    onClick={() =>
-                      void doAction('delete', () =>
-                        config.isScanEngine ? deleteScanEngineRun(slug, selectedId!) : deleteEngineRun(slug, selectedId!),
-                      () => setSelectedId(null),
-                      )
-                    }
+                    onClick={() => setSingleDeleting(true)}
                   >
                     Delete
                   </Button>
@@ -1530,6 +1708,7 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
               </div>
             }
           />
+          <div className={cardBodyClass('results')}>
           {detailLoading && <Skeleton className="mt-4 h-40" />}
           {runningEstimateText && (
             <p className="mt-3 rounded-lg bg-slate-50 px-3 py-2 text-sm text-slate-600 dark:bg-slate-800 dark:text-slate-300">
@@ -1609,6 +1788,7 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
             >
               Results
             </button>
+            {!config.hideGraphTab && (
             <button
               type="button"
               onClick={() => setTab('graph')}
@@ -1616,6 +1796,7 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
             >
               Graph
             </button>
+            )}
             {slug === 'snmp' && (
               <button
                 type="button"
@@ -1659,6 +1840,7 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
 
           {tab === 'results' && (
             <div className="mt-4">
+              {!config.resultsReplaceGeneric && (
               <div className="mb-3 flex flex-wrap gap-2">
                 <input
                   value={search}
@@ -1682,6 +1864,7 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
                   {config.isScanEngine ? `${filteredScanPorts.length} open port(s)` : `${resultsTotal} result(s)`}
                 </span>
               </div>
+              )}
               {config.isScanEngine ? (
                 filteredScanPorts.length === 0 ? (
                   <EmptyState title="No open ports" sub={isActiveStatus(selectedStatus) ? 'The run is still going — ports appear here as they are found.' : 'This run found no open ports.'} />
@@ -1732,6 +1915,21 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
                 <EmptyState title="No results yet" sub={isActiveStatus(selectedStatus) ? 'The run is still going — results appear here as they are stored.' : 'This run found nothing, or nothing matches the filter — try clearing the filter or running the engine again.'} />
               ) : (
                 <>
+                  {config.resultsComponent &&
+                    (() => {
+                      const CustomResults = config.resultsComponent
+                      return (
+                        <CustomResults
+                          results={results}
+                          run={(selected as EngineRun | null) ?? null}
+                          runs={runs as EngineRun[]}
+                          cardSearch={cardSearch}
+                          collapseSignal={collapseSignal}
+                        />
+                      )
+                    })()}
+                  {!config.resultsReplaceGeneric && (
+                  <>
                   <div className="overflow-x-auto">
                     <table className="w-full text-sm">
                       <thead>
@@ -1788,7 +1986,9 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
                     </tbody>
                   </table>
                   </div>
-                  <Pagination page={resultsPage} pageSize={RESULTS_PAGE_SIZE} total={resultsTotal} onPage={setResultsPage} />
+                  <Pagination page={resultsPage} pageSize={resultsPageSize} total={resultsTotal} onPage={setResultsPage} />
+                  </>
+                  )}
                 </>
               )}
             </div>
@@ -1828,9 +2028,21 @@ export default function EnginePage({ config }: { config: EngineConfig }) {
               )}
             </div>
           )}
+          </div>
         </Card>
       )}
 
+      <ConfirmDialog
+        open={singleDeleting}
+        onClose={() => setSingleDeleting(false)}
+        onConfirm={() => {
+          void doAction('delete', () =>
+            config.isScanEngine ? deleteScanEngineRun(slug, selectedId!) : deleteEngineRun(slug, selectedId!),
+          () => setSelectedId(null))
+        }}
+        title={`Delete this ${config.title} run?`}
+        message={`Delete the selected ${config.title} run and its stored results? Running or pending runs cannot be deleted — cancel first. This is permanent.`}
+      />
       <ConfirmDialog
         open={bulkDeleting}
         onClose={() => setBulkDeleting(false)}

@@ -630,7 +630,7 @@ def run_snmp_run(run_id: str, *, db_factory=None,
                 fh.write(f"{row['kind']}\t{row['value']}\t{row.get('source') or ''}\n")
         stored = store_results(db, run, rows, result_model)
         if findings:
-            store_findings_for_engine(db, findings, "snmp")
+            store_findings_for_engine(db, findings, "snmp", engine_run_id=run.id)
         record_engine_version(db, "snmp", SNMP_VERSION,
                               f"snmpwalk {SNMP_VERSION}", status="current")
         return finish_run(db, run, counts={

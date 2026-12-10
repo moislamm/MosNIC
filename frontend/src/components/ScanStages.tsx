@@ -43,8 +43,10 @@ export function pipelineStages(scan: Scan): PipelineStage[] {
     },
     {
       key: 'vulnerability',
-      label: 'Weakness check (Nuclei)',
-      runningText: 'Checking discovered services for known weaknesses…',
+      label: scan.nuclei_full_mode ? 'Weakness check (Nuclei) — Full mode' : 'Weakness check (Nuclei)',
+      runningText: scan.nuclei_full_mode
+        ? 'Checking discovered services with intrusive templates included — this can disrupt services…'
+        : 'Checking discovered services for known weaknesses…',
       applies: !!scan.vulnerability_scan,
     },
     {

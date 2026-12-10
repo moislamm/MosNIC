@@ -41,6 +41,7 @@ import json
 import os
 import subprocess
 import tarfile
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
@@ -61,12 +62,123 @@ def _snapshots_dir() -> Path:
     return PROJECT_DIR / "snapshots"
 
 
+# 1.35.3: archive-metadata cache. list_verified_snapshots() /
+# list_bundles() used tf.getnames() + tf.extractfile("manifest.json")
+# on EVERY call: getnames() decompresses the whole gzip stream, then
+# extractfile() seeks back and decompresses it again — with snapshot
+# db.sql members and full release trees that was ~104 GB of repeated
+# reads and a sustained 25% CPU (the upgrader's whole cap). Now each
+# archive is read in ONE sequential pass (stopping as soon as the
+# wanted members are found — bundle VERSION/manifest sit at the front)
+# and the parsed entry is cached keyed by (kind, path, inode, size,
+# mtime_ns), so repeat listings stat files only. A replaced archive
+# gets a new signature and is re-read; failures are cached too, so a
+# corrupt archive is not re-decompressed on every listing either.
+_ARCHIVE_CACHE: dict[tuple, dict | None] = {}
+_ARCHIVE_CACHE_LOCK = threading.Lock()
+_ARCHIVE_CACHE_MAX = 256
+# manifest.json / VERSION are tiny; refuse absurd member sizes rather
+# than reading them into memory.
+_MAX_METADATA_MEMBER_BYTES = 1024 * 1024
+
+
+def _read_tar_members(archive: Path, read_names: set[str],
+                      present_names: set[str] = frozenset()):
+    """One sequential pass over a .tar.gz.
+
+    Returns (contents, present): bytes for members in read_names,
+    names seen for members in present_names (presence only — e.g.
+    db.sql is never read into memory). Stops early once everything
+    wanted has been found; never seeks (gzip seeks re-decompress).
+    """
+    contents: dict[str, bytes] = {}
+    present: set[str] = set()
+    wanted = read_names | present_names
+    with tarfile.open(archive, "r:gz") as tf:
+        for member in tf:
+            if member.name not in wanted:
+                continue
+            if member.name in present_names:
+                present.add(member.name)
+            if member.name in read_names and member.name not in contents:
+                if member.size > _MAX_METADATA_MEMBER_BYTES:
+                    raise ValueError(
+                        f"{member.name} too large: {member.size} bytes")
+                fh = tf.extractfile(member)
+                contents[member.name] = fh.read() if fh is not None else b""
+            if len(contents) == len(read_names) and \
+                    len(present) == len(present_names):
+                break
+    return contents, present
+
+
+def _cached_archive_entry(kind: str, archive: Path, build) -> dict | None:
+    """Parsed archive entry, cached by file signature (see above).
+
+    The build runs under the lock on a miss so concurrent listings
+    cannot stampede into duplicate decompression of the same archive.
+    """
+    try:
+        st = archive.stat()
+    except OSError:
+        return None
+    signature = (kind, str(archive), st.st_ino, st.st_size, st.st_mtime_ns)
+    with _ARCHIVE_CACHE_LOCK:
+        if signature in _ARCHIVE_CACHE:
+            cached = _ARCHIVE_CACHE[signature]
+            return dict(cached) if cached is not None else None
+        entry = build(archive)
+        # Cache only if the file did not change while we read it.
+        try:
+            st2 = archive.stat()
+            unchanged = (st2.st_ino, st2.st_size, st2.st_mtime_ns) == \
+                (st.st_ino, st.st_size, st.st_mtime_ns)
+        except OSError:
+            unchanged = False
+        if unchanged:
+            if len(_ARCHIVE_CACHE) >= _ARCHIVE_CACHE_MAX:
+                _ARCHIVE_CACHE.clear()
+            # Drop stale signatures for this same archive.
+            for key in [k for k in _ARCHIVE_CACHE
+                        if k[0] == kind and k[1] == str(archive)]:
+                del _ARCHIVE_CACHE[key]
+            _ARCHIVE_CACHE[signature] = dict(entry) if entry else None
+        return dict(entry) if entry is not None else None
+
+
+def _snapshot_entry(archive: Path) -> dict | None:
+    try:
+        contents, present = _read_tar_members(
+            archive, {"manifest.json"}, {"db.sql"})
+        if "manifest.json" not in contents or "db.sql" not in present:
+            return None
+        manifest = json.loads(contents["manifest.json"].decode())
+        for key in ("snapshot_id", "created_at", "alembic_revision"):
+            if key not in manifest:
+                raise ValueError(f"manifest missing {key}")
+    except Exception:
+        return None
+    return {
+        "snapshot_id": manifest["snapshot_id"],
+        "created_at": manifest["created_at"],
+        "version": manifest.get("version", "unknown"),
+        "alembic_revision": manifest["alembic_revision"],
+        "archive": str(archive),
+        "verified": True,
+    }
+
+
 def list_verified_snapshots() -> list[dict]:
     """Verified snapshots, newest first.
 
-    An archive counts as verified only if it lists cleanly and its
+    An archive counts as verified only if it contains db.sql and its
     manifest.json parses with the required fields (same checks as
-    snapshot.sh verification — see scripts/snapshot.sh).
+    snapshot.sh verification — see scripts/snapshot.sh). Parsed
+    metadata is cached by file signature (see _ARCHIVE_CACHE), so
+    repeat calls do not re-decompress archives. Note the manifest
+    sits after db.sql in snapshot archives, so a first (uncached)
+    read still streams past the dump; the cache is what makes
+    repeat listings cheap.
     """
     out = []
     d = _snapshots_dir()
@@ -74,27 +186,31 @@ def list_verified_snapshots() -> list[dict]:
         return out
     for archive in sorted(d.glob("snap-*.tar.gz"),
                           key=lambda p: p.stat().st_mtime, reverse=True):
-        try:
-            with tarfile.open(archive, "r:gz") as tf:
-                names = tf.getnames()
-                if "manifest.json" not in names or "db.sql" not in names:
-                    continue
-                manifest = json.loads(
-                    tf.extractfile("manifest.json").read().decode())
-            for key in ("snapshot_id", "created_at", "alembic_revision"):
-                if key not in manifest:
-                    raise ValueError(f"manifest missing {key}")
-        except Exception:
-            continue
-        out.append({
-            "snapshot_id": manifest["snapshot_id"],
-            "created_at": manifest["created_at"],
-            "version": manifest.get("version", "unknown"),
-            "alembic_revision": manifest["alembic_revision"],
-            "archive": str(archive),
-            "verified": True,
-        })
+        entry = _cached_archive_entry("snapshot", archive, _snapshot_entry)
+        if entry is not None:
+            out.append(entry)
     return out
+
+
+def _bundle_entry(archive: Path) -> dict | None:
+    try:
+        contents, _present = _read_tar_members(
+            archive, {"VERSION", "manifest.json"})
+        if "VERSION" not in contents or "manifest.json" not in contents:
+            return None
+        version = contents["VERSION"].decode().strip().splitlines()[0].strip()
+        manifest = json.loads(contents["manifest.json"].decode())
+    except Exception:
+        return None
+    return {
+        "bundle_id": version,
+        "version": version,
+        "path": str(archive),
+        "size_bytes": archive.stat().st_size,
+        "alembic_head": manifest.get("alembic_head", "unknown"),
+        "created_at": manifest.get("created_at"),
+        "release_notes": manifest.get("release_notes"),
+    }
 
 
 def list_bundles() -> list[dict]:
@@ -106,32 +222,18 @@ def list_bundles() -> list[dict]:
     listed too, so a rollback to one stays visible. The backend and
     worker containers have no releases-dir mount, so this is the
     only way they can resolve a bundle (UPGRADER_CONTRACT.md §1).
+    VERSION + manifest.json are the first members of a bundle, so
+    the single-pass read stops before the release tree, and parsed
+    metadata is cached by file signature (see _ARCHIVE_CACHE).
     """
     out = []
     d = PROJECT_DIR / "releases"
     if not d.is_dir():
         return out
     for archive in sorted(d.glob("mosnic-*.tar.gz")) + sorted(d.glob("nnic-*.tar.gz")):
-        try:
-            with tarfile.open(archive, "r:gz") as tf:
-                names = tf.getnames()
-                if "VERSION" not in names or "manifest.json" not in names:
-                    continue
-                version = tf.extractfile("VERSION").read().decode() \
-                    .strip().splitlines()[0].strip()
-                manifest = json.loads(
-                    tf.extractfile("manifest.json").read().decode())
-            out.append({
-                "bundle_id": version,
-                "version": version,
-                "path": str(archive),
-                "size_bytes": archive.stat().st_size,
-                "alembic_head": manifest.get("alembic_head", "unknown"),
-                "created_at": manifest.get("created_at"),
-                "release_notes": manifest.get("release_notes"),
-            })
-        except Exception:
-            continue
+        entry = _cached_archive_entry("bundle", archive, _bundle_entry)
+        if entry is not None:
+            out.append(entry)
     return out
 
 
@@ -267,9 +369,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send(502, {"detail": f"snapshot.sh failed: {tail}"})
             return
         try:
-            with tarfile.open(path, "r:gz") as tf:
-                manifest = json.loads(
-                    tf.extractfile("manifest.json").read().decode())
+            contents, _present = _read_tar_members(
+                Path(path), {"manifest.json"})
+            manifest = json.loads(contents["manifest.json"].decode())
             for key in ("snapshot_id", "alembic_revision", "row_counts"):
                 if key not in manifest:
                     raise ValueError(f"manifest missing {key}")

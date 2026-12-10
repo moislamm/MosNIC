@@ -24,6 +24,31 @@ below; report_email defaults to the user's own account email):
                           type+tier defaults.
   netbox_url              "" — the user's own NetBox base URL.
   netbox_token            "" — the user's own NetBox API token.
+  theme                   "mosnic-current" — the user's named UI
+                          theme (1.27.0; frontend/src/theme.ts
+                          THEME_IDS). Written by the Appearance
+                          picker and the header light/dark toggle.
+  topology_icon_set       "standard" — the user's topology stencil
+                          set (standard|cisco|graphic; theme.ts
+                          ICON_SETS). Written by the Appearance
+                          picker alongside `theme`.
+  cve_watch_last_read     "" — when the user last read the CVE watch
+                          feed (ISO-8601 UTC; 1.30.13). Written by
+                          POST /ioc/cve-watch/read.
+  cve_watch_filter_defaults "" — the user's saved CVE watch filter
+                          defaults as JSON (1.35.6). Written by
+                          PUT /ioc/cve-watch/filter-defaults.
+  topology_display_defaults JSON — flexible Topology labels,
+                          badges, layers, colour/group dimensions,
+                          filters and presets (1.35.11). Validated by
+                          services.topology_display; presentation only.
+  topology_map_defaults   JSON {"range_preset": "today",
+                          "min_bytes": 1048576} — the topology map's
+                          saved default range + minimum-traffic
+                          threshold (1.30.14). Written by
+                          POST /topology/map/defaults; defaults are
+                          implicit, bad stored values drop back to
+                          them (parse_topology_map_defaults).
                           SECRET: same pattern as the global
                           smtp_password / radius_secret / netbox_token
                           — stored as-is, never returned by GET
@@ -39,6 +64,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
@@ -53,6 +79,14 @@ _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 # own vocabularies so a per-user default can never name a tier or
 # section the generator does not understand.
 REPORT_TIERS = ("executive", "senior", "junior")
+
+# Appearance vocabularies — mirror frontend/src/theme.ts (THEME_IDS /
+# ICON_SETS) exactly; a value outside these is a 400, never stored.
+THEME_IDS = ("mosnic-current", "midnight-teal", "daylight",
+             "graphite-violet")
+DEFAULT_THEME = "mosnic-current"
+TOPOLOGY_ICON_SETS = ("standard", "cisco", "graphic")
+DEFAULT_TOPOLOGY_ICON_SET = "standard"
 
 USER_SETTING_KEYS = (
     "telegram_chat_id",
@@ -91,7 +125,62 @@ USER_SETTING_KEYS = (
     # the user's chosen columns in display order, {"columns": [...]}.
     # Validated in validate_user_setting against the column registry.
     "inventory_columns",
+    # Appearance (1.27.0): the named UI theme + topology stencil set.
+    # The frontend has PUT these to /my-settings since 1.27.0, but they
+    # were missing from this allowlist, so every save 400'd as an
+    # "unknown per-user setting key" (fixed 1.35.7). Validated against
+    # THEME_IDS / TOPOLOGY_ICON_SETS below, mirroring theme.ts.
+    "theme",
+    "topology_icon_set",
+    # CVE watch read state (1.30.13): the user's feed last-read
+    # timestamp, for the unread badge. No migration — one more
+    # per-user key, validated as an ISO-8601 timestamp below.
+    "cve_watch_last_read",
+    "cve_watch_selection",
+    # CVE watch saved filter defaults (1.35.6): written by
+    # PUT /ioc/cve-watch/filter-defaults; listed here too so GET
+    # /my-settings returns it and a whole-object PUT echo cannot 400.
+    "cve_watch_filter_defaults",
+    # Topology map defaults (1.30.14, topology-map-brief.md D9): the
+    # saved default time range + minimum-traffic threshold for the
+    # map view. No migration — one more per-user key; bad values are
+    # dropped to the defaults, never a whole-save 400.
+    "topology_map_defaults",
+    # Flexible Topology display (1.35.11): labels/badges/layers,
+    # colour/group dimensions, filters and presets. No migration.
+    "topology_display_defaults",
 )
+
+# Topology map saved defaults (1.30.14): range preset + minimum
+# traffic threshold in bytes. The threshold default (1 MiB) hides the
+# long tail of tiny flows so the map stays readable (brief D9).
+TOPOLOGY_MAP_RANGE_PRESETS = ("today", "7d", "30d", "all")
+TOPOLOGY_MAP_DEFAULTS = {"range_preset": "today", "min_bytes": 1048576}
+TOPOLOGY_MAP_MAX_MIN_BYTES = 2 ** 40
+
+
+def parse_topology_map_defaults(value) -> dict:
+    """Effective topology-map defaults from a stored value (JSON
+    string, dict, or anything else). A bad preset or threshold drops
+    back to the default for that field only; unknown keys are
+    dropped. Never raises — a corrupt stored row must not break the
+    map."""
+    raw = value
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw) if raw.strip() else {}
+        except ValueError:
+            raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    preset = raw.get("range_preset")
+    if preset not in TOPOLOGY_MAP_RANGE_PRESETS:
+        preset = TOPOLOGY_MAP_DEFAULTS["range_preset"]
+    min_bytes = raw.get("min_bytes")
+    if (isinstance(min_bytes, bool) or not isinstance(min_bytes, int)
+            or min_bytes < 0 or min_bytes > TOPOLOGY_MAP_MAX_MIN_BYTES):
+        min_bytes = TOPOLOGY_MAP_DEFAULTS["min_bytes"]
+    return {"range_preset": preset, "min_bytes": min_bytes}
 
 # Secrets among the per-user keys: never returned by GET, kept on a
 # masked/empty PUT (same convention as the global secrets).
@@ -135,6 +224,20 @@ def _default(key: str, user=None) -> str:
         # `mac` split — the default renders identically to today.
         from .inventory_columns import default_columns
         return json.dumps({"columns": default_columns()}, sort_keys=True)
+    if key in ("theme", "topology_icon_set"):
+        # Unset serialises as "" (not the effective default) so the
+        # frontend can tell "never saved" from an explicit choice and
+        # keep the browser's local appearance instead of overriding
+        # it with mosnic-current/standard on login. The frontend's
+        # normaliseTheme/normaliseIconSet supply the defaults.
+        return ""
+    if key == "cve_watch_selection":
+        return '{"catalogue": [], "configured": false, "custom": []}'
+    if key == "topology_map_defaults":
+        return json.dumps(TOPOLOGY_MAP_DEFAULTS, sort_keys=True)
+    if key == "topology_display_defaults":
+        from .topology_display import TOPOLOGY_DISPLAY_DEFAULTS
+        return json.dumps(TOPOLOGY_DISPLAY_DEFAULTS, sort_keys=True)
     return ""
 
 
@@ -170,11 +273,14 @@ def get_user_settings(db: Session | None, user) -> dict:
     return out
 
 
-def load_telegram_bot_token(db: Session | None = None) -> str:
+def load_telegram_bot_token(db: Session | None = None, rows: dict | None = None) -> str:
     """The SYSTEM Telegram bot token: settings row telegram_bot_token,
     env TELEGRAM_BOT_TOKEN as fallback. Per-user rows never hold a bot
     token (the API rejects one in a notification row's config)."""
-    if db is not None:
+    if rows is not None:
+        if rows.get("telegram_bot_token"):
+            return rows["telegram_bot_token"]
+    elif db is not None:
         try:
             row = (db.query(Setting)
                    .filter(Setting.key == "telegram_bot_token").first())
@@ -372,6 +478,58 @@ def validate_user_setting(key: str, value, user=None, permissions=None) -> str:
         if len(token) > 512:
             raise ValueError("netbox_token is too long")
         return token
+    if key == "theme":
+        theme = str(value or "").strip().lower()
+        if theme not in THEME_IDS:
+            raise ValueError(
+                f"theme must be one of: {', '.join(THEME_IDS)}")
+        return theme
+    if key == "topology_icon_set":
+        icon_set = str(value or "").strip().lower()
+        if icon_set not in TOPOLOGY_ICON_SETS:
+            raise ValueError(
+                "topology_icon_set must be one of: "
+                f"{', '.join(TOPOLOGY_ICON_SETS)}")
+        return icon_set
+    if key == "cve_watch_last_read":
+        # "" = never read. Otherwise an ISO-8601 timestamp, stored
+        # canonicalised to UTC so feed comparisons are exact.
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return ""
+        if not isinstance(value, str):
+            raise ValueError(
+                "cve_watch_last_read must be an ISO-8601 timestamp")
+        text = value.strip()
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            raise ValueError(
+                "cve_watch_last_read must be an ISO-8601 timestamp")
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc).isoformat()
+    if key == "cve_watch_selection":
+        from .ioc import parse_cve_watch_selection
+        return json.dumps(parse_cve_watch_selection(value), sort_keys=True)
+    if key == "cve_watch_filter_defaults":
+        # "" = no saved defaults (the clear path). Otherwise the same
+        # strict parse PUT /ioc/cve-watch/filter-defaults applies.
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return ""
+        from .ioc import parse_cve_watch_filters
+        return json.dumps(parse_cve_watch_filters(value), sort_keys=True)
+    if key == "topology_map_defaults":
+        # 1.30.14: bad values drop to the defaults (the layout rule),
+        # never a whole-save 400 — POST /topology/map/defaults is the
+        # strict path that names a bad preset/threshold.
+        return json.dumps(parse_topology_map_defaults(value),
+                          sort_keys=True)
+    if key == "topology_display_defaults":
+        from .topology_display import validate_topology_display_defaults
+        return json.dumps(validate_topology_display_defaults(value),
+                          sort_keys=True)
     raise ValueError(f"Unknown per-user setting: {key!r}")
 
 

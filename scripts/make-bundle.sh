@@ -109,7 +109,7 @@ mkdir -p "${STAGE}/tree"
 tar --exclude='.git' --exclude='snapshots' --exclude='backups' \
     --exclude='releases' --exclude='.env' --exclude='node_modules' \
     --exclude='dist' --exclude='__pycache__' --exclude='*.pyc' \
-    --exclude='.venv' \
+    --exclude='.venv' --exclude='data/geo' --exclude='./data/geo' \
     --exclude='./manifest.json' --exclude='manifest.json' \
     -cf - . | tar -xf - -C "${STAGE}/tree"
 printf '%s\n' "${VERSION}" > "${STAGE}/tree/VERSION"

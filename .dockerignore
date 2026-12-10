@@ -21,3 +21,5 @@ venv/
 docs/
 scripts/
 nginx/
+# DB-IP Lite databases: downloaded on the server, never bundled/committed
+data/geo/

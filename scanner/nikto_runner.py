@@ -241,7 +241,7 @@ def run_nikto_run(run_id: str, *, db_factory=None, secrets: dict | None = None) 
                 "module": template_id,
             })
         stored = store_results(db, run, rows, result_model)
-        store_findings_for_engine(db, findings, "nikto")
+        store_findings_for_engine(db, findings, "nikto", engine_run_id=run.id)
         record_engine_version(db, "nikto", NIKTO_VERSION,
                               f"Nikto {NIKTO_VERSION} · db_tests 7,286",
                               status="current")

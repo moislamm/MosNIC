@@ -196,8 +196,8 @@ needs_secret() {
 
 gen_secret() { openssl rand -hex 32; }
 
-# Generate the four secrets wherever a placeholder remains.
-for key in SECRET_KEY ZAP_API_KEY METASPLOIT_RPC_PASSWORD POSTGRES_PASSWORD; do
+# Generate the secrets wherever a placeholder remains (incl. BloodHound).
+for key in SECRET_KEY ZAP_API_KEY METASPLOIT_RPC_PASSWORD POSTGRES_PASSWORD BLOODHOUND_ADMIN_PASSWORD BLOODHOUND_NEO4J_PASSWORD BLOODHOUND_DB_PASSWORD; do
   current="$(env_get "${key}")"
   if needs_secret "${current}"; then
     env_set "${key}" "$(gen_secret)"

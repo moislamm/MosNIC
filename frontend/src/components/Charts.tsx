@@ -243,21 +243,35 @@ export function OutcomeChart({ completed, failed, running, fontSize = 12 }: { co
 export function GenericBarChart({
   data,
   colours,
+  onSelect,
+  fontSize = 12,
+  name = 'Count',
+  heightClass = 'h-72',
 }: {
   data: { label: string; value: number }[]
   colours?: string[]
+  /** When given, bars are clickable and call this with the label
+   *  (1.30.20 chart picker: bar form keeps the pie's click-through). */
+  onSelect?: (label: string) => void
+  fontSize?: number
+  name?: string
+  heightClass?: string
 }) {
   return (
-    <div className="h-72 w-full">
+    <div className={`${heightClass} w-full`}>
       <ResponsiveContainer width="100%" height="100%">
         <BarChart data={data} margin={{ top: 8, right: 16, left: 0, bottom: 0 }}>
           <CartesianGrid strokeDasharray="3 3" stroke="#94a3b8" opacity={0.3} vertical={false} />
-          <XAxis dataKey="label" tick={{ fontSize: 12 }} stroke="#94a3b8" interval={0} angle={data.length > 6 ? -25 : 0} textAnchor={data.length > 6 ? 'end' : 'middle'} height={data.length > 6 ? 56 : 30} />
-          <YAxis allowDecimals={false} tick={{ fontSize: 12 }} stroke="#94a3b8" />
-          <Tooltip contentStyle={tooltipStyle} itemStyle={tooltipItemStyle} />
-          <Bar dataKey="value" name="Count" radius={[4, 4, 0, 0]}>
+          <XAxis dataKey="label" tick={{ fontSize }} stroke="#94a3b8" interval={0} angle={data.length > 6 ? -25 : 0} textAnchor={data.length > 6 ? 'end' : 'middle'} height={data.length > 6 ? 56 : 30} />
+          <YAxis allowDecimals={false} tick={{ fontSize }} stroke="#94a3b8" />
+          <Tooltip contentStyle={tooltipStyleFor(fontSize)} itemStyle={tooltipItemStyle} />
+          <Bar dataKey="value" name={name} radius={[4, 4, 0, 0]} cursor={onSelect ? 'pointer' : undefined}>
             {data.map((d, i) => (
-              <Cell key={d.label} fill={(colours && colours[i]) || COLORS[i % COLORS.length]} />
+              <Cell
+                key={d.label}
+                fill={(colours && colours[i]) || COLORS[i % COLORS.length]}
+                onClick={onSelect ? () => onSelect(d.label) : undefined}
+              />
             ))}
           </Bar>
         </BarChart>
@@ -266,21 +280,114 @@ export function GenericBarChart({
   )
 }
 
-export function GenericLineChart({
+/** Generic pie over {label, value} rows (1.30.20 chart picker).
+ *  Zero rows have no slice to draw and are omitted; when nothing is
+ *  positive the caller has already shown its empty state, so this
+ *  renders a plain note instead of an empty circle. */
+export function GenericPieChart({
+  data,
+  colours,
+  onSelect,
+  fontSize = 12,
+  donut = false,
+  heightClass = 'h-72',
+}: {
+  data: { label: string; value: number }[]
+  colours?: string[]
+  /** When given, slices are clickable and call this with the label. */
+  onSelect?: (label: string) => void
+  fontSize?: number
+  donut?: boolean
+  heightClass?: string
+}) {
+  const rows = data
+    .map((d, i) => ({ ...d, colour: (colours && colours[i]) || COLORS[i % COLORS.length] }))
+    .filter((d) => d.value > 0)
+  if (rows.length === 0)
+    return <p className="flex h-32 items-center justify-center text-sm text-slate-500 dark:text-slate-400">No data to chart yet.</p>
+  return (
+    <div className={`${heightClass} w-full`}>
+      <ResponsiveContainer width="100%" height="100%">
+        <PieChart>
+          <Pie
+            data={rows}
+            dataKey="value"
+            nameKey="label"
+            cx="50%"
+            cy="50%"
+            innerRadius={donut ? 55 : 0}
+            outerRadius={95}
+            label={({ name, value }) => `${name}: ${value}`}
+            onClick={onSelect ? (_entry, index) => onSelect(rows[index].label) : undefined}
+            cursor={onSelect ? 'pointer' : undefined}
+          >
+            {rows.map((d) => (
+              <Cell key={d.label} fill={d.colour} />
+            ))}
+          </Pie>
+          <Tooltip contentStyle={tooltipStyleFor(fontSize)} itemStyle={tooltipItemStyle} />
+          <Legend />
+        </PieChart>
+      </ResponsiveContainer>
+    </div>
+  )
+}
+
+/** Generic trend (area over time) over {date, value} rows — the
+ *  TrendChart look for series that are not hosts-discovered
+ *  (1.30.20: posture, flow, syslog, traffic). */
+export function GenericTrendChart({
   data,
   name,
+  fontSize = 12,
+  domain,
+  heightClass = 'h-72',
 }: {
   data: { date: string; value: number }[]
   name: string
+  fontSize?: number
+  domain?: [number | 'auto', number | 'auto']
+  heightClass?: string
 }) {
   return (
-    <div className="h-72 w-full">
+    <div className={`${heightClass} w-full`}>
+      <ResponsiveContainer width="100%" height="100%">
+        <AreaChart data={data} margin={{ top: 8, right: 16, left: 0, bottom: 0 }}>
+          <CartesianGrid strokeDasharray="3 3" stroke="#94a3b8" opacity={0.3} />
+          <XAxis dataKey="date" tick={{ fontSize }} stroke="#94a3b8" />
+          <YAxis allowDecimals={false} domain={domain} tick={{ fontSize }} stroke="#94a3b8" />
+          <Tooltip contentStyle={tooltipStyleFor(fontSize)} itemStyle={tooltipItemStyle} />
+          <Area type="monotone" dataKey="value" name={name} stroke="#0d9488" fill="#0d9488" fillOpacity={0.25} strokeWidth={2} />
+        </AreaChart>
+      </ResponsiveContainer>
+    </div>
+  )
+}
+
+export function GenericLineChart({
+  data,
+  name,
+  fontSize = 12,
+  domain = [0, 100],
+  heightClass = 'h-72',
+}: {
+  data: { date: string; value: number }[]
+  name: string
+  fontSize?: number
+  /** Y-axis domain. The default [0, 100] is the posture-score scale
+   *  report charts have always used; count/byte series pass
+   *  ['auto', 'auto'] (1.30.20) instead of being clipped at 100. */
+  domain?: [number | 'auto', number | 'auto']
+  heightClass?: string
+}) {
+  return (
+    <div className={`${heightClass} w-full`}>
       <ResponsiveContainer width="100%" height="100%">
         <LineChart data={data} margin={{ top: 8, right: 16, left: 0, bottom: 0 }}>
           <CartesianGrid strokeDasharray="3 3" stroke="#94a3b8" opacity={0.3} />
-          <XAxis dataKey="date" tick={{ fontSize: 12 }} stroke="#94a3b8" />
-          <YAxis domain={[0, 100]} tick={{ fontSize: 12 }} stroke="#94a3b8" />
-          <Tooltip contentStyle={tooltipStyle} itemStyle={tooltipItemStyle} />
+          <XAxis dataKey="date" tick={{ fontSize }} stroke="#94a3b8" />
+          <YAxis domain={domain} tick={{ fontSize }} stroke="#94a3b8" />
+          <Tooltip contentStyle={tooltipStyleFor(fontSize)} itemStyle={tooltipItemStyle} />
           <Line type="monotone" dataKey="value" name={name} stroke="#2563eb" strokeWidth={2} dot={{ r: 3 }} />
         </LineChart>
       </ResponsiveContainer>

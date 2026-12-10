@@ -96,7 +96,8 @@ def test_sources_covers_every_source_with_recorded_facts(monkeypatch):
                          "harvester", "masscan", "amass", "whatweb",
                          "nikto", "gobuster", "ffuf", "snmp", "zmap",
                          # 1.14.0 engines: same pattern.
-                         "prowler", "massdns", "subfinder",
+                         "prowler", "massdns", "subfinder", "netexec", "bloodhound",
+                         "traceroute",
                          # 1.18.0 syslog ingest: the receiver row.
                          "syslog_ingest",
                          # 1.23.0 IOC threat-intel feeds (one row per
@@ -300,7 +301,7 @@ def test_read_status_includes_sources(db, monkeypatch):
         "neighbours", "wmi", "ssh", "sweep", "zeroconf", "banner", "flow",
         "firewall", "correlation",
         "masscan", "zmap",
-        "prowler", "massdns", "subfinder", "app", "syslog_ingest"]
+        "prowler", "massdns", "subfinder", "netexec", "bloodhound", "traceroute", "app", "syslog_ingest"]
     assert body["sources"][0]["status"] == "current"
 
 
@@ -325,7 +326,7 @@ def test_status_api_exposes_sources(client, auth_headers, monkeypatch):
                     "neighbours", "wmi", "ssh", "sweep", "zeroconf", "banner",
                     "flow", "firewall", "correlation",
                     "masscan", "zmap",
-                    "prowler", "massdns", "subfinder", "app", "syslog_ingest"]
+                    "prowler", "massdns", "subfinder", "netexec", "bloodhound", "traceroute", "app", "syslog_ingest"]
 
 
 # --- run_refresh stamps per-step completion times -----------------------

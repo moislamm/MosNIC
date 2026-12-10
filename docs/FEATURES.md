@@ -1,6 +1,6 @@
 # MosNIC — Features beyond scanning
 
-MosNIC 1.30.10 is more than a scanner. This page covers the
+MosNIC 1.38.0 is more than a scanner. This page covers the
 ingest and monitoring features that need a sender or exporter
 pointed at MosNIC, plus the in-app help. For Deep Discovery
 (SNMP/WMI/SSH/neighbours/firewall discovery) see
@@ -87,3 +87,49 @@ problems. These docs ([DEPLOYMENT.md](DEPLOYMENT.md),
 [TROUBLESHOOTING.md](TROUBLESHOOTING.md)) cover install,
 security posture and the API; day-to-day feature use lives in
 the in-app Help.
+
+## Master Scan, firewall, NetExec, BloodHound, traceroute
+
+Master Scan stages several engines in one orchestrated run.
+The firewall engine collects read-only from twelve families
+(OPNsense, Palo Alto PAN-OS, Fortinet FortiOS, Cisco ASA,
+Cisco FTD, Juniper SRX, Check Point, Sophos, SonicWall,
+WatchGuard, Meraki MX, pfSense), fingerprint-first: a vendor
+mismatch is recorded, never collected under. NetExec runs
+authenticated Windows/SMB checks in Check / Prove / Full
+tiers. BloodHound CE analyses AD attack paths using
+internal-only services. Nuclei Full is an opt-in
+full-template run. Traceroute offers probe types, Paris
+mode, run comparison and a geographic hop map. All of these
+are off by default; enable them in Settings and supply your
+own credentials/targets. Vendor and Windows collectors
+beyond OPNsense are harness-tested — validate against your
+own lab before relying on them.
+
+## NetBox write-back and CVE watch
+
+Write-back pushes discovered devices into NetBox
+review-first: approve the diff before anything is written,
+with per-run site selection, slug overrides, object filters,
+scan-IP scope and scheduled runs (off by default). CVE watch
+follows advisories for the vendors/technologies you select,
+with advanced filters, saved defaults and a header ticker.
+
+## Authentication: TACACS+ client and Entra ID
+
+Logins can use RADIUS, TACACS+ (PAP/ASCII; no CHAP) and
+Microsoft Entra ID SSO (OIDC + PKCE, group→role, JIT users),
+in RADIUS → TACACS+ → local order with local fall-through.
+All off by default; Entra needs an app registration and the
+HTTPS base URL.
+
+## RADIUS and TACACS+ servers
+
+MosNIC can run managed FreeRADIUS (compose profile
+`radius`, UDP 1812/1813) and tac_plus-ng (profile `tacacs`,
+TCP 49): users, groups, clients, policies, config versions
+and accounting, with masked/write-only secrets. Both are
+off by default and publish no listener until you start the
+profile. Bind `HOST_LAN_IP` to your LAN address, never
+WAN-forward them, and keep a local break-glass admin on
+every network device.

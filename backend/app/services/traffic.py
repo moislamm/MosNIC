@@ -782,7 +782,26 @@ def roll_hourly(db, now: datetime | None = None) -> int:
     return rolled
 
 
-def purge_traffic_data(db, now: datetime | None = None) -> dict:
+_PURGE_THROTTLE = timedelta(minutes=30)
+
+
+def _purge_throttled(db, now, meta_key="last_purge") -> bool:
+    """True when a purge ran within the throttle window (meta-stored,
+    so it holds across worker restarts). Manual purge passes
+    force=True and always runs."""
+    raw = get_meta(db, meta_key) or {}
+    at = raw.get("at") if isinstance(raw, dict) else None
+    if not at:
+        return False
+    try:
+        last = datetime.fromisoformat(str(at))
+    except ValueError:
+        return False
+    return (now - last) < _PURGE_THROTTLE
+
+
+def purge_traffic_data(db, now: datetime | None = None,
+                       force: bool = False) -> dict:
     """The purge step only (§3.3): 5-minute rollups past
     traffic_5m_retention_days, hourly past
     traffic_hourly_retention_days, and the raw ring via the
@@ -794,6 +813,13 @@ def purge_traffic_data(db, now: datetime | None = None) -> dict:
     collector's data (there is no per-collector purge here)."""
     now = now or _now()
     out: dict = {}
+    # 1.35.3: the aggregator tick (every 5 min) used to run the
+    # full retention deletes + raw-ring count every tick. Automatic
+    # purges throttle to 30 min; manual purge-raw forces.
+    if not force and _purge_throttled(db, now):
+        return {"rollups_5m_deleted": 0, "rollups_hourly_deleted": 0,
+                "raw_deleted_old": 0, "raw_deleted_over_max": 0,
+                "skipped": "throttled"}
     days_5m = get_traffic_int(db, "traffic_5m_retention_days", 90)
     days_hourly = get_traffic_int(db, "traffic_hourly_retention_days", 365)
     cutoff_5m = now - timedelta(days=max(1, days_5m))
@@ -820,6 +846,10 @@ def purge_traffic_data(db, now: datetime | None = None) -> dict:
     except Exception as e:
         logger.warning("traffic: raw-ring purge failed: %s", e)
         out["raw_error"] = str(e)[:200]
+    try:
+        set_meta(db, "last_purge", {"at": now.isoformat()})
+    except Exception:
+        pass
     return out
 
 
@@ -931,13 +961,17 @@ def overview(db, *, start=None, end=None) -> dict:
     total_bytes, total_packets, total_flows, row_count = (
         int(totals[0] or 0), int(totals[1] or 0),
         int(totals[2] or 0), int(totals[3] or 0))
-    devices = {str(d.id): d for d in db.query(Device).all()}
     talkers = (base.with_entities(
         model.src_ip, model.src_device_id,
         func.coalesce(func.sum(model.bytes), 0).label("b"),
         func.coalesce(func.sum(model.flow_count), 0).label("f"))
         .group_by(model.src_ip, model.src_device_id)
         .order_by(func.sum(model.bytes).desc()).limit(10).all())
+    _talker_ids = [dev_id for _ip, dev_id, _b, _f in talkers if dev_id]
+    devices = ({str(did): hostname for did, hostname in
+                db.query(Device.id, Device.hostname)
+                .filter(Device.id.in_(_talker_ids)).all()}
+               if _talker_ids else {})
     apps = (base.with_entities(
         model.app_label, model.app_source,
         func.coalesce(func.sum(model.bytes), 0).label("b"),
@@ -966,8 +1000,7 @@ def overview(db, *, start=None, end=None) -> dict:
         "top_talkers": [{
             "src_ip": ip,
             "device_id": str(dev_id) if dev_id else None,
-            "device_name": (devices[str(dev_id)].hostname
-                            if dev_id and str(dev_id) in devices else None),
+            "device_name": (devices.get(str(dev_id)) if dev_id else None),
             "bytes": int(b or 0), "flow_count": int(f or 0),
         } for ip, dev_id, b, f in talkers],
         # 1.30.8: top_apps/top_domains MUST carry flow_count and share
@@ -1086,51 +1119,76 @@ def set_ignored_ips(db, ips) -> None:
     set_meta(db, "ignored_ips", {"ips": sorted(set(str(x) for x in ips))})
 
 
-def unidentified_devices(db, *, start=None, end=None, limit=50) -> list[dict]:
-    """IPs that appear in flows but are not in inventory (§5.2):
-    IP, first/last seen, bytes, top ports. Derived from the
-    5-minute rollups — never auto-added to inventory (the ARP-sync
-    rule). Ignored IPs (traffic_meta) are excluded."""
+def _unidentified_query(db, start, end):
+    """Rollup rows whose src_ip has NO inventory device (anti-join
+    in SQL, 1.35.3 — was: load every device IP + top-200 talkers,
+    filter in Python, so a quiet unidentified host never appeared
+    and the overview count was capped/biased)."""
+    from sqlalchemy import select as _select
+    known = _select(Device.ip).where(Device.ip.isnot(None))
+    q = (db.query(TrafficRollup5m)
+         .filter(TrafficRollup5m.bucket_5m >= start,
+                 TrafficRollup5m.bucket_5m < end,
+                 ~TrafficRollup5m.src_ip.in_(known)))
+    ignored = get_ignored_ips(db)
+    if ignored:
+        q = q.filter(~TrafficRollup5m.src_ip.in_(sorted(ignored)))
+    return q
+
+
+def unidentified_count(db, *, start=None, end=None) -> int:
+    """Distinct unidentified src IPs in range (anti-join count)."""
     if start is None:
         start = _now() - timedelta(days=7)
     if end is None:
         end = _now()
-    known = {d.ip for d in db.query(Device.ip).filter(
-        Device.ip.isnot(None)).all() if d.ip}
-    ignored = get_ignored_ips(db)
-    rows = (db.query(
+    q = _unidentified_query(db, start, end)
+    return int(q.with_entities(
+        func.count(func.distinct(TrafficRollup5m.src_ip))).scalar() or 0)
+
+
+def unidentified_devices(db, *, start=None, end=None, limit=50) -> list[dict]:
+    """IPs that appear in flows but are not in inventory (§5.2):
+    IP, first/last seen, bytes, top ports. Derived from the
+    5-minute rollups — never auto-added to inventory (the ARP-sync
+    rule). Ignored IPs (traffic_meta) are excluded. 1.35.3:
+    anti-join + one batched top-ports query (was N+1 per IP)."""
+    if start is None:
+        start = _now() - timedelta(days=7)
+    if end is None:
+        end = _now()
+    base = _unidentified_query(db, start, end)
+    rows = (base.with_entities(
         TrafficRollup5m.src_ip,
         func.coalesce(func.sum(TrafficRollup5m.bytes), 0).label("b"),
         func.min(TrafficRollup5m.first_seen).label("first"),
         func.max(TrafficRollup5m.last_seen).label("last"))
-        .filter(TrafficRollup5m.bucket_5m >= start,
-                TrafficRollup5m.bucket_5m < end)
         .group_by(TrafficRollup5m.src_ip)
         .order_by(func.sum(TrafficRollup5m.bytes).desc())
-        .limit(limit * 4).all())
-    out = []
-    for ip, b, first, last in rows:
-        if ip in known or ip in ignored:
-            continue
-        ports = (db.query(
-            TrafficRollup5m.dst_port,
+        .limit(limit).all())
+    ips = [r[0] for r in rows]
+    ports_by_ip: dict[str, list] = {}
+    if ips:
+        port_rows = (db.query(
+            TrafficRollup5m.src_ip, TrafficRollup5m.dst_port,
             func.coalesce(func.sum(TrafficRollup5m.bytes), 0).label("b"))
             .filter(TrafficRollup5m.bucket_5m >= start,
                     TrafficRollup5m.bucket_5m < end,
-                    TrafficRollup5m.src_ip == ip,
+                    TrafficRollup5m.src_ip.in_(ips),
                     TrafficRollup5m.dst_port.isnot(None))
-            .group_by(TrafficRollup5m.dst_port)
-            .order_by(func.sum(TrafficRollup5m.bytes).desc())
-            .limit(3).all())
-        out.append({
-            "ip": ip, "bytes": int(b or 0),
-            "first_seen": first.isoformat() if first else None,
-            "last_seen": last.isoformat() if last else None,
-            "top_ports": [int(p) for p, _ in ports],
-        })
-        if len(out) >= limit:
-            break
-    return out
+            .group_by(TrafficRollup5m.src_ip, TrafficRollup5m.dst_port)
+            .order_by(TrafficRollup5m.src_ip,
+                      func.sum(TrafficRollup5m.bytes).desc()).all())
+        for ip, port, _b in port_rows:
+            lst = ports_by_ip.setdefault(ip, [])
+            if len(lst) < 3:
+                lst.append(int(port))
+    return [{
+        "ip": ip, "bytes": int(b or 0),
+        "first_seen": first.isoformat() if first else None,
+        "last_seen": last.isoformat() if last else None,
+        "top_ports": ports_by_ip.get(ip, []),
+    } for ip, b, first, last in rows]
 
 
 # --- collectors (§2.4: per-collector token auth) -----------------------------

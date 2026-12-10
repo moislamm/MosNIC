@@ -123,9 +123,9 @@ def test_migration_0038_up_down_up_on_sqlite():
     assert (expected_runs | expected_results | expected_hand) <= tables
 
 
-def test_rbac_catalogue_is_210_keys():
-    assert len(ALL_PERMISSIONS) == 212
-    assert len(set(ALL_PERMISSIONS)) == 212  # no duplicates
+def test_rbac_catalogue_is_219_keys():
+    assert len(ALL_PERMISSIONS) == 263
+    assert len(set(ALL_PERMISSIONS)) == 263  # no duplicates
     # Every engine key for the six new table engines + flow exists.
     for slug in ("neighbours", "wmi", "sweep", "zeroconf", "banner",
                  "firewall", "flow"):

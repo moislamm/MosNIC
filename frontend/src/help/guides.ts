@@ -16,9 +16,9 @@
  * no entry points at a missing page.
  */
 import {
-  ENGINE_CONFIGS,
   amassConfig,
   bannerConfig,
+  bloodhoundConfig,
   ffufConfig,
   firewallConfig,
   gobusterConfig,
@@ -26,18 +26,23 @@ import {
   masscanConfig,
   massdnsConfig,
   neighboursConfig,
+  netexecConfig,
   niktoConfig,
   prowlerConfig,
   snmpConfig,
   sshConfig,
   subfinderConfig,
   sweepConfig,
+  tracerouteConfig,
   whatwebConfig,
   wmiConfig,
   zeroconfConfig,
   zmapConfig,
 } from '../pages/engines/engineConfigs'
 import type { EngineConfig } from '../pages/engines/EnginePage'
+import { GUIDE_SECTION_HEADINGS } from './guideMeta'
+
+export { GUIDE_SECTION_HEADINGS, guideIdForPath } from './guideMeta'
 
 export interface GuideSection {
   heading: string
@@ -58,19 +63,11 @@ export interface GuideEntry {
   versionLine: string
 }
 
-export const GUIDE_SECTION_HEADINGS = [
-  'What it does',
-  'What it needs',
-  'How to run it',
-  'Reading the results',
-  'Common problems',
-] as const
-
 /** "Updated …" date for every guide written in this build. */
-const UPDATED = '6 December 2026'
+const UPDATED = '10 December 2026'
 
 function appVersionLine(): string {
-  return `Guide covers MosNIC 1.30.10 · Updated ${UPDATED}`
+  return `Guide covers MosNIC 1.38.0 · Updated ${UPDATED}`
 }
 
 /** Build an engine guide: section 1 is the config description,
@@ -92,7 +89,7 @@ function s(heading: string, ...paragraphs: string[]): GuideSection {
 }
 
 // ---------------------------------------------------------------------------
-// Engine guides (19)
+// Engine guides (21)
 // ---------------------------------------------------------------------------
 
 const ENGINE_GUIDES: GuideEntry[] = [
@@ -441,12 +438,12 @@ const ENGINE_GUIDES: GuideEntry[] = [
   engineGuide(firewallConfig, [
     s(
       'What it needs',
-      'An OPNsense firewall on your own network — OPNsense only in v1.',
-      'A read-only OPNsense API credential from Settings → Credentials (the run form only offers firewall_api rows). The base URL is https://192.168.1.1:8443 — port 443 is dead. Every use is audit-logged.',
+      'A firewall on your own network: OPNsense, Palo Alto, FortiOS, Cisco ASA or FTD (via FMC), Juniper SRX, Check Point (via its management server), Sophos, SonicWall, WatchGuard (via WatchGuard Cloud), Meraki MX or pfSense.',
+      'A read-only credential for the picked vendor from Settings → Credentials (the run form only offers that vendor\'s rows). For OPNsense the base URL is https://192.168.1.1:8443 — port 443 is dead. Every use is audit-logged.',
     ),
     s(
       'How to run it',
-      'Type the firewall host and pick the credential set. Collection is tried in order — API, then SNMP, then read-only SSH — and you can narrow the methods on the form. Then start the run.',
+      'Pick the vendor for the box, type the firewall host and pick the credential set. Collection is tried in order — API, then SNMP, then read-only SSH — and you can narrow the methods on the form. Then start the run.',
     ),
     s(
       'Reading the results',
@@ -455,7 +452,7 @@ const ENGINE_GUIDES: GuideEntry[] = [
     ),
     s(
       'Common problems',
-      'Other vendors (pfSense, FortiGate, Palo Alto and the rest) are a future list, not a setting. Only OPNsense is collected in v1.',
+      'If the fingerprint disagrees with your vendor pick, nothing is collected and the run says so — check the pick. WatchGuard needs WatchGuard Cloud (a locally-managed Firebox reports rules as not collected); FTD is read via FMC, not the on-box FDM.',
       'MosNIC NEVER pushes, edits, deletes or reorders a rule in this release. If a rule needs changing, change it on the firewall itself.',
     ),
   ]),
@@ -480,6 +477,77 @@ const ENGINE_GUIDES: GuideEntry[] = [
       'Host-key checks are ignored by design: the run never refuses a host over its key and there is no accept-once store. A changed fingerprint is flagged — worth a note, not a silent pass.',
     ),
   ]),
+  engineGuide(netexecConfig, [
+    s(
+      'What it needs',
+      'Computers on your own network only — typed, picked from the inventory, or added from the shared scan list / watchlist. NetExec is off by default; turn it on in Settings → Engines first.',
+      'Check needs no login. Prove needs one login — typed for the run, or a saved test-account set from Settings → Credentials. Full also needs the accounts and weak password(s) to check. Use test accounts, never a real admin login.',
+    ),
+    s(
+      'How to run it',
+      'Three steps: pick the computers, pick what you want to find out (plain-language checks such as “Find shares anyone can read”), then supply a login once if a check needs one. You never pick a protocol, a module or a flag — MosNIC builds the command on the server.',
+      'Check reads only. Prove tries the login you supplied, and each try is logged on that computer, so it asks you to confirm by typing one picked computer exactly. Full checks for weak / common passwords and can lock an account if it guesses wrong too many times — it needs the same confirmation, and the safety limits in Advanced stop it early by default. Advanced is collapsed; a run never needs it opened.',
+    ),
+    s(
+      'Reading the results',
+      'Each result is a computer, a share, a user, a group, a session, a login that worked or failed, or a finding. A working guest or blank-password login, a readable share, a guessed weak password and an admin login are findings with plain-language fixes; a failed login is just a result, never a finding.',
+      'The graph shows computer → share and computer → user, and “can log on to” where a login worked. Exports never contain a password. A run where every computer is unreachable fails loudly with the reason; hosts that answer but refuse every login are a completed run.',
+    ),
+    s(
+      'Common problems',
+      'A check that says “Needs a login” cannot be picked until step 3 has a username and password, or a saved login. The domain check needs a domain controller among the picked computers — on a workgroup-only network there is nothing for it to check.',
+      'If an account refuses logins after a Full run, it may be locked — check the account and unlock it there; MosNIC cannot unlock it for you. NetExec never dumps credentials, never runs code on a computer, and never writes to one, in any tier — there is no setting that turns those on.',
+    ),
+  ]),
+  engineGuide(bloodhoundConfig, [
+    s(
+      'What it needs',
+      'Your own Active Directory domain, added on the BloodHound page with one domain controller (hostname or IP — MosNIC never guesses it). BloodHound is off by default; turn it on in Settings → Engines first. At home with no domain controller there is nothing to map, and a collect with no domain configured is refused rather than returning an empty green result.',
+      'One read-only login: a plain domain user is enough, typed for the run or saved in Settings → Credentials. Never use a Domain Admin login for collection. Junior roles can view answers but cannot start a collect or ask sensitive questions.',
+    ),
+    s(
+      'How to run it',
+      'Three steps: pick the domain, pick how much of the domain to collect (domain controllers only, standard, or deep) and the plain-language questions you want answered, then supply the login once. You never pick a collection method or write a query — MosNIC collects and answers on the server. Advanced is collapsed; a run never needs it opened.',
+      'A deep collect contacts every computer in the domain and is noisy, so it asks you to confirm by typing the domain exactly. A question that needs a bigger collect, or a sensitive question your role cannot ask, says why on its card instead of failing after you run.',
+    ),
+    s(
+      'Reading the results',
+      'Each question gets an answer in plain words. A path to Domain Admin is shown as numbered steps — who is in which group, who is admin where, whose session is exposed — with the fix being to break the chain at a named step. “No path found in this collect” is a completed answer, not a failure.',
+      'Findings land on the Vulnerabilities page with a severity and a plain-language fix; they have no CVE, so no CVSS score is shown or invented. The graph shows one answer at a time, never the whole domain. Exports never contain a password or a full directory list, and executive reports carry counts only — no account names, no full paths.',
+    ),
+    s(
+      'Common problems',
+      '“Not collected yet” means that domain has never been collected; “What changed since the last collect?” needs two collects to compare. Session answers need the account to reach the computers — if it cannot, the run note says session data was not collected rather than pretending there are no sessions.',
+      'A wrong password or an unreachable domain controller fails the run loudly with the reason named. BloodHound never writes to the domain, never dumps credentials or hashes, and never collects a domain that is not in the domains list. Azure is not in this version.',
+    ),
+  ]),
+  {
+    ...engineGuide(tracerouteConfig, [
+    s(
+      'What it needs',
+      'One destination — a hostname or IP address — and Traceroute switched on in Settings → Engines (it is off by default). LAN destinations work straight away. Public internet destinations also need “Allow public destinations” switched on in Settings → Engines → Traceroute and the traceroute.run.public permission (senior and above by default); junior roles can view runs and trace LAN destinations. No login or credential is needed, and no web page is fetched.',
+      'Provider and place details for public hops come from the DB-IP Lite data already on the server. If that data is missing, the path still completes and simply shows no location. City locations for provider routers are approximate — IP Geolocation by DB-IP.',
+    ),
+    s(
+      'How to run it',
+      'Type the destination (a pasted http:// or https:// address is reduced to its host), pick a probe type — ICMP, UDP, TCP, HTTP (TCP/80), HTTPS (TCP/443) or DNS (port 53) — and run. The source is always shown: today that is this MosNIC server, and the path is measured from there. Advanced is collapsed and holds the destination port, address family, max hops, probes per hop, timeout, probe interval, packet size, first TTL, Paris mode and reverse DNS; a run never needs it opened.',
+      'A public-looking destination asks you to tick a confirmation and type the destination exactly before it will run. The server resolves the name and checks the real address, so a name that resolves to a blocked address (loopback, link-local, multicast, reserved or CGNAT) is refused even if it looks harmless.',
+    ),
+    s(
+      'Reading the results',
+      'The path is shown as hop cards from source to destination with a detail table underneath: responder name and IP, provider (ASN) and approximate place, probes sent and received, probe-reply loss, and last / average / best / worst latency plus jitter. Selecting a card highlights its table row. The interpretation panel says in plain words whether the destination was reached, which hops stayed silent, where traffic left the local network and which providers it crossed. Earlier runs stay in the history and can be compared hop by hop.',
+      'While a run probes, hops appear on the Geo map as they are discovered (numbered in TTL order, destination in green, amber rings where the network/ASN changes); a completed run can replay the path without re-probing. The map reuses the Topology world map and DB-IP Lite data — locations are approximate, country-only placements are dashed and labelled, and private, CGNAT, silent and no-geo hops are listed as “not plotted” with the reason, never given an invented position. Dashed segments cross hops that cannot be plotted or are filtered out; they are visual connectors, not proof of a direct route or the physical fibre path.',
+      'Run filters narrow history by date/time, destination, IP/subnet, protocol, status, reached/not, owner, AS, ISP/network organisation, country/city, keyword and loss/latency. Hop filters do the same inside one path and always show how many hops are filtered out. Every card collapses/expands (remembered), the page search filters and highlights cards, and Expand/Collapse all works across the page. Selecting a hop shows AS number, network/ASN organisation (not a guaranteed consumer ISP name), approximate place and placement quality, and measurements; WHOIS organisation is fetched only when you ask for that hop. Map tiles come from OpenStreetMap in your browser (IP Geolocation by DB-IP; © OpenStreetMap contributors).',
+      'This is the forward path from the MosNIC node shown. Replies may return by a different route. A hop shown as * did not reply — that is normal on the internet and does not mean the router is down, especially when later hops answer. Loss at a middle hop that does not continue to later hops is usually that router rate-limiting probes, not lost user traffic; loss that persists to the destination is the kind worth investigating. Jitter shown as “—” could not be measured (fewer than two replies), it is not zero.',
+    ),
+    s(
+      'Common problems',
+      '“Not reached” with a partial path usually means the destination or a firewall silently drops the probe type you picked — try HTTPS or TCP to a port the destination actually serves, or UDP if ICMP is filtered. HTTP/HTTPS here means TCP probes to ports 80/443; MosNIC does not fetch the web page or make a TLS handshake as part of the path probe, so a reached HTTPS path does not prove the website itself works.',
+      'A LAN destination is usually one or two hops — that is correct, not a missing path. If IPv6 is picked explicitly and this server has no IPv6 route, the run fails saying so rather than silently falling back to IPv4. Several responders at one hop means parallel paths (ECMP); Paris mode keeps probes on one path, and turning it off may mix branches together.',
+    ),
+    ]),
+    versionLine: 'Guide covers MosNIC 1.34.0 · off by default · Updated 8 December 2026',
+  },
 ]
 
 // ---------------------------------------------------------------------------
@@ -497,7 +565,7 @@ const PAGE_GUIDES: GuideEntry[] = [
       s(
         'What it does',
         'The Dashboard is the network at a glance: counts of devices, hosts, open ports, services, scans and vulnerabilities, plus charts, recent activity, the latest devices and engine status. The subtitle line says which date range is showing and how many widgets show live data.',
-        'The tab strip switches between views: Global, one tab per engine (Nmap, Masscan, ZMap, Amass, subfinder, massdns, theHarvester, WhatWeb, Nikto, Gobuster, ffuf, SNMP, Prowler), and Deep Discovery.',
+        'The tab strip switches between views: Global, one tab per engine (Nmap, Masscan, ZMap, Amass, subfinder, massdns, theHarvester, WhatWeb, Nikto, Gobuster, ffuf, SNMP, Prowler, NetExec, BloodHound), and Deep Discovery. Widgets exist for every engine and feature — including Neighbours, Firewall, LAN sweep, WMI, mDNS / SSDP, Banner, Correlation, Threat feeds, the Network map and Master Scan progress — but nothing shows until you add it.',
       ),
       s(
         'What it needs',
@@ -506,17 +574,18 @@ const PAGE_GUIDES: GuideEntry[] = [
       s(
         'How to run it',
         'Pick a tab to change the view, and pick a date range to change what the charts cover. Use “Add widget” to add one, drag a widget to move it, and resize it from its corner. A hidden widget keeps its size and position, so showing it again puts it back where it was.',
-        'The Deep Discovery tab shows three widgets: Config drift, Syslog ingest and Flow — each a summary of its page, each gated by that page’s permission.',
+        'The Deep Discovery tab offers ten widgets: Config drift, Syslog ingest, Flow, Neighbours, Firewall, LAN sweep, WMI, mDNS / SSDP, Banner and Correlation — each a summary of its page, each gated by that page’s permission. Threat feeds and Network map can be added on any tab.',
+        'Chart widgets can change their picture: where a widget offers more than one chart form, a Pie / Bar / Line / Trend switch sits next to Numbers / Picture / Both in the card header (it hides in Numbers mode). Only the forms that fit the data are offered — a timeline gets Trend, Line or Bar; a breakdown gets Pie or Bar. The same choice is in My Settings, beside the display mode.',
       ),
       s(
         'Reading the results',
         'The top row counts the network: total devices, active hosts, open ports, services, scans, vulnerabilities and unknown devices. The charts show hosts discovered, top open ports, OS distribution, scan outcomes, findings by severity and top services. “Recent activity” is the newest timeline events; “Latest devices” is the newest inventory.',
-        'The per-engine tabs show that engine’s own summary widget. The Deep Discovery tab’s three widgets summarise config drift, syslog ingest and flow — the detail lives on their pages.',
+        'The per-engine tabs show that engine’s own summary widget. The Deep Discovery widgets summarise their latest run (status, when it ran, and result counts — firewall counts only, never rule contents); Correlation shows open conflicts, Threat feeds shows cached indicators per feed, and Network map counts devices, links and unlinked devices. The detail lives on their pages, through each widget’s View link.',
       ),
       s(
         'Common problems',
-        'A widget that says “No data yet” is waiting on data, not broken: run a scan to populate the trend, the ports and the OS charts.',
-        'The subfinder, massdns and Prowler tabs hide while those engines are switched off. The other engine tabs stay visible.',
+        'A widget that says “No data yet” is waiting on data, not broken: run a scan to populate the trend, the ports and the OS charts. A Deep Discovery widget that says its engine is off, or that there are no runs yet, is reporting honestly — enable the engine in Settings or start a run from its page. WMI also needs a Windows account in Settings → Credentials.',
+        'The subfinder, massdns, Prowler, NetExec and BloodHound tabs hide while those engines are switched off. The other engine tabs stay visible.',
         'If the numbers look stale, check the date range in the subtitle — a narrow range hides older activity.',
       ),
     ],
@@ -843,24 +912,30 @@ const PAGE_GUIDES: GuideEntry[] = [
       s(
         'What it does',
         'The network as a map: devices as nodes, links as edges. The map is built from what discovery actually found — confirmed links, inferred links and observed traffic — and the edges are honest about which is which.',
+        'The Map view is a world map: the public IP addresses MosNIC knows — your own public address, public targets you have scanned, public addresses in findings — plotted where they are, with arcs showing the traffic between them. Private LAN addresses are never plotted; traffic from your LAN is drawn from home.',
       ),
       s(
         'What it needs',
         'Discovery data: neighbours (CDP/LLDP) for confirmed links, ARP and subnet data for inferred links, flow records for observed traffic. A map with no links means no discovery method has found any yet.',
+        'The Map view needs the location database (DB-IP Lite). It downloads itself — free, no account, no licence key — and updates monthly; the Updates page shows which edition is on the server and can download it on demand. Traffic arcs come from the flow data, so they need flows being collected, and lines from home need your public address looked up once (run External Exposure).',
       ),
       s(
         'How to run it',
         'Drag nodes to arrange the map; “Fit to screen” and “Reset layout” restore the view. Click a node for its detail and a link to its host page. “Refresh now” reloads the data. Export the map as PNG, SVG or JSON. Expanding a node is session-only and resets on reload.',
+        'Display options change presentation only — they never start a scan. Use the Standard, Inventory, Risk, Services or Discovery preset, or choose the node label and sub-label, colour-by and group-by dimension (subnet, vendor/manufacturer, class, status, site, OS, source, scan/profile, services, vulnerability severity or KEV), badges and layers. Search covers IP, hostname, MAC, vendor, OS, site, source, scan/profile, service, port, VLAN and CVE. “Save as my default” remembers the display and filters for your account; “Reset default” returns to the standard view. Colour is paired with a marker letter and legend counts, so colour is never the only signal. Site comes only from a NetBox mapping rule or configured default site — otherwise it says Unassigned. KEV badges come from the cached CISA catalogue; if that data is unavailable MosNIC says so rather than calling a device safe.',
+        'For the world map, choose Map in the view switcher (Combined / L2 / L3 / Map). Filter the arcs by time range, source, destination, minimum traffic and verdict; filter the markers by country, network (ASN organisation) and search. Click a marker for its place, network, WHOIS and device or finding link. “Save as my defaults” remembers the range and threshold for your next visit; the filter picks themselves reset on reload. Live updates re-polls every 30 seconds, as on the graph.',
       ),
       s(
         'Reading the results',
         'Edges are honest: confirmed links are solid (CDP/LLDP or the bridge forwarding table), inferred links are dashed (same subnet plus ARP only), observed links are dotted (flow only — traffic was seen, nothing more). Node size is the open-port count; a dashed outline means the device is not active. Device type is inferred from OS, vendor and open services.',
         'A flow edge is shown as “observed traffic” and never upgrades an inferred link. A flow from an unknown IP does not create a device.',
+        'On the world map each arc is one source-to-destination pair over the chosen range: thicker means more data, red means malicious, teal-green means clean, and grey means not checked — unknown, never safe. Lines from home cover all traffic from your LAN; they are not one device’s traffic. A marker with a dashed outline is placed at the country centre, and city pins are approximate — the popup says which. An address with no coordinates is listed under the map as “Could not place”, never silently dropped.',
       ),
       s(
         'Common problems',
         '“No confirmed path from this node” means only inferred or observed links reach it. Confirmed links need CDP/LLDP neighbours or bridge data — run the Neighbours engine.',
         'A device missing from the map was never discovered with a link. The Inventory may still list it.',
+        '“Location data is still downloading” means the database is not on the server yet — the map lights up once it lands; if the download failed, open the Updates page and try again. No arcs usually means no traffic in the range, or everything is below the minimum-traffic threshold — widen the range or lower the threshold. No lines from home means your public address has not been looked up yet.',
       ),
     ],
     versionLine: appVersionLine(),
@@ -892,6 +967,36 @@ const PAGE_GUIDES: GuideEntry[] = [
         'Common problems',
         'Purging findings cannot be undone. It deletes the finding records — the scans that found them stay in Scan History.',
         'A finding that will not go away is re-found by the next scan. Fix the underlying problem on the device, then re-scan.',
+      ),
+    ],
+    versionLine: appVersionLine(),
+  },
+  {
+    id: 'cve-watch',
+    title: 'CVE watch',
+    subtitle: 'New CVEs for your watched vendors and products',
+    route: '/cve-watch',
+    group: 'Overview',
+    sections: [
+      s(
+        'What it does',
+        'CVE watch checks NVD each night for newly published CVEs matching the vendors and products on your watch list. The newest matches appear in the feed button at the top of every page, next to “Network Operations Centre”, with a badge counting the ones you have not seen; this page shows the full list, 50 at a time. Each row shows the CVE, its severity and CVSS score where known, the watched term it matched, the published date and a one-line summary, and opens the NVD detail page in a new tab. The header also shows a scrolling ticker of the newest matches (it pauses when you hover or tab to it, stays still if your system prefers reduced motion, and scrolling past a CVE never marks it read — only opening the feed does). Each CVE carries labelled lookup links — NVD, CVE.org, CISA KEV lookup (a search of the Known Exploited Vulnerabilities catalogue, not a claim the CVE is in it), OSV and GitHub Advisory — plus vendor/advisory or reference links where the data carries them. The left menu has its own search box, and the − and + buttons beside “Collapse menu” collapse or expand every menu section at once.',
+      ),
+      s(
+        'What it needs',
+        'Choose vendors and technologies on this page — grouped catalogue options plus your own custom terms. Your selection is yours only: the header feed, this page and the unread badge then show only related CVEs, and the nightly check collects your selections. Clear removes your selection; Show all watched returns to the shared watch list. Settings → Threat intel still holds the shared alert watch list and severity floor. No NVD account or key is needed.',
+      ),
+      s(
+        'How to run it',
+        'There is nothing to run here — the check is part of the nightly update, and the page says when it last checked. Filter by published date (today, last 24 hours, 7, 30 or 90 days, all time, or a custom from/to range), keywords (comma-separated terms must all match; prefix a term with - or use Exclude keywords to hide matches), severity, CVSS score range, watched term and read/unread, and sort by newest, oldest, severity or CVSS. Published times are shown and filtered in your local time. Filters live in the page address, so a filtered view can be shared, bookmarked or reached with the back button; Clear filters resets them. Save as my default stores your filters for the header list and for opening this page without filters in the address — the unread badge always counts every unread CVE for your vendors, whatever your filters or defaults show. Personal filters never change alerts. Opening the header feed marks everything read and clears the badge. In Settings → Threat intel you can also set a minimum severity for CVE watch alerts; that floor affects alerts only, so this feed still shows every severity, and lowering it never sends alerts for CVEs already seen.',
+      ),
+      s(
+        'Reading the results',
+        'Catalogue matching uses vendor/product aliases and CPE data where NVD supplies it, with word-boundary checks to reduce mention-only matches; the matched term on each row shows why it appeared, and some matches will still be false positives. A match does not mean any of your devices runs the affected version; matching against the exact version on a device is a later step.',
+      ),
+      s(
+        'Common problems',
+        '“Nothing watched yet” means the watch list is empty. “Watch data unavailable” means the nightly update has not filled the feed in yet. This is not real-time: NVD publishing lag plus the nightly check mean the feed shows what was new since the last check, so a CVE disclosed today may not appear until tomorrow.',
       ),
     ],
     versionLine: appVersionLine(),
@@ -1093,7 +1198,7 @@ const PAGE_GUIDES: GuideEntry[] = [
   {
     id: 'firewall-page',
     title: 'Firewall',
-    subtitle: 'OPNsense firewall discovery — read-only',
+    subtitle: 'Multi-vendor firewall discovery — read-only',
     route: '/firewall',
     group: 'Engines',
     sections: [
@@ -1103,7 +1208,7 @@ const PAGE_GUIDES: GuideEntry[] = [
       ),
       s(
         'What it needs',
-        'An OPNsense firewall — OPNsense only in v1 — and a firewall discovery run against it, which needs a read-only API credential from the vault. Until one has been run, the page is empty.',
+        'A firewall of any supported vendor and a discovery run against it, which needs a read-only credential from the vault. Until one has been run, the page is empty.',
       ),
       s(
         'How to run it',
@@ -1115,7 +1220,7 @@ const PAGE_GUIDES: GuideEntry[] = [
       ),
       s(
         'Common problems',
-        '“No firewalls discovered yet” means no discovery has run. Run one against your OPNsense firewall (192.168.1.1) with a read-only API credential.',
+        '“No firewalls discovered yet” means no discovery has run. Run one against your firewall, picking its vendor, with a read-only credential.',
         'Rule contents hidden from your role is by design, not a fault. Ask a senior to review the firewall with you.',
       ),
     ],
@@ -1142,7 +1247,7 @@ const PAGE_GUIDES: GuideEntry[] = [
       ),
       s(
         'Reading the results',
-        'Rules show source, destination, service/port, action, whether enabled, whether logged, hit count and description — in order, because order is data. NAT shows the translation; objects show aliases and groups; VPN shows each tunnel’s peer, status, uptime and bytes in and out. The “What MosNIC will and will not do” card states the read-only promise: MosNIC reads rules, NAT, objects and VPN tunnels via the OPNsense API, then SNMP, then read-only SSH — and never edits or reorders them.',
+        'Rules show source, destination, service/port, action, whether enabled, whether logged, hit count and description — in order, because order is data. NAT shows the translation; objects show aliases and groups; VPN shows each tunnel’s peer, status, uptime and bytes in and out. The “What MosNIC will and will not do” card states the read-only promise: MosNIC reads rules, NAT, objects and VPN tunnels via the vendor API, then SNMP, then read-only SSH where supported — and never edits or reorders them.',
       ),
       s(
         'Common problems',
@@ -1312,29 +1417,35 @@ const PAGE_GUIDES_2: GuideEntry[] = [
   {
     id: 'netbox',
     title: 'NetBox',
-    subtitle: 'Browse your NetBox device inventory (read-only) and scan the devices you pick',
+    subtitle: 'Browse NetBox, look up IPAM, and write discoveries back (review-first)',
     route: '/netbox',
     group: 'Overview',
     sections: [
       s(
         'What it does',
-        'Browses your NetBox device inventory (read-only) and scans the devices you pick. It also answers IPAM questions: ask NetBox about an IP, a CIDR, a range or a name, and NetBox — the source of truth — answers.',
+        'Browses your NetBox device inventory and scans the devices you pick, answers IPAM questions, and — in the Write-back tab — writes SNMP/CDP/LLDP discoveries and scoped scan IP inventory back to NetBox as devices, interfaces, modules, platforms and IPs. Write-back is off by default and review-first: dry-run shows the diff, apply needs the approved diff, and nothing is ever deleted.',
       ),
       s(
         'What it needs',
-        'A NetBox connection: the URL and a token, stored server-side and never shown here beyond “saved”. Set it up in My settings → Integrations — NetBox. Until it is configured, the page says so and there is nothing to browse.',
+        'A NetBox connection: the URL and a token, stored server-side and never shown here beyond “saved”. Set it up in My settings → Integrations — NetBox. Write-back additionally needs a separate write token, a mode (review/assisted/strict), a tag name/slug and site/role defaults in System settings → NetBox — sites and tenants are never invented from a scan.',
       ),
       s(
         'How to run it',
-        'Browse the Devices list and filter it, pick the devices to scan, and start the scan. The same scope rules as typed targets apply — a picked device outside your own network is refused like a typed one. For IPAM, type an IP, CIDR, range or name and “Look up”.',
+        'Browse the Devices list and filter it, pick the devices to scan, and start the scan. For IPAM, type an IP, CIDR, range or name and “Look up”. For write-back, run Preflight, then Dry-run, read the diff and unresolved queue (exact missing site/dependency reasons), resolve or map items, then tick the confirmation and Apply the approved diff.',
+        'The “What to write back” filter (Write-back tab or System settings → NetBox) picks which discovery/inventory object types are planned: devices, interfaces, IP addresses, prefixes, VLANs, modules, platforms, CDP/LLDP neighbours, cables and supporting catalogue objects. Presets cover Devices only, Devices + IPs, IPAM only and Full inventory. Prerequisites are auto-included and shown locked — IP addresses also write their interfaces and devices, cables also write both endpoint interfaces and any neighbour-only device, and required catalogue objects (tag, site, manufacturer, device type, role) come along whenever a selected type needs them. Excluded types are not pulled from inventory or planned at all. Until you change a tick, write-back keeps its previous behaviour.',
+        'The “Site” card on the Write-back tab chooses which NetBox site a run lands in. Auto keeps the usual resolution — mapping rule, containing prefix, existing device, then the configured default site. “Existing NetBox site…” picks from a read-only list of your NetBox sites; “New site…” lets you type a name (the slug fills in automatically and can be edited). A chosen site overrides Auto for every candidate in that run, and existing devices planned into a different site show a site change in the diff. The choice is bound into the approved diff hash. A new site shows as create in the dry-run and is created only when you approve and apply in review/assisted mode; in strict mode it queues unresolved, as does a name/slug that clashes with a different existing site or a picked site that has since been renamed or deleted — MosNIC never substitutes a site silently. Tick “Also save as the default site” (or “Save as default site now”) to make it the configured default for Auto runs; otherwise it applies to that run only. Scope presets remember the site choice too.',
+        'Every card on the Write-back tab collapses/expands (the chevron in its header; Expand all / Collapse all above the cards, remembered in this browser). “Search this page” filters to matching cards — labels, help text, object types, site/slug values and preset/scope terms — expands the matches and highlights them without losing anything you typed; clear the search (or press Escape) to restore the previous layout.',
+        'The “Slugs” card adds NetBox names/slugs for the supporting catalogue objects and applies them to the whole run at once — plain Dry-run, scoped dry-run and a saved schedule. Tag, tenant and role apply to every candidate (tenant is still never invented: it only applies when you type one); manufacturer, device type and platform set the placeholder used only when discovery has no evidence, so discovered values are never overwritten. The site row in this card is the same choice as the Site card. Leave a row empty to keep the configured setting; slugs fill in from the name and can be edited. An exact existing object is a no-op, a clashing name/slug queues unresolved and nothing is renamed, and missing objects are created only on approved apply in review/assisted mode (strict queues them). Tick “Also save as defaults” to store them as the configured defaults; scope presets remember slug choices too.',
+        'The “Scheduled run” card runs write-back on a schedule — hourly, daily, weekly, monthly, every N minutes or a custom cron expression, in a timezone you pick, with the next run shown in that timezone and UTC. It is off and dry-run only by default. “Save schedule” captures a snapshot of the current page selections (scope, site, slugs, object types); editing the page afterwards does not change the saved schedule until you save again, and the saved snapshot summary is shown on the card. Auto-apply needs the schedule toggle plus its confirmation AND write-back enabled globally in assisted mode with the global auto-apply gate on — review and strict never auto-apply. “Run now” runs the saved snapshot immediately, dry-run unless auto-apply is on and you confirm it. Missed runs collapse to one catch-up run, a run that would overlap another write-back run is skipped, failures wait for the next occurrence (no retry storm), and every save/enable/disable/run/skip/failure is audit-logged. Recent scheduled and manual runs with counts are listed on the card.',
+        'The “Scan IP inventory scope” card writes back IP inventory from MosNIC scans, not only SNMP/CDP/LLDP discoveries. Filter by date/time (presets or custom from/to, meaning first seen, last seen or scan time), single IPs, IP ranges and CIDR subnets to include/exclude, a scan, profile, scan type or source, device class, vendor or hostname, and alive/recent only. Preview shows counts and a sample page without contacting NetBox; save scopes as presets to reuse them. Object types picked in the scope card apply to that scoped run only, with prerequisites auto-included. Dry-run binds the exact scope into the diff hash, so approving one scope can never apply another. IPs without a known mask are written as /32, containing prefixes come only from interface masks or include CIDRs, and hostname/MAC/first/last-seen evidence rides in standard NetBox fields (DNS name, description, interface MAC, tag) — no custom fields are invented. A plain Dry-run without a scope keeps the previous discovery-only behaviour.',
       ),
       s(
         'Reading the results',
-        'Devices show name, primary IP, site, role, status and tags. IPAM results show the address, status, DNS name and whether MosNIC already knows it. The “MosNIC” column says whether the address is already in the inventory.',
+        'Devices show name, primary IP, site, role, status and tags. Write-back shows create/update/no-op/unresolved/conflict/held counts per object, field changes, and the unresolved queue. The custom tag is union-applied so existing NetBox tags are kept.',
       ),
       s(
         'Common problems',
-        '“NetBox is not configured” means the URL or token is missing. Set it in My settings → Integrations — NetBox.',
+        '“NetBox is not configured” means the URL or token is missing. Set it in My settings → Integrations — NetBox. “No site matched” in write-back means no mapping rule, containing prefix or enabled default site resolved — pick a site in the Site card, set a default site or add a mapping rule; MosNIC will not guess a site.',
         'A device that will not scan is usually a scope refusal. The same rules as typed targets apply, so check the address is on your own network.',
       ),
     ],
@@ -1357,6 +1468,7 @@ const PAGE_GUIDES_2: GuideEntry[] = [
       ),
       s(
         'How to run it',
+        'Every card/section on this page collapses and expands — Sources (and each source card), Recent sync runs, Entries, Conflicts to review, Verification status and Data retention — with Expand all / Collapse all at the top. The choice is remembered in this browser; collapsing keeps your filters and the header still shows counts, pending conflicts and errors.',
         'Sync runs happen on their schedule, or start one from the page if you hold arpsync.sync. The runs table lists each run with what it saw; the entries table lists the MACs. A MAC that disagrees with what MosNIC already holds becomes a conflict to resolve. “Purge ARP entries” or “Purge sync runs” deletes in the scope you pick — purging cannot be undone, but devices keep the MAC addresses and vendors they already have, and pending conflicts and running runs are never deleted.',
       ),
       s(
@@ -1415,7 +1527,7 @@ const PAGE_GUIDES_2: GuideEntry[] = [
       ),
       s(
         'What it needs',
-        'Sources sending syslog to MosNIC. Add a source on the Sources tab (name, kind, sender, protocol) and point the device at MosNIC. The receiver listens on port 514 inside the container, published as 5514 on the host — a sender must target this host on port 5514, not 514. Nothing is collected until a source is sending.',
+        'Sources sending syslog to MosNIC. Add a source on the Sources tab (name, kind, sender, protocol) and point the device at MosNIC. The receiver listens on port 514 inside the container, published as 5514 on the host — a sender must target 192.168.1.23:5514, not 514. Nothing is collected until a source is sending.',
       ),
       s(
         'How to run it',
@@ -1427,7 +1539,7 @@ const PAGE_GUIDES_2: GuideEntry[] = [
       ),
       s(
         'Common problems',
-        '“Nothing is being collected right now” means no source is sending. Check the device points at this host on port 5514, and that the source exists on the Sources tab.',
+        '“Nothing is being collected right now” means no source is sending. Check the device points at 192.168.1.23:5514, and that the source exists on the Sources tab.',
         'A source IP with no device is listed as an unknown source until its ownership is decided on the Reviews tab. Use “Resolve” to match it.',
         'Raw messages are gone after a day by design. Only the per-minute rollups remain — that is the retention rule, not data loss.',
       ),
@@ -1642,7 +1754,7 @@ const PAGE_GUIDES_2: GuideEntry[] = [
       ),
       s(
         'Reading the results',
-        'Sections include Scan defaults, Engines (one toggle per engine), Credentials, Seed discovery, the Deep Discovery methods, and retention. A section’s fields show the current values; a changed value that has not been saved is still just an edit on the page. Changes apply to new scans.',
+        'Sections include Scan defaults, Engines (one toggle per engine), Credentials, Seed discovery, the Deep Discovery methods, Authentication, and retention. Authentication holds local sign-in, the password method order (local always last), RADIUS, TACACS+, Entra ID Microsoft SSO and the two-factor role policy in one place. TACACS+ and SSO are off until you configure them: TACACS+ needs the server host, shared secret and what it returns for role; SSO needs an Entra app registration (tenant ID, client ID, client secret, redirect URI https://192.168.1.23:8443/auth/entra/callback — Entra rejects http redirect URIs, so use the HTTPS :8443 address and trust its certificate once). External sign-ins skip MosNIC two-factor; the provider owns the second factor. A section’s fields show the current values; a changed value that has not been saved is still just an edit on the page. Changes apply to new scans.',
       ),
       s(
         'Common problems',
@@ -1809,82 +1921,234 @@ const PAGE_GUIDES_2: GuideEntry[] = [
     ],
     versionLine: appVersionLine(),
   },
+  {
+    id: 'master-scan',
+    title: 'Master Scan',
+    subtitle: 'Run every tool in turn against your targets — one scan, one report',
+    route: '/master-scans',
+    group: 'Engines',
+    sections: [
+      s(
+        'What it does',
+        'A master scan runs every tool in turn against your targets and reports on the whole run: subdomain tools first, then a fast port sweep, then Nmap service detection, then website checks — each result deciding the next tool. One page, one combined report, instead of a dozen separate runs.',
+        'You pick how the tools run: one by one in an order you set, at the same time (up to 3 at once, the rest queue), or as a smart chain where each result decides the next tool. The smart chain is the default, and the one the brief was written for.',
+      ),
+      s(
+        'What it needs',
+        'Targets on your own network — an IP, a CIDR, a range, a hostname or a domain, one per line. A domain runs the subdomain tools first and their results seed the port sweep; with IPs only, the subdomain tools are skipped.',
+        'The masterscan.run permission to start one, and the run permission of every tool you pick — a tool you cannot run on its own cannot run inside a master scan either. Master Scan itself must be switched on in Settings; while it is off, the nav item hides and the page says so.',
+      ),
+      s(
+        'How to run it',
+        'Type the targets and press Validate — it shows what they resolve to and how many hosts they cover. Pick a mode (Smart chain is preselected), tick the tools to run, and open a tool’s Options to set its own settings (sources, rate, ports, wordlist). In smart mode, choose one fast scanner and set which hand-offs are on. The estimate is approximate — the smart chain’s fan-out is unknown until the subdomain tools answer.',
+        'Press “Start master scan”. The run page opens immediately and refreshes every 5 seconds. Past master scans are listed below the form, with bulk delete for superadmins.',
+      ),
+      s(
+        'Reading the results',
+        'The run page lists every stage in order — done, in progress, waiting, failed or skipped — with the counts it produced, how long it took, and a link to that stage’s own run page. The Rules tab shows which hand-off rules fired with what data, and which did not fire and why. The Graph tab merges every stage’s graph into one, with stage nodes showing the chain itself.',
+        'A failed stage stops only the stages that needed its results; the rest still ran, and their results are kept. Cancel keeps the completed stages too, and the combined report can still be made from them.',
+      ),
+      s(
+        'Common problems',
+        '“Disabled in Settings” on a tool means that tool is switched off — untick it or turn it on in Settings first. Prowler needs a cloud credential before it can be picked at all.',
+        'A run that finds nothing at all is a failure, not an empty success — check the targets and whether the first tool (usually the subdomain tools or the fast scanner) reported an error.',
+        'A domain that does not resolve fails validation loudly, naming it — fix the name rather than re-running. A wildcard domain makes Amass brute-forcing meaningless, so Amass stays a fallback for theHarvester finding nothing.',
+      ),
+    ],
+    versionLine: appVersionLine(),
+  },
+  {
+    id: 'master-scan-detail',
+    title: 'Master scan',
+    subtitle: 'One master scan, in detail',
+    route: '/master-scans/:id',
+    group: 'Engines',
+    sections: [
+      s(
+        'What it does',
+        'One master scan in detail: its stages in order, the hand-off rules that fired, and the combined graph. The page refreshes every 5 seconds while the run is live, and shows the current stage’s progress note word for word.',
+      ),
+      s(
+        'What it needs',
+        'The masterscan.view permission. Cancelling needs masterscan.cancel, restarting needs masterscan.restart, deleting needs masterscan.delete, and the combined report needs reports.generate.',
+      ),
+      s(
+        'How to run it',
+        'Watch the stages land — or cancel the whole run with the one Cancel button (completed stages keep their results). When the run is finished, Restart starts a new run from the same frozen plan, so the old run stays as an audit trail. Delete removes the run and its stage runs; devices, ports and reports made from it are kept.',
+        '“Combined report” makes the report for the whole run — funnel first, then one section per stage — through the normal reports flow.',
+      ),
+      s(
+        'Reading the results',
+        'Stages show done, in progress, waiting, failed or skipped, with counts, time taken and a link to the stage’s own run page. A stage that never started has no link yet; a stage whose run is gone says so instead of failing. The Rules tab is the audit trail for the chain: which rule fired, what it passed on, and why the others did not fire.',
+        'Warnings on the page are live fan-out warnings — for example, that the subdomain tools found hundreds of hosts and the port sweep will cover all of them.',
+      ),
+      s(
+        'Common problems',
+        'A stage that stays “Waiting” while others run is queued behind the shared 3-scan limit, or waiting for the stage it depends on — it is not stuck. A run that stops with “no stage completed” is a failure, and its error names the first thing that went wrong.',
+        'Deleting a running master scan is refused — cancel it first. Bulk delete (from the Master Scan page) is superadmin only.',
+      ),
+    ],
+    versionLine: appVersionLine(),
+  },
+  {
+    id: 'radius-server',
+    title: 'RADIUS server',
+    subtitle: 'Managed FreeRADIUS for OPNsense, Omada, VPN and Wi-Fi logins',
+    route: '/radius-server',
+    group: 'System',
+    sections: [
+      s('What it does', 'MosNIC manages a FreeRADIUS server: NAS clients (the devices that ask for login checks), network users and groups, ordered accept/reject policies, certificates, accounting sessions and the generated FreeRADIUS configuration. It is separate from signing in to MosNIC with RADIUS, and network users are separate from MosNIC login users.'),
+      s('What it needs', 'Nothing to look around — the service is off by default and publishes no ports. To use it live you need a NAS device (OPNsense, Omada, a switch, access point or VPN gateway), a shared secret entered in both places, and a local break-glass admin on that device that does not depend on RADIUS. Enabling takes two steps: turn it on here, then start the compose radius profile on the host.'),
+      s('How to run it', 'Add a NAS client (the shared secret is shown once), add users and groups, add an accepting policy (the default is reject), then preview the redacted config and validate and promote it. Use Test for local-harness authentication and the policy simulator — neither sends a live request. Prefer EAP-TLS for managed devices and PEAP/MS-CHAPv2 for user Wi-Fi; PAP is for trusted NAS/VPN use, and CHAP is legacy.'),
+      s('Reading the results', 'Status shows desired state versus running state, config hash, last validation and counts. Sessions show accounting start/interim/stop records. Certificate cards show expiry and fingerprint; revoking a client certificate takes effect on the next config promotion.'),
+      s('Common problems', 'If everyone is rejected, check for an accepting policy first — no matching policy means reject. If a NAS gets no answer, the service may still be off or the compose profile not started, so no ports are published. PAP/CHAP and MS-CHAPv2 need cleartext-equivalent password material, stored encrypted and masked; that is why EAP-TLS is preferred where devices support it. Never forward RADIUS from the WAN.'),
+    ],
+    versionLine: appVersionLine(),
+  },
+  {
+    id: 'tacacs-server',
+    title: 'TACACS+ server',
+    subtitle: 'Managed tac_plus-ng for switch, router and firewall admin AAA',
+    route: '/tacacs-server',
+    group: 'System',
+    sections: [
+      s('What it does', 'MosNIC manages a tac_plus-ng TACACS+ server: device-admin users and groups, device clients with per-device shared secrets, privilege levels and AV pairs, per-command authorisation policies with a simulator, and authentication/accounting/command logs. TACACS+ users are separate from MosNIC login users and their passwords are stored as one-way hashes.'),
+      s('What it needs', 'Nothing to look around — the service is off by default and publishes no listener. Before enabling, complete the break-glass checklist: every device keeps a local admin independent of MosNIC, console access is known, and rollback is planned. Enabling takes two steps: turn it on here, then start the compose tacacs profile on the host (TCP/49 on the LAN address only). Legacy TACACS+ is obfuscation, not encryption — trusted management network only, never internet-exposed.'),
+      s('How to run it', 'Add a command policy (templates are vendor-dependent examples; deny wins and the default is deny), a group with privilege/policy, users in that group, and a device client (secret shown once). Use the simulator to check a user/device/command before touching a device. Preview the redacted config summary, then validate and promote; a failed validation keeps the last known-good config. MosNIC never pushes AAA config to devices — adapt the example snippet in a maintenance window.'),
+      s('Reading the results', 'Overview shows desired versus running state, daemon pin, config hash and recent auth failures. Accounting shows auth, authorisation and command records where devices send them; command authorisation only works when the device is configured to ask, so no records is not proof commands were authorised.'),
+      s('Common problems', 'Unknown device addresses fail closed and are logged. If a user is rejected, check enabled state, expiry, group scope for that client and the command policy. Unknown mandatory AV pairs can prevent device login. A TACACS+ reject must not silently fall back to local login; local fallback is for when the server is unreachable, per vendor behaviour.'),
+    ],
+    versionLine: appVersionLine(),
+  },
+]
+
+// ---------------------------------------------------------------------------
+// Mode guides (1.30.12 engine re-arrangement): one explicit entry per
+// mode route — these routes are not engine slugs, so no guide is
+// generated for them automatically. Each renders New Scan with that
+// mode pre-selected; the guide says what the mode does and what
+// pre-selection does not do (it grants no permission and skips no
+// confirmation).
+// ---------------------------------------------------------------------------
+
+const MODE_GUIDES: GuideEntry[] = [
+  {
+    id: 'nuclei-safe',
+    title: 'Nuclei (Safe)',
+    subtitle: 'Vulnerability checks — detection only',
+    route: '/nuclei-safe',
+    group: 'Engines',
+    sections: [
+      s('What it does', 'Opens New Scan with “Include vulnerability scan (Nuclei)” already ticked. Nuclei checks the services the scan discovers against its templates and reports known weaknesses. This is the safe mode: the disruptive template tags (denial of service, intrusive, fuzzing, brute-force, local, txt-service and default-login) stay excluded on every run. It finds weaknesses — it does not exploit them.'),
+      s('What it needs', 'Targets on your own network, and the vuln.run permission. Without that permission this nav entry is hidden and the Nuclei box on the wizard is disabled and unticked.'),
+      s('How to run it', 'Pick the targets in step 1, then review the scan type and options — the Nuclei box in step 3 is already ticked, and you can untick it. The default-credential check is not pre-selected from this entry. Start the scan from the review step as usual.'),
+      s('Reading the results', 'Findings appear on the Vulnerabilities page and on the scan detail, with severity and the matched service. No findings means no template matched — not a guarantee that nothing is wrong.'),
+      s('Common problems', 'A scan with no web or network services discovered gives Nuclei nothing to check. Widen the targets or ports, or run a fuller scan type first.'),
+    ],
+    versionLine: appVersionLine(),
+  },
+  {
+    id: 'nuclei-full',
+    title: 'Nuclei (Full)',
+    subtitle: 'Intrusive templates included — can disrupt',
+    route: '/nuclei-full',
+    group: 'Engines',
+    sections: [
+      s('What it does', 'Opens New Scan with Nuclei and its Full mode already ticked. Full mode also runs the template groups Safe mode excludes — dos, intrusive, fuzz, bruteforce, local, txt-service and default-login. These can slow or crash services, trigger account lockouts, and change device state. Safe mode remains the default everywhere else.'),
+      s('What it needs', 'Targets on your own LAN only (public targets are refused), and the vuln.nuclei.full permission (manager and superadmin by default). Without that permission this nav entry is hidden and the Full box on the wizard is disabled.'),
+      s('How to run it', 'Pick the targets in step 1. In step 3 the amber warning names the targets and the template groups; tick the confirmation for that exact target list — changing the targets clears it. Full mode is never stored on a profile, never scheduled, and never part of a Master Scan.'),
+      s('Reading the results', 'Findings from a Full-mode scan carry a Full mode badge on the Vulnerabilities page, where you can filter to Full-mode findings only. Reports count how many findings came from Full-mode scans.'),
+      s('Common problems', 'If the scan will not start, check the confirmation is ticked for the current targets. A public target is refused at creation; a Full stage that fails is reported — it never silently falls back to Safe mode.'),
+    ],
+    versionLine: appVersionLine(),
+  },
+  {
+    id: 'zap-active',
+    title: 'ZAP (Active scan)',
+    subtitle: 'Website checks with attack probes',
+    route: '/zap-active',
+    group: 'Engines',
+    sections: [
+      s('What it does', 'Opens New Scan with the OWASP ZAP website check already ticked. ZAP spiders the websites the scan discovers, runs its passive scan, and then a baseline active scan at low strength — it sends attack probes, which is why this entry sits in Active Discovery. There is no passive-only ZAP entry: the stage always includes the active scan.'),
+      s('What it needs', 'Targets on your own network with websites on them, and the pentest.zap permission. Without that permission this nav entry is hidden and the ZAP box on the wizard is disabled and unticked.'),
+      s('How to run it', 'Pick the targets in step 1, then review the options — the ZAP box in step 3 is already ticked, and you can untick it. Start the scan from the review step; ZAP runs after the network scan finds the web services.'),
+      s('Reading the results', 'ZAP alerts appear as findings on the Vulnerabilities page and the scan detail, grouped by risk. Read the alert description before acting — some baseline alerts are informational.'),
+      s('Common problems', 'No website found means no ZAP stage: check the targets actually serve HTTP or HTTPS on the scanned ports. A ZAP stage that fails is reported on the scan — it does not silently pass.'),
+    ],
+    versionLine: appVersionLine(),
+  },
+  {
+    id: 'metasploit-check',
+    title: 'Metasploit (Check)',
+    subtitle: 'Auxiliary probes only — no session',
+    route: '/metasploit-check',
+    group: 'Engines',
+    sections: [
+      s('What it does', 'Opens New Scan with Metasploit exploit checks on and the “Check only — safe” tier selected. Check mode runs auxiliary probes that test whether a weakness exists; it changes nothing on the target and opens no session. That is why it sits in Passive Discovery.'),
+      s('What it needs', 'Targets on your own network, and the pentest.metasploit.check permission. Without it this nav entry is hidden and the Metasploit box on the wizard is disabled and unticked.'),
+      s('How to run it', 'Pick the targets in step 1, then review step 3 — exploit checks are on with Check selected, and you can turn them off or pick a higher tier if your role allows it. Check mode needs no confirmation. Start from the review step.'),
+      s('Reading the results', 'A positive check is reported as a finding: the weakness appears to be present. It is a probe result, not proof of exploitation — Prove mode is the tier that confirms it.'),
+      s('Common problems', 'No matching service means no probe runs. The checks are the built-in set for the tier; choosing individual modules is not available.'),
+    ],
+    versionLine: appVersionLine(),
+  },
+  {
+    id: 'metasploit-prove',
+    title: 'Metasploit (Prove)',
+    subtitle: 'Safe exploitation to prove a weakness',
+    route: '/metasploit-prove',
+    group: 'Engines',
+    sections: [
+      s('What it does', 'Opens New Scan with Metasploit exploit checks on and the “Try to prove it — standard” tier selected. Prove mode attempts safe exploitation to confirm a weakness is real. It may briefly disrupt the tested service; no data is destroyed.'),
+      s('What it needs', 'Targets on your own network that you can afford to briefly disrupt, and the pentest.metasploit.prove permission. Without it this nav entry is hidden and Prove is not pre-selected.'),
+      s('How to run it', 'Pick the targets in step 1. In step 3 the tier is already selected, but the confirmation is not done for you: tick the confirmation box and type the first target exactly. Changing the targets or the tier clears the confirmation. Start from the review step.'),
+      s('Reading the results', 'A proved weakness is reported as a finding with the evidence the check produced. A failed attempt does not prove the target is safe — only that this attempt did not succeed.'),
+      s('Common problems', 'The scan will not start until the confirmation names the current first target. If the typed target does not match, the wizard says so next to the box.'),
+    ],
+    versionLine: appVersionLine(),
+  },
+  {
+    id: 'metasploit-full',
+    title: 'Metasploit (Full)',
+    subtitle: 'Full exploitation, with sessions',
+    route: '/metasploit-full',
+    group: 'Engines',
+    sections: [
+      s('What it does', 'Opens New Scan with Metasploit exploit checks on and the “Full test — advanced” tier selected. Full mode runs full exploitation, including opening sessions on the target and follow-up checks inside it. It can crash a service or device.'),
+      s('What it needs', 'Targets on your own network that you can afford to disrupt, and the pentest.metasploit.full permission. Without it this nav entry is hidden and Full is not pre-selected.'),
+      s('How to run it', 'Pick the targets in step 1. In step 3 the tier is already selected, but the confirmation is not done for you: tick the confirmation box and type the first target exactly. Changing the targets or the tier clears the confirmation. Start from the review step.'),
+      s('Reading the results', 'Results are reported as findings on the scan detail and the Vulnerabilities page, including any session that was opened. Treat a session as proof the target needs fixing first.'),
+      s('Common problems', 'The scan will not start until the confirmation names the current first target. Only run this tier against a target you can afford to disrupt — a crashed service is a known outcome, not a malfunction.'),
+    ],
+    versionLine: appVersionLine(),
+  },
+  {
+    id: 'default-creds',
+    title: 'Default credentials',
+    subtitle: 'Well-known default logins, tried for real',
+    route: '/default-creds',
+    group: 'Engines',
+    sections: [
+      s('What it does', 'Opens New Scan with the default-credential check already ticked. It tries a small set of well-known default logins — at most 3 attempts per service, never a brute-force — on services the scan discovers open. Because it actually tries to log in, it sits in Active Discovery.'),
+      s('What it needs', 'Targets on your own network, and the vuln.run permission. Without that permission this nav entry is hidden and the check is not pre-selected.'),
+      s('How to run it', 'Pick the targets in step 1, then review step 3 — the default-credential box is already ticked, and you can untick it. Start the scan from the review step; the check runs against the services this scan finds open.'),
+      s('Reading the results', 'A working default login is reported as a finding on the Vulnerabilities page. Change that password, then re-run to confirm the finding clears.'),
+      s('Common problems', 'No open service with a known default login means nothing is tried. Three attempts per service is the cap by design — this check will not find a weak-but-not-default password.'),
+    ],
+    versionLine: appVersionLine(),
+  },
 ]
 
 // ---------------------------------------------------------------------------
 // Registry assembly
 // ---------------------------------------------------------------------------
 
-export const GUIDES: GuideEntry[] = [...ENGINE_GUIDES, ...PAGE_GUIDES, ...PAGE_GUIDES_2]
+export const GUIDES: GuideEntry[] = [...ENGINE_GUIDES, ...PAGE_GUIDES, ...PAGE_GUIDES_2, ...MODE_GUIDES]
 
 const BY_ID = new Map(GUIDES.map((g) => [g.id, g]))
 
 export function getGuide(id: string): GuideEntry | undefined {
   return BY_ID.get(id)
-}
-
-/** Route (no params) → guide id. Engine pages use their slug. */
-const PATH_TO_GUIDE: Record<string, string> = {
-  // Engine pages first (slug → route) — the explicit entries below
-  // override the one collision ('/firewall' is the results list page,
-  // not the engine page; the engine page is '/firewall-engine').
-  ...Object.fromEntries(Object.keys(ENGINE_CONFIGS).map((slug) => [`/${slug}`, slug])),
-  '/': 'dashboard',
-  '/dashboard': 'dashboard',
-  '/scans/new': 'new-scan',
-  '/nmap': 'new-scan',
-  '/scans': 'live-scans',
-  '/history': 'scan-history',
-  '/inventory': 'inventory',
-  '/tags': 'tags',
-  '/ports': 'port-explorer',
-  '/services': 'service-discovery',
-  '/timeline': 'timeline',
-  '/topology': 'topology',
-  '/vulnerabilities': 'vulnerabilities',
-  '/patches': 'patch-tracking',
-  '/config-drift': 'config-drift',
-  '/exposure': 'external-exposure',
-  '/flow': 'flow',
-  '/traffic': 'traffic',
-  '/correlation': 'correlation',
-  '/firewall': 'firewall-page',
-  '/firewall-engine': 'firewall',
-  '/reports': 'reports',
-  '/reports/branding': 'report-branding',
-  '/reports/branding/templates': 'report-branding-templates',
-  '/reports/scheduled': 'scheduled-reports',
-  '/integrations': 'integrations',
-  '/netbox': 'netbox',
-  '/arp-sync': 'arp-sync',
-  '/syslog': 'syslog',
-  '/syslog-ingest': 'syslog-ingest',
-  '/schedules': 'scheduled-scans',
-  '/profiles': 'scan-profiles',
-  '/notifications': 'notifications',
-  '/users': 'user-management',
-  '/roles': 'roles',
-  '/logs': 'system-logs',
-  '/settings': 'system-settings',
-  '/my-settings': 'my-settings',
-  '/profile': 'profile',
-  '/health': 'system-health',
-  '/updates': 'updates',
-  '/help': 'help-index',
-}
-
-/** The guide for the page at this pathname, or null when the page has
- *  none (Login, Setup, NotFound). Detail pages resolve to their list
- *  page's sibling guide; /dashboard/* tabs resolve to the Dashboard
- *  guide. */
-export function guideIdForPath(pathname: string): string | null {
-  const direct = PATH_TO_GUIDE[pathname]
-  if (direct) return direct
-  if (pathname.startsWith('/dashboard/')) return 'dashboard'
-  if (pathname.startsWith('/scans/')) return 'scan-detail'
-  if (pathname.startsWith('/devices/')) return 'host-detail'
-  if (pathname.startsWith('/firewall/')) return 'firewall-detail'
-  return null
 }
 
 export const GUIDE_GROUPS: GuideGroup[] = ['Overview', 'Engines', 'Output', 'System']

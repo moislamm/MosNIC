@@ -77,6 +77,201 @@ def _engine_enabled(db: Session, slug: str) -> bool:
     return _setting(db, engine_enabled_key(slug), "false").lower() == "true"
 
 
+# --- 1.32.0 NetExec -------------------------------------------------------
+# Credential secret keys that must NEVER be persisted on a run row,
+# in options JSON, in a log, in a report or in an export (brief §7).
+# They travel only as the transient Celery task arg.
+NETEXEC_SECRET_KEYS = frozenset({
+    "password", "spray_password", "spray_passwords", "passwords",
+    "hash", "ntlm_hash", "secret",
+})
+NETEXEC_TIERS = ("check", "prove", "full")
+
+
+def _strip_secret_keys(obj):
+    """Recursively drop credential secret keys from a dict/list."""
+    if isinstance(obj, dict):
+        return {k: _strip_secret_keys(v) for k, v in obj.items()
+                if str(k).lower() not in NETEXEC_SECRET_KEYS}
+    if isinstance(obj, list):
+        return [_strip_secret_keys(v) for v in obj]
+    return obj
+
+
+def _split_host_list(target: str) -> list[str]:
+    """host_list target string -> individual IPs/hostnames/CIDRs."""
+    return [t.strip() for t in re.split(r"[\s,;]+", str(target or ""))
+            if t.strip()]
+
+
+def _extract_netexec_credential(options: dict) -> dict:
+    """The transient credential from raw run options (typed-in form):
+    {username, password, spray_passwords, domain, local_auth}.
+    Reads the flat keys and a nested `credential` dict. The caller
+    keeps this in memory only and passes it as the Celery task arg;
+    _validate_options strips every secret key from what is stored."""
+    options = dict(options or {})
+    nested = options.get("credential")
+    nested = dict(nested) if isinstance(nested, dict) else {}
+
+    def _pick(*keys):
+        for src in (options, nested):
+            for key in keys:
+                if src.get(key) not in (None, ""):
+                    return src.get(key)
+        return None
+
+    spray = _pick("spray_passwords", "spray_password", "passwords")
+    if isinstance(spray, str):
+        spray = [spray] if spray else []
+    elif isinstance(spray, (list, tuple)):
+        spray = [str(x) for x in spray if str(x)]
+    else:
+        spray = []
+    local_auth = _pick("local_auth")
+    if isinstance(local_auth, str):
+        local_auth = local_auth.strip().lower() in ("true", "1", "yes")
+    cred = {
+        "username": str(_pick("username", "user") or "").strip(),
+        "password": str(_pick("password") or ""),
+        "spray_passwords": spray,
+        "domain": str(_pick("domain") or "").strip(),
+        "local_auth": bool(local_auth),
+    }
+    return cred
+
+
+def _netexec_policy():
+    """scanner/netexec_policy.py, imported lazily (the scanner
+    worker owns it; backend tests stub it via sys.modules).
+    Contract: NETEXEC_MODES, PRESETS,
+    validate_netexec_request(options, targets) -> normalized dict,
+    raising ValueError on a forbidden/invalid request. Fail closed
+    (422) when the policy module is unavailable — a NetExec run
+    must never be created unvalidated."""
+    try:
+        from scanner import netexec_policy
+        return netexec_policy
+    except Exception:
+        raise HTTPException(
+            status_code=422,
+            detail="NetExec policy is unavailable — the run was refused "
+                   "rather than created unvalidated")
+
+# --- 1.33.0 BloodHound CE -------------------------------------------------
+# Same secret discipline as NetExec: the domain password travels only
+# as the transient Celery task arg; stored options/results/exports
+# never carry it (brief §7).
+
+def _bloodhound_policy():
+    """scanner/bloodhound_policy.py, imported lazily. Fail closed
+    (422) when unavailable — a BloodHound run must never be created
+    unvalidated."""
+    try:
+        from scanner import bloodhound_policy
+        return bloodhound_policy
+    except Exception:
+        raise HTTPException(
+            status_code=422,
+            detail="BloodHound policy is unavailable — the run was "
+                   "refused rather than created unvalidated")
+
+
+def _extract_bloodhound_credential(options: dict) -> dict:
+    """Transient {username, password} from flat keys or a nested
+    credential dict. Memory only; _validate_options strips secrets
+    from what is stored."""
+    options = dict(options or {})
+    nested = options.get("credential")
+    nested = dict(nested) if isinstance(nested, dict) else {}
+
+    def _pick(*keys):
+        for src in (options, nested):
+            for key in keys:
+                if src.get(key) not in (None, ""):
+                    return src.get(key)
+        return None
+
+    return {
+        "username": str(_pick("username", "user") or "").strip(),
+        "password": str(_pick("password") or ""),
+    }
+
+
+def _bloodhound_domain_row(db, domain: str):
+    from ...models import BloodhoundDomain
+    return (db.query(BloodhoundDomain)
+            .filter(BloodhoundDomain.domain == domain).first())
+
+
+def _validate_bloodhound_target(db, target: str):
+    """Domain must be in bloodhound_domains and its DC private-LAN
+    (brief §3.3). Returns the domain row. 400 naming the problem."""
+    policy = _bloodhound_policy()
+    try:
+        domain = policy.validate_domain_name(target)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    row = _bloodhound_domain_row(db, domain) if db is not None else None
+    if row is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"domain {domain!r} is not in the BloodHound "
+                   "domains table — add the domain (with its DC) "
+                   "first; MosNIC never collects an unlisted domain")
+    dc = row.dc_ip or row.dc_host
+    if not dc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"domain {domain!r} has no DC recorded — add "
+                   "the DC hostname or IP first")
+    try:
+        policy.validate_dc_private(dc)
+        if row.dc_host and row.dc_host != dc:
+            policy.validate_dc_private(row.dc_host)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return row
+
+
+def _bloodhound_can_see_sensitive(user) -> bool:
+    return user is not None and has_permission(
+        user, "bloodhound.query.sensitive")
+
+
+def _sanitize_bloodhound_extra(extra) -> dict:
+    """Export/results-safe extra: secrets stripped and the drift
+    snapshot (privileged-member / edge lists kept only so the next
+    collect can diff) never leaves the results table."""
+    cleaned = _strip_secret_keys(dict(extra or {}))
+    cleaned.pop("drift_snapshot", None)
+    return cleaned
+
+
+def _filter_bloodhound_rows(rows, user):
+    """Junior (view only) reads facts answers; sensitive answers,
+    paths and findings need bloodhound.query.sensitive."""
+    if _bloodhound_can_see_sensitive(user):
+        return list(rows)
+    kept = []
+    for row in rows:
+        extra = dict(row.extra or {})
+        if row.kind == "path":
+            continue
+        if extra.get("sensitivity") == "sensitive":
+            continue
+        kept.append(row)
+    return kept
+
+
+def _traceroute_policy():
+    try:
+        from scanner import traceroute_policy
+        return traceroute_policy
+    except Exception:
+        raise HTTPException(status_code=422, detail="Traceroute policy is unavailable — the run was refused rather than created unvalidated")
+
+
 def _require_enabled(db: Session, slug: str) -> None:
     if not _engine_enabled(db, slug):
         label = ENGINE_SPECS[slug]["label"]
@@ -108,7 +303,8 @@ def _run_out(run, owner_username: str | None = None) -> dict:
     """Serialise a run row. `owner_username` is resolved by the caller
     (see `_run_out_for`) — run dicts carry no ORM attribute for it."""
     return {
-        "id": str(run.id), "target": run.target, "options": run.options or {},
+        "id": str(run.id), "target": run.target,
+        "options": _strip_secret_keys(run.options or {}),
         "status": run.status, "stage": run.stage,
         "progress_note": run.progress_note,
         "error": run.error, "raw_output_path": run.raw_output_path,
@@ -136,7 +332,7 @@ def _run_out_for(db: Session, run) -> dict:
 def _result_out(row) -> dict:
     return {"id": str(row.id), "run_id": str(row.run_id), "kind": row.kind,
             "value": row.value, "source": row.source,
-            "extra": row.extra or {},
+            "extra": _strip_secret_keys(row.extra or {}),
             "created_at": row.created_at.isoformat() if row.created_at else None}
 
 
@@ -149,7 +345,15 @@ def _validate_target(slug: str, target: str, options: dict, db: Session) -> None
     if not target:
         raise HTTPException(status_code=400, detail="target is required")
     try:
-        if kind == "domain":
+        if slug == "traceroute":
+            # Options were normalized first; destination scope is in options.
+            if not options.get("destination_ip"):
+                raise HTTPException(status_code=400, detail="traceroute destination was not validated")
+        elif slug == "bloodhound":
+            # 1.33.0: target is a domain FROM THE TABLE, DC on the
+            # private LAN — never a free-text domain (brief §3.3).
+            _validate_bloodhound_target(db, target)
+        elif kind == "domain":
             enforce([target], db=db)
         elif kind == "host":
             if slug == "ssh":
@@ -165,6 +369,22 @@ def _validate_target(slug: str, target: str, options: dict, db: Session) -> None
                 enforce(hosts, db=db)
             else:
                 enforce([target], db=db)
+        elif kind == "host_list":
+            # 1.32.0 NetExec: comma/space separated IPs, hostnames
+            # or CIDRs — scope is enforced on EACH entry, so one
+            # out-of-scope host refuses the whole run naming it.
+            hosts = _split_host_list(target)
+            if not hosts:
+                raise HTTPException(status_code=400,
+                                    detail="target is required")
+            for host in hosts:
+                enforce([host], db=db)
+            # NetExec own-LAN allowlist (brief §0.3): private
+            # addresses only, whatever the general scan scope says.
+            try:
+                _netexec_policy().validate_netexec_targets(hosts)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
         elif kind == "cloud":
             # Prowler: target is "provider:account" (e.g.
             # aws:123456789012) — no IP/domain validation; instead a
@@ -253,7 +473,40 @@ def _validate_url_target(target: str, db: Session) -> None:
     enforce([host], db=db)
 
 
-def _validate_options(slug: str, options: dict, db=None) -> dict:
+def _resolve_firewall_vendor(db, target: str, options: dict) -> str:
+    """1.31.0 vendor pick: run-form pick > per-device pick
+    (firewall_vendor_by_device JSON map, device id or IP) > global
+    firewall_vendor default. Mo picks per box; never auto-assigned
+    from discovery data."""
+    from scanner.firewall_vendors import VENDOR_SLUGS
+    vendor = str(options.get("vendor") or "").strip().lower()
+    if vendor:
+        if vendor not in VENDOR_SLUGS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"unknown firewall vendor {vendor!r} (one of: {', '.join(VENDOR_SLUGS)})")
+        return vendor
+    if db is not None:
+        try:
+            by_device = json.loads(_setting(db, "firewall_vendor_by_device", "{}") or "{}")
+        except ValueError:
+            by_device = {}
+        if isinstance(by_device, dict):
+            from ...models import Device as _Device
+            device = (db.query(_Device).filter(_Device.ip == target).first()
+                      or db.query(_Device).filter(_Device.hostname == target).first())
+            for ref in (str(device.id) if device else "", target):
+                picked = str(by_device.get(ref) or "").strip().lower()
+                if picked in VENDOR_SLUGS:
+                    return picked
+        vendor = _setting(db, "firewall_vendor", "opnsense").strip().lower()
+        if vendor in VENDOR_SLUGS:
+            return vendor
+    return "opnsense"
+
+
+def _validate_options(slug: str, options: dict, db=None, user=None,
+                      targets: list | None = None) -> dict:
     """Engine-specific option validation (400 naming the problem).
 
     Defaults come from Settings when the caller omits them (the
@@ -392,13 +645,20 @@ def _validate_options(slug: str, options: dict, db=None) -> dict:
                                f"'{_row.kind}', not 'ssh_password' — pick "
                                f"an SSH password credential")
     elif slug == "firewall":
-        # 1.28.1: the run form sends credential_set_id (engineConfigs
-        # firewallConfig). A supplied id must name a real firewall_api
-        # row at creation (400 naming it) instead of the run silently
-        # skipping API collection at run time. The credential is
-        # optional — without one the runner falls back to SNMP/SSH.
-        # The row NAME is stashed on the run options so a login
-        # failure can name the credential, never the value.
+        # 1.31.0 multi-vendor: vendor pick (run form / per-device /
+        # global, resolved in create_engine_run) + credential kind
+        # must match the picked vendor. A supplied id must name a
+        # real row of that kind at creation (400 naming it). The
+        # credential is optional — without one the scoped resolver
+        # is tried at run creation, then SNMP/SSH fallback.
+        from scanner.firewall_vendors import KIND_BY_VENDOR, VENDOR_SLUGS
+        vendor = str(options.get("vendor") or "").strip().lower()
+        if vendor and vendor not in VENDOR_SLUGS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"unknown firewall vendor {vendor!r} (one of: {', '.join(VENDOR_SLUGS)})")
+        if vendor:
+            options["vendor"] = vendor
         from ...models import EngineCredential as _FwCred
         cred = str(options.get("credential_set_id") or "").strip()
         options["credential_set_id"] = cred
@@ -412,12 +672,13 @@ def _validate_options(slug: str, options: dict, db=None) -> dict:
                 raise HTTPException(
                     status_code=400,
                     detail=f"firewall credential {cred!r} does not exist")
-            if _row.kind != "firewall_api":
+            expected = KIND_BY_VENDOR.get(vendor or "opnsense", "firewall_api")
+            if _row.kind != expected:
                 raise HTTPException(
                     status_code=400,
                     detail=f"credential '{_row.name}' is kind "
-                           f"'{_row.kind}', not 'firewall_api' — pick "
-                           f"an OPNsense API credential")
+                           f"'{_row.kind}', not '{expected}' — pick "
+                           f"a credential for vendor '{vendor or 'opnsense'}'")
             options["credential_name"] = _row.name
     elif slug == "massdns":
         raw = options.get("record_types")
@@ -489,14 +750,482 @@ def _validate_options(slug: str, options: dict, db=None) -> dict:
         if timeout < 0:
             raise HTTPException(status_code=400, detail="timeout_seconds must be 0 or more (0 = no timeout)")
         options["timeout_seconds"] = timeout
+    elif slug == "netexec":
+        # 1.32.0 NetExec (brief §3): tier key first (403 naming
+        # pentest.netexec.<tier> — a junior never reaches the
+        # confirmation gate), then the shared policy (422 on a
+        # forbidden module/flag/preset), then the confirmation
+        # gate for prove/full. Secrets are stripped from the
+        # returned options unconditionally: what is stored on the
+        # run row can never carry a password (brief §7).
+        tier = str(options.get("tier") or options.get("mode") or
+                   (_setting(db, "netexec_default_tier", "check")
+                    if db is not None else "check")).strip().lower()
+        if tier not in NETEXEC_TIERS:
+            raise HTTPException(
+                status_code=422,
+                detail=f"netexec tier must be one of "
+                       f"{', '.join(NETEXEC_TIERS)} (got {tier!r})")
+        if user is not None and not has_permission(
+                user, f"pentest.netexec.{tier}"):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Requires permission 'pentest.netexec.{tier}'")
+        options["tier"] = tier
+        options["mode"] = tier
+        # Presets: list or single, normalised to upper-case ids.
+        presets = options.get("presets")
+        if presets is None and options.get("preset"):
+            presets = [options.get("preset")]
+        if isinstance(presets, str):
+            presets = [x.strip() for x in presets.split(",") if x.strip()]
+        presets = [str(x).strip().upper() for x in (presets or [])
+                   if str(x).strip()]
+        if presets:
+            options["presets"] = presets
+            options["preset"] = presets[0]
+        # Confirmation aliases (brief §3.2 names; plain names too).
+        confirmed = options.get("netexec_confirmed",
+                                options.get("confirmed", False))
+        if isinstance(confirmed, str):
+            confirmed = confirmed.strip().lower() in ("true", "1", "yes")
+        confirm_target = str(
+            options.get("netexec_confirm_target")
+            or options.get("confirm_target") or "").strip()
+        options["netexec_confirmed"] = bool(confirmed)
+        options["confirmed"] = bool(confirmed)
+        options["netexec_confirm_target"] = confirm_target
+        options["confirm_target"] = confirm_target
+        # Settings defaults (brief §2.9/§3.5) when the form omits
+        # them. Both the settings-style and short key names are set
+        # so the policy/runner see whichever they read.
+        def _default(key, fallback):
+            return _setting(db, key, fallback) if db is not None else fallback
+        for opt_key, setting_key, fallback in (
+                ("threads", "netexec_default_threads", "0"),
+                ("timeout_seconds", "netexec_timeout_seconds", "0"),
+                ("spray_gfail_limit", "netexec_spray_gfail_limit", "3"),
+                ("spray_ufail_limit", "netexec_spray_ufail_limit", "3"),
+                ("spray_fail_limit", "netexec_spray_fail_limit", "10"),
+                ("spray_jitter_seconds", "netexec_spray_jitter_seconds", "0")):
+            if options.get(opt_key) in (None, ""):
+                try:
+                    options[opt_key] = int(_default(setting_key, fallback))
+                except (TypeError, ValueError):
+                    options[opt_key] = int(fallback)
+        options.setdefault("gfail_limit", options["spray_gfail_limit"])
+        options.setdefault("ufail_limit", options["spray_ufail_limit"])
+        options.setdefault("fail_limit", options["spray_fail_limit"])
+        # Policy contract (scanner/netexec_policy.py): threads is
+        # absent/None for the tool default (0 is refused), and the
+        # spray jitter key is `jitter` (a seconds string).
+        if options.get("threads") in (0, "0"):
+            options.pop("threads", None)
+        _jitter = options.get("jitter", options.get("spray_jitter_seconds"))
+        if _jitter not in (None, "", 0, "0"):
+            options["jitter"] = str(_jitter)
+        # Local auth and a domain are mutually exclusive in policy.
+        if options.get("local_auth") in (True, "true", "1", "yes"):
+            options["local_auth"] = True
+            options.pop("domain", None)
+        if not str(options.get("wordlist") or "").strip():
+            options["wordlist"] = _default("netexec_wordlist", "default")
+        # Saved credential set: must exist and be kind 'netexec'
+        # (400 naming it — never a silent fallback to no login).
+        cred_id = str(options.get("credential_set_id")
+                      or options.get("credential_id") or "").strip()
+        options["credential_set_id"] = cred_id
+        if cred_id and db is not None:
+            from ...models import EngineCredential as _NxCred
+            try:
+                _row = db.query(_NxCred).filter(
+                    _NxCred.id == uuid.UUID(cred_id)).first()
+            except (ValueError, TypeError):
+                _row = None
+            if _row is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"netexec credential {cred_id!r} does not exist")
+            if _row.kind != "netexec":
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"credential '{_row.name}' is kind "
+                           f"'{_row.kind}', not 'netexec' — pick a "
+                           f"NetExec credential set")
+            options["credential_name"] = _row.name
+            # Policy needs the username to judge credential presets;
+            # identifiers are plaintext, the secret stays in vault.
+            _ids = dict(_row.identifiers or {})
+            if not str(options.get("username") or "").strip():
+                options["username"] = _ids.get("username") or ""
+            _la = str(_ids.get("local_auth") or "").strip().lower()
+            if _la in ("true", "1", "yes"):
+                options["local_auth"] = True
+                options.pop("domain", None)
+            elif not str(options.get("domain") or "").strip():
+                options["domain"] = _ids.get("domain") or ""
+        # Targets for the policy + confirmation gate.
+        target_list = [str(t).strip() for t in (targets or [])
+                       if str(t).strip()]
+        if not target_list:
+            raw_t = options.get("targets") or options.get("target") or ""
+            if isinstance(raw_t, (list, tuple)):
+                target_list = [str(t).strip() for t in raw_t if str(t).strip()]
+            elif raw_t:
+                target_list = _split_host_list(str(raw_t))
+        # The shared policy: forbidden modules/flags/presets and
+        # tier/preset mismatches are a 422 naming the item.
+        policy = _netexec_policy()
+        # Master Scan plan validation has no concrete targets yet
+        # (R19 hosts come from the Nmap stage); check-tier shape is
+        # validated against a placeholder. Run creation always
+        # passes real targets, and prove/full still need a real
+        # confirm target below.
+        policy_targets = target_list or (
+            ["plan-validation"] if tier == "check" else [])
+        try:
+            normalized = policy.validate_netexec_request(
+                dict(options), list(policy_targets))
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e))
+        merged = _strip_secret_keys(dict(options))
+        if isinstance(normalized, dict):
+            merged.update(_strip_secret_keys(normalized))
+        # Canonical fields win over whatever the policy echoed.
+        merged["tier"] = tier
+        merged["mode"] = tier
+        if presets:
+            merged["presets"] = presets
+        merged["credential_set_id"] = cred_id
+        merged["netexec_confirmed"] = bool(confirmed)
+        merged["netexec_confirm_target"] = confirm_target
+        # Flatten credential identifiers (never the secret): the
+        # nested credential dict is dropped from stored options.
+        cred = _extract_netexec_credential(options)
+        merged.pop("credential", None)
+        for key in ("username", "domain", "local_auth"):
+            if cred.get(key) not in (None, "", False):
+                merged[key] = cred[key]
+        options = _strip_secret_keys(merged)
+        # Confirmation gate (brief §3.2): prove/full need
+        # netexec_confirmed=true AND a confirm target naming one
+        # of the run's targets exactly.
+        if tier in ("prove", "full"):
+            if not confirmed:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"netexec {tier} tier requires confirmation "
+                           f"(netexec_confirmed=true) — this tier tries "
+                           f"logins on the target computers")
+            if not confirm_target:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"netexec {tier} tier requires "
+                           f"netexec_confirm_target naming one of the "
+                           f"run's targets")
+            if target_list and confirm_target not in target_list:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"netexec_confirm_target {confirm_target!r} "
+                           f"does not name one of the run's targets")
+    elif slug == "traceroute":
+        target_list = [str(t).strip() for t in (targets or []) if str(t).strip()]
+        destination = target_list[0] if target_list else str(options.get("target") or options.get("destination") or "")
+        if not destination:
+            raise HTTPException(status_code=400, detail="traceroute destination is required")
+        defaults = {
+            "probe_type": _setting(db, "traceroute_default_probe_type", "https") if db is not None else "https",
+            "max_hops": _setting(db, "traceroute_default_max_hops", "30") if db is not None else "30",
+            "probes_per_hop": _setting(db, "traceroute_default_probes_per_hop", "10") if db is not None else "10",
+            "timeout_seconds": _setting(db, "traceroute_default_timeout_seconds", "2") if db is not None else "2",
+            "interval_ms": _setting(db, "traceroute_default_interval_ms", "50") if db is not None else "50",
+        }
+        public_enabled = (_setting(db, "traceroute_public_enabled", "false").lower() == "true") if db is not None else False
+        try:
+            normalized = _traceroute_policy().validate_traceroute_request(
+                destination, options, public_enabled=public_enabled, defaults=defaults)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        if normalized["destination_scope"] == "public" and user is not None and not has_permission(user, "traceroute.run.public"):
+            raise HTTPException(status_code=403, detail="Requires permission 'traceroute.run.public'")
+        options = normalized
+    elif slug == "bloodhound":
+        # 1.33.0 BloodHound (brief §3): sensitivity key first (403
+        # naming bloodhound.query.sensitive), then the collect key
+        # for the scope (403), then the shared policy (422 on a
+        # forbidden method/flag/query/Azure shape or a question the
+        # scope cannot answer), then the deep confirmation gate
+        # (422, exact domain). Secrets are stripped unconditionally.
+        policy = _bloodhound_policy()
+        domain = ""
+        target_list = [str(t).strip() for t in (targets or [])
+                       if str(t).strip()]
+        if target_list:
+            domain = target_list[0]
+        elif options.get("domain"):
+            domain = str(options.get("domain")).strip()
+        scope = str(options.get("scope") or
+                    (_setting(db, "bloodhound_default_scope", "dc_only")
+                     if db is not None else "dc_only")).strip().lower()
+        if scope not in policy.BLOODHOUND_SCOPES:
+            raise HTTPException(
+                status_code=422,
+                detail=f"bloodhound scope must be one of "
+                       f"{', '.join(policy.BLOODHOUND_SCOPES)} "
+                       f"(got {scope!r})")
+        try:
+            questions = policy.normalise_questions(
+                options.get("questions", options.get("question")))
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e))
+        if user is not None:
+            if policy.sensitive_questions(questions) and not \
+                    has_permission(user, "bloodhound.query.sensitive"):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Requires permission "
+                           "'bloodhound.query.sensitive'")
+            collect_key = ("bloodhound.collect.full" if scope == "deep"
+                           else "bloodhound.collect.scoped")
+            if not has_permission(user, collect_key):
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Requires permission '{collect_key}'")
+        # Settings defaults when the form omits them.
+        def _bh_default(key, fallback):
+            return _setting(db, key, fallback) if db is not None else fallback
+        if options.get("timeout_seconds") in (None, ""):
+            options["timeout_seconds"] = _bh_default(
+                "bloodhound_timeout_seconds", "0")
+        if options.get("collect_throttle_ms") in (None, ""):
+            options["collect_throttle_ms"] = _bh_default(
+                "bloodhound_collect_throttle_ms", "0")
+        options["scope"] = scope
+        options["questions"] = questions
+        # Saved credential set: must exist and be kind 'bloodhound'
+        # (400 naming it — never a silent fallback).
+        cred_id = str(options.get("credential_set_id")
+                      or options.get("credential_id") or "").strip()
+        options["credential_set_id"] = cred_id
+        if cred_id and db is not None:
+            from ...models import EngineCredential as _BhCred
+            try:
+                _row = db.query(_BhCred).filter(
+                    _BhCred.id == uuid.UUID(cred_id)).first()
+            except (ValueError, TypeError):
+                _row = None
+            if _row is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"bloodhound credential {cred_id!r} does "
+                           "not exist")
+            if _row.kind != "bloodhound":
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"credential '{_row.name}' is kind "
+                           f"'{_row.kind}', not 'bloodhound' — pick "
+                           "a BloodHound credential set")
+            options["credential_name"] = _row.name
+            _ids = dict(_row.identifiers or {})
+            if not str(options.get("username") or "").strip():
+                options["username"] = _ids.get("username") or ""
+            cred_domain = str(_ids.get("domain") or "").strip().lower()
+            if cred_domain and domain and \
+                    cred_domain != domain.strip().lower():
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"credential '{_row.name}' is for domain "
+                           f"{cred_domain!r}, not {domain!r}")
+        # The shared policy: forbidden shapes, question/scope
+        # compatibility and the deep confirmation gate (422).
+        try:
+            normalised = policy.validate_bloodhound_request(
+                dict(options), domain or None)
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e))
+        merged = _strip_secret_keys(dict(options))
+        merged.update(_strip_secret_keys(normalised))
+        merged.pop("credential", None)
+        merged["credential_set_id"] = cred_id
+        if options.get("credential_name"):
+            merged["credential_name"] = options["credential_name"]
+        cred = _extract_bloodhound_credential(options)
+        if cred.get("username"):
+            merged["username"] = cred["username"]
+        options = _strip_secret_keys(merged)
     return options
 
 
+def _parse_netexec_import(filename: str, text: str) -> list[dict]:
+    """Parse a saved `nxc` stdout log into result rows (brief §2.6).
+
+    Credential exports are REFUSED: a credentials CSV / nxcdb
+    credential dump / hash list never imports — MosNIC never
+    imports a password or hash file. A login line in a stdout log
+    (`[+] DOMAIN\\user:password`) imports as a login fact only;
+    the password is scrubbed here and never reaches a row.
+    """
+    low_name = (filename or "").lower()
+    if "credential" in low_name:
+        raise HTTPException(
+            status_code=400,
+            detail="import refused: credential exports are never "
+                   "imported into MosNIC")
+    lines = [ln.rstrip() for ln in text.splitlines()]
+    for ln in lines:
+        stripped = ln.strip()
+        if not stripped:
+            continue
+        # CSV header naming a secret column = a credential export.
+        if "," in stripped:
+            fields = [f.strip().lower().strip('"')
+                      for f in stripped.split(",")]
+            if any(f in ("password", "passwd", "ntlm", "hash",
+                         "ntlm_hash", "pwd") for f in fields):
+                raise HTTPException(
+                    status_code=400,
+                    detail="import refused: this looks like a credential "
+                           "export (password/hash column) — MosNIC never "
+                           "imports credentials")
+        if "nxcdb" in stripped.lower() and "credential" in stripped.lower():
+            raise HTTPException(
+                status_code=400,
+                detail="import refused: nxcdb credential exports are "
+                       "never imported into MosNIC")
+        if re.search(r"\b[0-9a-fA-F]{32}:[0-9a-fA-F]{32}\b", stripped):
+            raise HTTPException(
+                status_code=400,
+                detail="import refused: this file contains password "
+                       "hashes — MosNIC never imports credentials")
+    rows: list[dict] = []
+    seen: set[tuple] = set()
+
+    def _add(kind, value, source, extra):
+        key = (kind, value, source)
+        if key in seen:
+            return
+        seen.add(key)
+        rows.append({"kind": kind, "value": value[:500],
+                     "source": source, "extra": extra})
+
+    line_re = re.compile(
+        r"^(SMB|LDAP|WINRM|RDP|MSSQL|SSH|WMI|FTP|VNC|NFS)\s+"
+        r"(\S+)\s+(\d+)\s+(\S+)\s+(.*)$", re.IGNORECASE)
+    share_mode: set[str] = set()
+    user_mode: set[str] = set()
+    for ln in lines:
+        m = line_re.match(ln.strip())
+        if not m:
+            continue
+        proto = m.group(1).lower()
+        host = m.group(2)
+        hostname = m.group(4)
+        rest = m.group(5).strip()
+        base_extra = {"host": host, "ip": host, "hostname": hostname,
+                      "protocol": proto}
+        if rest.startswith("[*]"):
+            body = rest[3:].strip()
+            extra = dict(base_extra)
+            for key, pat in (("name", r"\(name:([^)]*)\)"),
+                             ("domain", r"\(domain:([^)]*)\)"),
+                             ("signing", r"\(signing:(True|False)\)"),
+                             ("smbv1", r"\(SMBv1:(True|False)\)")):
+                mm = re.search(pat, body)
+                if mm:
+                    val = mm.group(1)
+                    extra[key] = (val == "True") if key in (
+                        "signing", "smbv1") else val
+            os_part = re.split(r"\(name:", body)[0].strip()
+            if os_part:
+                extra["os"] = os_part
+            _add("host", host, proto, extra)
+            continue
+        if rest.startswith("[+]") or rest.startswith("[-]"):
+            success = rest.startswith("[+]")
+            body = rest[3:].strip()
+            # DOMAIN\user:password ... — keep the user, scrub the rest.
+            token = body.split()[0] if body.split() else ""
+            user = token.split(":", 1)[0]
+            if user:
+                extra = dict(base_extra)
+                extra.update({"user": user, "success": success,
+                              "admin": "Pwn3d" in body})
+                _add("login", f"{host} {user} {proto}", proto, extra)
+            continue
+        low = rest.lower()
+        if "share" in low and "permission" in low:
+            share_mode.add(host)
+            user_mode.discard(host)
+            continue
+        if low.startswith("username") or (
+                "username" in low and "last pw" in low):
+            user_mode.add(host)
+            share_mode.discard(host)
+            continue
+        if set(rest) <= set("- "):
+            continue
+        if host in share_mode:
+            parts = rest.split()
+            if len(parts) >= 2 and parts[0].lower() not in ("share",):
+                access_raw = " ".join(parts[1:3]).upper()
+                access = ("write" if "WRITE" in access_raw else
+                          "read" if "READ" in access_raw else "none")
+                share = parts[0]
+                extra = dict(base_extra)
+                extra.update({"share": share, "access": access,
+                              "guest": False})
+                _add("share", f"\\\\{host}\\{share}", proto, extra)
+            continue
+        if host in user_mode:
+            parts = rest.split()
+            if parts and parts[0].lower() not in ("username",):
+                extra = dict(base_extra)
+                extra.update({"user": parts[0], "admin": False})
+                _add("user", parts[0], proto, extra)
+            continue
+    if not rows:
+        raise HTTPException(
+            status_code=400,
+            detail="no NetExec results found in the file — import a "
+                   "saved nxc stdout log")
+    return rows
+
+
 def _parse_import(slug: str, filename: str, data: bytes,
-                  mode: str = "dir") -> tuple[list[dict], dict]:
+                  mode: str = "dir", db=None) -> tuple[list[dict], dict]:
     """Parse an imported tool-output file into result rows + counts.
     Raises HTTPException 400 naming the problem on malformed input.
     Returns (rows, counts)."""
+    if slug == "bloodhound":
+        # 1.33.0: collector ZIP (binary). Domain must be in the
+        # domains table; manifest counts are validated by the
+        # parser; answers/findings are top-5 only; credential
+        # material / full dumps are refused by the parser.
+        if not filename.endswith(".zip"):
+            raise HTTPException(
+                status_code=400,
+                detail="BloodHound import must be the collector .zip "
+                       "(SharpHound or bloodhound-ce-python output)")
+        from scanner.bloodhound_runner import (
+            analyse_graph, build_graph, parse_bloodhound_zip,
+            result_rows_for)
+        try:
+            parsed = parse_bloodhound_zip(data)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        if db is not None:
+            # Refuses a ZIP whose domain is not configured (400
+            # naming it) and re-checks the DC is private-LAN.
+            _validate_bloodhound_target(db, parsed["domain"])
+        graph = build_graph(parsed)
+        analysis = analyse_graph(
+            graph, [f"Q{i}" for i in range(1, 13)])
+        rows = result_rows_for(parsed, analysis, scope="import",
+                               ingest={"status": "import"})
+        counts = {"emails": 0,
+                  "hosts": parsed["counts"].get("computers", 0),
+                  "ips": 0, "results": len(rows)}
+        return rows, counts
     text = data.decode("utf-8", errors="replace")
     try:
         if slug == "harvester":
@@ -617,6 +1346,14 @@ def _parse_import(slug: str, filename: str, data: bytes,
                 raise HTTPException(status_code=400, detail=str(e))
             if not rows:
                 raise HTTPException(status_code=400, detail="no subfinder subdomains in the file")
+        elif slug == "netexec":
+            rows = _parse_netexec_import(filename, text)
+        elif slug == "traceroute":
+            from scanner.traceroute_runner import parse_traceroute_text
+            try:
+                rows = parse_traceroute_text(text)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
         else:
             raise HTTPException(status_code=400, detail=f"no import parser for {slug}")
     except HTTPException:
@@ -724,6 +1461,253 @@ def _rename_run_endpoint(slug: str):
     return deco
 
 
+def create_engine_run(db: Session, slug: str, target: str, options: dict,
+                      user, *, communities: list | None = None,
+                      secrets: dict | None = None, enqueue: bool = True,
+                      ip_address: str | None = None):
+    """Create + enqueue one table-engine run WITHOUT an HTTP request
+    (1.30.11 Master Scan, brief §1.3): the exact body of the factory's
+    `create_run` endpoint, hoisted so the master-scan orchestrator
+    can call the same validated path the API uses. The endpoint
+    below is now a thin wrapper over this function — the validation,
+    scope, concurrency cap, secret handling and enqueue are identical
+    for a standalone run and a master-scan stage.
+
+    `communities` is the caller's SNMP community list (snmp only);
+    `secrets` overrides the derived transient Celery secrets when
+    the caller already resolved them. Returns the run row.
+    """
+    _require_enabled(db, slug)
+    target = str(target or "").strip()
+    options = dict(options or {})
+    # 1.32.0 NetExec: extract the typed-in credential BEFORE
+    # validation/storage. It lives only in this local and in the
+    # transient Celery task arg; _validate_options strips every
+    # secret key from the options that reach the run row.
+    netexec_credential = None
+    if slug == "netexec":
+        netexec_credential = _extract_netexec_credential(options)
+    bloodhound_credential = None
+    if slug == "bloodhound":
+        bloodhound_credential = _extract_bloodhound_credential(options)
+    if slug == "firewall":
+        options["vendor"] = _resolve_firewall_vendor(db, target, options)
+    options = _validate_options(
+        slug, options, db, user=user,
+        targets=(_split_host_list(target) if slug == "netexec"
+                 else [target] if slug in ("bloodhound", "traceroute") else None))
+    _validate_target(slug, target, options, db)
+    _check_concurrency(db)
+    # SNMP communities are secrets: they travel only as the
+    # transient Celery task arg (never stored in the run row).
+    if secrets is None and slug == "snmp":
+        comms = [str(c) for c in (communities if isinstance(communities, list) else [])
+                 if str(c).strip()]
+        if not comms and not options.get("use_default_communities") \
+                and not options.get("use_saved_communities"):
+            raise HTTPException(status_code=400, detail="no SNMP community strings supplied")
+        secrets = {"communities": comms} if comms else None
+    if secrets is None and slug == "firewall":
+        # 1.31.0: resolve the picked vendor's credential (explicit
+        # run-form row first, else scoped resolver device > group >
+        # engine > global) into transient Celery secrets. The secret
+        # travels only as the task arg, never on the run row.
+        from scanner.firewall_vendors import KIND_BY_VENDOR
+        from ...models import Device as _Device
+        from ...models import EngineCredential as _FwCred
+        from ...services.credentials import (
+            decrypt_credential as _decrypt,
+            resolve_vault_credentials as _resolve_vault,
+            snmp_communities_for_host as _snmp_comms)
+        vendor = str(options.get("vendor") or "opnsense")
+        kind = KIND_BY_VENDOR.get(vendor, "firewall_api")
+        cred_id = str(options.get("credential_set_id") or "").strip()
+        _row = None
+        if cred_id:
+            try:
+                _row = db.query(_FwCred).filter(
+                    _FwCred.id == uuid.UUID(cred_id)).first()
+            except (ValueError, TypeError):
+                _row = None
+            if _row is None or _row.kind != kind:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"firewall credential {cred_id!r} does not exist")
+        else:
+            device = (db.query(_Device).filter(_Device.ip == target).first()
+                      or db.query(_Device).filter(_Device.hostname == target).first())
+            rows = _resolve_vault(db, kind,
+                                  device_id=device.id if device else None,
+                                  engine="firewall")
+            _row = rows[0] if rows else None
+            if _row is not None:
+                options["credential_name"] = _row.name
+                options["credential_scope"] = getattr(_row, "scope", None) or "global"
+        secrets = {}
+        if _row is not None:
+            _secret = _decrypt(_row)
+            if not _secret:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"credential '{_row.name}' has no usable "
+                           "secret — re-enter it in Settings → Credentials")
+            _ids = {str(k): str(v) for k, v in dict(_row.identifiers or {}).items()}
+            secrets["firewall"] = {
+                "vendor": vendor, "kind": kind,
+                "username": str(_ids.get("username") or "").strip(),
+                "secret": _secret, "identifiers": _ids,
+                "base_url": str(_ids.get("base_url") or "").strip()}
+            if vendor == "opnsense":
+                # Legacy shape the OPNsense collector consumes.
+                secrets["firewall_api"] = {
+                    "api_key": str(_ids.get("username") or "").strip(),
+                    "api_secret": _secret,
+                    "base_url": str(_ids.get("base_url") or "").strip()}
+        # SNMP/SSH fallback credentials via the scoped resolver.
+        try:
+            comms = _snmp_comms(db, host=target, engine="firewall")
+            if comms:
+                secrets["communities"] = comms
+        except Exception:
+            pass
+        try:
+            device = (db.query(_Device).filter(_Device.ip == target).first()
+                      or db.query(_Device).filter(_Device.hostname == target).first())
+            ssh_rows = _resolve_vault(db, "ssh_password",
+                                      device_id=device.id if device else None,
+                                      engine="firewall")
+            if ssh_rows:
+                _ssh_secret = _decrypt(ssh_rows[0])
+                _ssh_user = str((ssh_rows[0].identifiers or {}).get("username") or "")
+                if _ssh_secret and _ssh_user:
+                    secrets["ssh_username"] = _ssh_user
+                    secrets["ssh_password"] = _ssh_secret
+        except Exception:
+            pass
+        if not secrets:
+            secrets = None
+    if slug == "netexec" and secrets is None:
+        # Resolve the saved credential set server-side (vault kind
+        # 'netexec'); the secret goes only into the task arg. A
+        # typed-in password wins over the saved set's secret.
+        cred = dict(netexec_credential or {})
+        cred_id = str(options.get("credential_set_id") or "").strip()
+        if cred_id:
+            from ...models import EngineCredential as _NxCred
+            from ...services.credentials import decrypt_credential as _decrypt
+            try:
+                _row = db.query(_NxCred).filter(
+                    _NxCred.id == uuid.UUID(cred_id)).first()
+            except (ValueError, TypeError):
+                _row = None
+            if _row is None or _row.kind != "netexec":
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"netexec credential {cred_id!r} does not exist")
+            if not cred.get("password"):
+                secret = _decrypt(_row)
+                if not secret:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"credential '{_row.name}' has no usable "
+                               "secret — re-enter it in Settings → Credentials")
+                cred["password"] = secret
+            _ids = dict(_row.identifiers or {})
+            if not cred.get("username"):
+                cred["username"] = str(_ids.get("username") or "").strip()
+            if not cred.get("domain"):
+                cred["domain"] = str(_ids.get("domain") or "").strip()
+            if not cred.get("local_auth"):
+                _la = _ids.get("local_auth")
+                cred["local_auth"] = _la is True or str(_la).strip().lower() in (
+                    "true", "1", "yes")
+            cred["credential_set_id"] = cred_id
+            cred["credential_name"] = _row.name
+        if any(cred.get(k) for k in
+               ("username", "password", "spray_passwords")):
+            secrets = {"netexec_credential": cred}
+    if slug == "bloodhound" and secrets is None:
+        # Resolve the saved credential set server-side (vault kind
+        # 'bloodhound' only): explicit pick first, else the domain
+        # row's saved set (the Master Scan R20 path — no credential
+        # ever rides in a master plan). Typed-in password wins.
+        cred = dict(bloodhound_credential or {})
+        cred_id = str(options.get("credential_set_id") or "").strip()
+        if not cred_id:
+            domain_row = _bloodhound_domain_row(db, target.lower())
+            if domain_row is not None and domain_row.credential_set_id:
+                cred_id = str(domain_row.credential_set_id)
+                options["credential_set_id"] = cred_id
+        if cred_id:
+            from ...models import EngineCredential as _BhCred
+            from ...services.credentials import decrypt_credential as _decrypt
+            try:
+                _row = db.query(_BhCred).filter(
+                    _BhCred.id == uuid.UUID(cred_id)).first()
+            except (ValueError, TypeError):
+                _row = None
+            if _row is None or _row.kind != "bloodhound":
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"bloodhound credential {cred_id!r} does "
+                           "not exist")
+            if not cred.get("password"):
+                secret = _decrypt(_row)
+                if not secret:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"credential '{_row.name}' has no "
+                               "usable secret — re-enter it in "
+                               "Settings → Credentials")
+                cred["password"] = secret
+            _ids = dict(_row.identifiers or {})
+            if not cred.get("username"):
+                cred["username"] = str(_ids.get("username") or "").strip()
+            cred["credential_set_id"] = cred_id
+            cred["credential_name"] = _row.name
+            options["credential_name"] = _row.name
+        if not cred.get("username") or not cred.get("password"):
+            raise HTTPException(
+                status_code=400,
+                detail="BloodHound collect needs a read-only domain "
+                       "login — type one in or pick a saved "
+                       "BloodHound credential set for this domain")
+        secrets = {"bloodhound_credential": cred}
+    run = run_model_for(slug)(target=target, options=_strip_secret_keys(options), status="pending",
+                              created_by=getattr(user, "id", None))
+    db.add(run)
+    db.commit()
+    db.refresh(run)
+    _audit_desc = f"{ENGINE_SPECS[slug]['label']} run {run.id} for {target}"
+    if slug == "bloodhound":
+        # Scope + questions + confirmation are audited (brief
+        # §3.2); the credential never is.
+        _audit_desc += (
+            f" (scope {options.get('scope')}, questions "
+            f"{','.join(options.get('questions') or [])}, "
+            f"confirmed {bool(options.get('bloodhound_confirmed'))})")
+    if slug == "traceroute":
+        _audit_desc += f" ({options.get('probe_type')} to {options.get('destination_ip')}, scope {options.get('destination_scope')}, public confirmed {bool(options.get('public_confirmed'))})"
+    if slug == "netexec":
+        # Tier + presets + confirmation are audited (brief §3.2);
+        # the credential never is.
+        _audit_desc += (
+            f" (tier {options.get('tier')}, presets "
+            f"{','.join(options.get('presets') or []) or 'default'}, "
+            f"confirmed {bool(options.get('netexec_confirmed'))})")
+    audit_svc.write_audit(db, action=f"{slug}_run_created", component=slug,
+                          description=_audit_desc,
+                          user=user, ip_address=ip_address)
+    if enqueue:
+        _enqueue_engine_run(slug, run.id, db, secrets=secrets)
+    return run
+
+
+def run_model_for(slug: str):
+    """The run-table model class for a table engine."""
+    return engine_run_model(slug)
+
+
 def make_engine_router(slug: str) -> APIRouter:
     spec = ENGINE_SPECS[slug]
     label = spec["label"]
@@ -738,62 +1722,13 @@ def make_engine_router(slug: str) -> APIRouter:
     def create_run(payload: dict, request: Request,
                    db: Session = Depends(get_db),
                    user=Depends(require_permission(f"{slug}.run"))):
-        _require_enabled(db, slug)
-        target = str(payload.get("target") or "").strip()
-        options = _validate_options(slug, payload.get("options") or {}, db)
-        _validate_target(slug, target, options, db)
-        _check_concurrency(db)
-        # SNMP communities are secrets: they travel only as the
-        # transient Celery task arg (never stored in the run row).
-        secrets = None
-        communities = payload.get("communities")
-        if slug == "snmp" and isinstance(communities, list):
-            communities = [str(c) for c in communities if str(c).strip()]
-            if not communities and not options.get("use_default_communities") \
-                    and not options.get("use_saved_communities"):
-                raise HTTPException(status_code=400, detail="no SNMP community strings supplied")
-            secrets = {"communities": communities}
-        if slug == "firewall":
-            # 1.28.1: resolve the vault firewall_api row into the
-            # transient Celery secrets the runner consumes
-            # ({"firewall_api": {"api_key", "api_secret", "base_url"}} —
-            # scanner/firewall_runner.py). The secret travels only as
-            # the Celery task arg, never on the run row (the snmp
-            # precedent above); the row id + name ride in options.
-            cred_id = str(options.get("credential_set_id") or "").strip()
-            if cred_id:
-                from ...models import EngineCredential as _FwCred
-                from ...services.credentials import decrypt_credential as _decrypt
-                try:
-                    _row = db.query(_FwCred).filter(
-                        _FwCred.id == uuid.UUID(cred_id)).first()
-                except (ValueError, TypeError):
-                    _row = None
-                if _row is None or _row.kind != "firewall_api":
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"firewall credential {cred_id!r} does not exist")
-                _secret = _decrypt(_row) or ""
-                if not _secret:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"credential '{_row.name}' has no usable "
-                               "secret — re-enter it in Settings → Credentials")
-                _ids = dict(_row.identifiers or {})
-                secrets = {"firewall_api": {
-                    "api_key": str(_ids.get("username") or "").strip(),
-                    "api_secret": _secret,
-                    "base_url": str(_ids.get("base_url") or "").strip()}}
-        run = run_model(target=target, options=options, status="pending",
-                        created_by=user.id)
-        db.add(run)
-        db.commit()
-        db.refresh(run)
-        audit_svc.write_audit(db, action=f"{slug}_run_created", component=slug,
-                              description=f"{label} run {run.id} for {target}",
-                              user=user,
-                              ip_address=request.client.host if request.client else None)
-        _enqueue_engine_run(slug, run.id, db, secrets=secrets)
+        # 1.30.11: the body lives in create_engine_run() above so the
+        # master-scan orchestrator can reuse this exact path.
+        run = create_engine_run(
+            db, slug, str(payload.get("target") or "").strip(),
+            payload.get("options") or {}, user,
+            communities=payload.get("communities"),
+            ip_address=request.client.host if request.client else None)
         return _run_out(run, user.username)
 
     @router.post(f"{base}/runs/validate")
@@ -829,6 +1764,24 @@ def make_engine_router(slug: str) -> APIRouter:
                   owner: str | None = Query(None, description="Superadmin only: a user id, or 'mine' for the caller's own runs. Ignored for anyone else"),
                   from_: str | None = Query(None, alias="from", description="Only runs started at or after this ISO 8601 UTC time"),
                   to: str | None = Query(None, description="Only runs started before this ISO 8601 UTC time"),
+                  destination: str | None = Query(None),
+                  ip: str | None = Query(None),
+                  subnet: str | None = Query(None),
+                  protocol: str | None = Query(None),
+                  status: str | None = Query(None),
+                  reached: str | None = Query(None),
+                  asn: str | None = Query(None),
+                  isp: str | None = Query(None),
+                  country: str | None = Query(None),
+                  city: str | None = Query(None),
+                  keyword: str | None = Query(None),
+                  search: str | None = Query(None),
+                  min_loss: str | None = Query(None),
+                  max_loss: str | None = Query(None),
+                  min_latency: str | None = Query(None),
+                  max_latency: str | None = Query(None),
+                  hop_scope: str | None = Query(None),
+                  destination_only: str | None = Query(None),
                   skip: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=500),
                   db: Session = Depends(get_db),
                   user=Depends(require_permission(f"{slug}.view"))):
@@ -837,6 +1790,29 @@ def make_engine_router(slug: str) -> APIRouter:
             range_from, range_to = parse_range_params(from_, to)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
+        # Visual traceroute filters: validated, traceroute-only. Other
+        # engines refuse them loudly instead of silently ignoring.
+        raw_filters = {
+            "destination": destination, "ip": ip, "subnet": subnet,
+            "protocol": protocol, "status": status, "reached": reached,
+            "asn": asn, "isp": isp, "country": country, "city": city,
+            "keyword": keyword, "search": search, "min_loss": min_loss,
+            "max_loss": max_loss, "min_latency": min_latency,
+            "max_latency": max_latency, "hop_scope": hop_scope,
+            "destination_only": destination_only}
+        filters = None
+        if any(v is not None and str(v).strip() != ""
+               for v in raw_filters.values()):
+            if slug != "traceroute":
+                raise HTTPException(
+                    status_code=400,
+                    detail="destination/IP/ISP/hop filters are only "
+                           "available on Traceroute runs")
+            from ...services.traceroute_path import parse_filters
+            try:
+                filters = parse_filters(raw_filters)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
         q = apply_owner_scope(
             db.query(run_model).filter(run_model.archived == archived),
             run_model, db, user)
@@ -845,8 +1821,36 @@ def make_engine_router(slug: str) -> APIRouter:
             q = q.filter(run_model.created_at >= range_from)
         if range_to is not None:
             q = q.filter(run_model.created_at < range_to)
-        total = q.count()
-        rows = q.order_by(run_model.created_at.desc()).offset(skip).limit(limit).all()
+        if filters is None:
+            total = q.count()
+            rows = q.order_by(run_model.created_at.desc()).offset(skip).limit(limit).all()
+        else:
+            if filters.get("status"):
+                q = q.filter(run_model.status == filters["status"])
+            # Bounded candidate scan (traceroute history is small):
+            # newest 2000 owner-scoped runs, hop extras fetched in one
+            # query only when hop criteria need them, then exact
+            # in-Python matching and pagination.
+            candidates = (q.order_by(run_model.created_at.desc())
+                          .limit(2000).all())
+            from ...services.traceroute_path import (
+                has_hop_criteria, run_matches)
+            hops_by_run = {}
+            if has_hop_criteria(filters) or filters.get("keyword") \
+                    or filters.get("reached") is not None:
+                ids = [r.id for r in candidates]
+                if ids:
+                    for run_id, extra in db.query(
+                            result_model.run_id, result_model.extra).filter(
+                            result_model.run_id.in_(ids),
+                            result_model.kind == "hop").all():
+                        hops_by_run.setdefault(run_id, []).append(extra or {})
+            matched = [r for r in candidates
+                       if run_matches(r, hops_by_run.get(r.id, []), filters)]
+            total = len(matched)
+            rows = matched[skip:skip + limit]
+            if len(candidates) >= 2000:
+                response.headers["X-Filter-Scan-Capped"] = "2000"
         response.headers["X-Total-Count"] = str(total)
         names = owner_usernames(db, [r.created_by for r in rows])
         return [_run_out(r, owner_display(names, r.created_by)) for r in rows]
@@ -1005,7 +2009,7 @@ def make_engine_router(slug: str) -> APIRouter:
             like = f"%{search}%"
             clauses = [cast(result_model.value, String).ilike(like),
                        cast(result_model.source, String).ilike(like)]
-            if slug in ("prowler", "massdns"):
+            if slug in ("prowler", "massdns", "netexec", "bloodhound"):
                 # Prowler: check_id/resource are in `value`, but the
                 # account id and title live in `extra`; massdns: the
                 # answer IPs live in `extra.answers`. The search must
@@ -1013,6 +2017,18 @@ def make_engine_router(slug: str) -> APIRouter:
                 # engines — brief §2).
                 clauses.append(cast(result_model.extra, String).ilike(like))
             q = q.filter(or_(*clauses))
+        if slug == "bloodhound" and not _bloodhound_can_see_sensitive(user):
+            # Junior view: facts answers only. Sensitive rows are
+            # filtered before counting so pagination stays honest.
+            all_rows = _filter_bloodhound_rows(
+                q.order_by(result_model.value, result_model.id).all(),
+                user)
+            total = len(all_rows)
+            response.headers["X-Total-Count"] = str(total)
+            page = all_rows[skip:skip + limit]
+            return [{**_result_out(r),
+                     "extra": _sanitize_bloodhound_extra(r.extra)}
+                    for r in page]
         total = q.count()
         # Deterministic order: `value` alone is NOT a total order —
         # many rows share a value (same host/IP from several sources),
@@ -1023,6 +2039,10 @@ def make_engine_router(slug: str) -> APIRouter:
         # The id tiebreaker makes paging stable.
         rows = q.order_by(result_model.value, result_model.id).offset(skip).limit(limit).all()
         response.headers["X-Total-Count"] = str(total)
+        if slug == "bloodhound":
+            return [{**_result_out(r),
+                     "extra": _sanitize_bloodhound_extra(r.extra)}
+                    for r in rows]
         return [_result_out(r) for r in rows]
 
     @router.get(f"{base}/runs/{{run_id}}/graph")
@@ -1034,7 +2054,9 @@ def make_engine_router(slug: str) -> APIRouter:
         run = db.query(run_model).filter(run_model.id == run_id).first()
         require_visible(db, run, user, detail="Run not found")
         rows = db.query(result_model).filter(result_model.run_id == run_id).all()
-        graph = build_engine_graph(slug, run, rows)
+        if slug == "bloodhound":
+            rows = _filter_bloodhound_rows(rows, user)
+        graph = build_engine_graph(slug, run, rows, db=db)
         if limit != 200:
             graph["truncated"] = graph["total_nodes"] > limit
             graph["nodes"] = graph["nodes"][:limit]
@@ -1053,6 +2075,16 @@ def make_engine_router(slug: str) -> APIRouter:
         rows = db.query(result_model).filter(
             result_model.run_id == run_id).order_by(result_model.value).all()
         if format == "json":
+            if slug == "bloodhound":
+                # Safe export: top answers/paths only (stored that
+                # way), no drift snapshot, no credential, no full
+                # directory dump.
+                return {"run_id": str(run.id), "engine": slug,
+                        "target": run.target, "status": run.status,
+                        "results": [
+                            {**_result_out(r),
+                             "extra": _sanitize_bloodhound_extra(r.extra)}
+                            for r in rows]}
             return {"run_id": str(run.id), "engine": slug, "target": run.target,
                     "status": run.status,
                     "results": [_result_out(r) for r in rows]}
@@ -1081,7 +2113,8 @@ def make_engine_router(slug: str) -> APIRouter:
             raise HTTPException(status_code=400, detail="import file is empty")
         filename = (file.filename or "").lower()
         rows, counts = _parse_import(slug, filename, data,
-                                     mode=str(request.query_params.get("mode") or "dir"))
+                                     mode=str(request.query_params.get("mode") or "dir"),
+                                     db=db)
         if len(rows) > MAX_IMPORT_ROWS:
             raise HTTPException(status_code=400,
                                 detail=f"import has {len(rows)} rows, over the {MAX_IMPORT_ROWS} import limit")
@@ -1110,7 +2143,58 @@ def make_engine_router(slug: str) -> APIRouter:
                     enforce(names, db=db)
                 except TargetValidationError as e:
                     raise HTTPException(status_code=400, detail=f"import refused: {e}")
+        if slug == "netexec":
+            # Scope enforced on every host in the log (brief §2.6):
+            # a host outside the allowlist refuses the whole import.
+            hosts = sorted({
+                str((r.get("extra") or {}).get("host") or r["value"])
+                for r in rows if r["kind"] == "host"})
+            hosts += sorted({
+                str((r.get("extra") or {}).get("host"))
+                for r in rows
+                if isinstance(r.get("extra"), dict)
+                and (r.get("extra") or {}).get("host")})
+            for host in sorted(set(hosts)):
+                try:
+                    enforce([host], db=db)
+                except TargetValidationError as e:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"import refused: host {host} is out of "
+                               f"scope ({e})")
         target = str(request.query_params.get("target") or "") or rows[0]["value"] if rows else ""
+        import_options = {"sources": ["import"]}
+        if slug == "bloodhound":
+            # Target is the ZIP's domain (already checked against
+            # the domains table); a mismatched ?target= refuses.
+            domain_row_value = next(
+                (r["value"] for r in rows if r["kind"] == "domain"), "")
+            if target and target.lower() != domain_row_value.lower():
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"import ZIP is for domain "
+                           f"{domain_row_value!r}, not {target!r}")
+            target = domain_row_value
+            import_options = {"sources": ["import"], "scope": "import",
+                              "questions": [f"Q{i}" for i in range(1, 13)]}
+            # Ingest into CE when it is configured (compose always
+            # configures it): fail loud if CE refuses, never fake
+            # the graph update. Unconfigured (tests/dev) records
+            # the import as local-only in the domain row.
+            import os as _os
+            if _os.environ.get("BLOODHOUND_API_URL") and \
+                    _os.environ.get("BLOODHOUND_ADMIN_PASSWORD"):
+                from scanner.bloodhound_runner import (
+                    BloodhoundCEUnavailable, upload_to_bloodhound_ce)
+                try:
+                    ingest = upload_to_bloodhound_ce(
+                        data, filename=filename)
+                except BloodhoundCEUnavailable as e:
+                    raise HTTPException(status_code=502, detail=str(e))
+                for r in rows:
+                    if r["kind"] == "domain":
+                        r["extra"] = {**(r.get("extra") or {}),
+                                      "ingest": ingest}
         if slug == "prowler" and not request.query_params.get("target"):
             # The run target is provider:account, read from the
             # file's cloud.account.uid (or the import form) — never
@@ -1120,7 +2204,7 @@ def make_engine_router(slug: str) -> APIRouter:
             provider = first_extra.get("provider") or ""
             if provider and account:
                 target = f"{provider}:{account}"
-        run = run_model(target=target or "import", options={"sources": ["import"]},
+        run = run_model(target=target or "import", options=import_options,
                         status="completed", created_by=user.id,
                         started_at=datetime.utcnow(), ended_at=datetime.utcnow())
         run.emails_found = counts["emails"]
@@ -1138,13 +2222,33 @@ def make_engine_router(slug: str) -> APIRouter:
         if stored != run.results_count:
             run.results_count = stored
             db.commit()
+        if slug == "bloodhound":
+            # Mirror findings into vulnerability_findings like a
+            # collect run (source bloodhound, no CVE/CVSS).
+            from scanner.engine_common import store_findings_for_engine
+            finding_rows = []
+            for r in rows:
+                if r["kind"] != "finding":
+                    continue
+                extra = dict(r.get("extra") or {})
+                finding_rows.append({
+                    "template_id": extra.get("template_id"),
+                    "severity": extra.get("severity"),
+                    "host": r["value"], "name": extra.get("name"),
+                    "plain_summary": extra.get("plain_summary"),
+                    "description": extra.get("plain_summary"),
+                    "remediation": extra.get("remediation")})
+            if finding_rows:
+                store_findings_for_engine(
+                    db, finding_rows, "bloodhound",
+                    engine_run_id=run.id)
         audit_svc.write_audit(db, action=f"{slug}_imported", component=slug,
                               description=f"{label} import {filename}: {len(rows)} rows",
                               user=user,
                               ip_address=request.client.host if request.client else None)
         return _run_out(run, user.username)
 
-    if slug in ("harvester", "amass", "subfinder"):
+    if slug in ("harvester", "amass", "subfinder", "netexec"):
         @router.post(f"{base}/runs/{{run_id}}/hosts/{{host}}/scan", status_code=201)
         def handoff_scan(run_id: uuid.UUID, host: str, request: Request,
                          db: Session = Depends(get_db),
@@ -1161,6 +2265,14 @@ def make_engine_router(slug: str) -> APIRouter:
             ips: list[str] = []
             for row in rows:
                 ips.extend((row.extra or {}).get("ips") or [])
+                if slug == "netexec":
+                    # NetExec host rows carry the host in value /
+                    # extra.host (extra.ip when it is an IP).
+                    for cand in ((row.extra or {}).get("ip"),
+                                 (row.extra or {}).get("host"),
+                                 row.value):
+                        if cand:
+                            ips.append(str(cand))
             # Plus any ip row whose extra says it resolves from this host.
             for row in db.query(result_model).filter(
                     result_model.run_id == run_id, result_model.kind == "ip").all():
@@ -1193,6 +2305,11 @@ def make_engine_router(slug: str) -> APIRouter:
                 ips = (row.extra or {}).get("ips") or []
                 for ip in ips:
                     pairs.append((row.value, ip))
+                if slug == "netexec":
+                    extra = row.extra or {}
+                    ip = extra.get("ip") or extra.get("host") or row.value
+                    pairs.append((extra.get("hostname") or extra.get("name")
+                                  or row.value, str(ip) if ip else None))
             for row in db.query(result_model).filter(
                     result_model.run_id == run_id, result_model.kind == "ip").all():
                 host = (row.extra or {}).get("resolves_host")

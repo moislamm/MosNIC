@@ -38,8 +38,10 @@ HOOK_TSX = ROOT / "frontend/src/components/useCollapseAll.ts"
 
 
 def _bundle_text() -> str:
-    """Concatenated built JS, or skip when no dist exists."""
-    files = sorted(glob.glob(str(ROOT / "frontend/dist/assets/index-*.js")))
+    """Concatenated built JS (all route chunks — 1.35.3 lazy
+    splitting moved page code out of the index chunk), or skip
+    when no dist exists."""
+    files = sorted(glob.glob(str(ROOT / "frontend/dist/assets/*.js")))
     if not files:
         pytest.skip("no built frontend bundle (run npm run build first)")
     return "\n".join(Path(f).read_text(encoding="utf-8", errors="ignore")
@@ -91,14 +93,14 @@ def test_engines_container_collapsible():
 
 
 def test_merged_totp_card():
-    """Brief D1: one TOTP card, two halves, outside the form, full
-    width below the grid, collapse id 'totp' reused."""
+    """1.36.0: TOTP policy in the unified Authentication section;
+    own-setup card below the form."""
     src = SETTINGS_TSX.read_text(encoding="utf-8")
-    assert 'id="section-totp"' in src
+    assert 'id="section-totp-own"' in src
     assert "<TotpSection bare />" in src
-    assert "Who has to use it" in src
-    assert "Your own setup" in src
-    assert src.index("</form>") < src.index('id="section-totp"')
+    assert "Who has to use it" not in src
+    assert "Roles that require two-factor authentication" in src
+    assert src.index("</form>") < src.index('id="section-totp-own"')
     assert "Two-factor authentication (roles)" not in src
 
 

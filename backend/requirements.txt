@@ -31,3 +31,4 @@ azure-mgmt-network==33.2.0  # config drift (1.29.0): Azure cloud collector — c
 azure-mgmt-resource==26.0.0  # config drift (1.29.0): Azure cloud collector (subscription inventory) — cp312 wheel verified by pip dry-run 2026-12-05
 google-cloud-compute==1.59.0  # config drift (1.29.0): GCP cloud collector — cp312 wheel verified by pip dry-run 2026-12-05
 google-cloud-resource-manager==1.19.0  # config drift (1.29.0): GCP cloud collector (project listing) — cp312 wheel verified by pip dry-run 2026-12-05
+maxminddb==3.3.0  # topology map (1.30.14): mmap reader for the DB-IP Lite MMDB files — cp312 + cp314 wheels verified by pip download 2026-12-07

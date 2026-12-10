@@ -339,7 +339,8 @@ fix_owner "${BUILD_LOG}"
 # `up -d` fails. The restart_nginx step below runs after the backend
 # is up and brings nginx up — `docker compose restart` starts a
 # stopped container, so this also covers a stopped nginx.
-docker compose up -d postgres redis backend worker nmap-scanner scheduler frontend zap metasploit mosnic-syslog \
+docker compose pull mosnic-bloodhound mosnic-bloodhound-graph mosnic-bloodhound-db >>"${BUILD_LOG}" 2>&1 || fail "docker compose pull BloodHound services failed (full output: ${BUILD_LOG})"
+docker compose up -d postgres redis backend worker nmap-scanner scheduler frontend zap metasploit mosnic-syslog mosnic-bloodhound-db mosnic-bloodhound-graph mosnic-bloodhound \
     || fail "docker compose up -d failed"
 
 # 6. Database migrations -----------------------------------------------------------
@@ -374,11 +375,11 @@ step "restart_nginx"
 # Cert pre-flight (only when the live config actually requires the
 # cert — an uncommented ssl_certificate line): a missing cert must
 # fail HERE with a named message, never again as a mysterious nginx
-# death at health-check time. The deploy driver generates the
+# death at health-check time. The installer generates the
 # self-signed cert before triggering the upgrade.
 if grep -q "^[^#]*ssl_certificate" nginx/default.conf 2>/dev/null; then
-    [[ -f "nginx/certs/fullchain.pem" ]] || fail "nginx cert missing: nginx/certs/fullchain.pem not found but default.conf requires it (expected the deploy driver to generate it)"
-    [[ -f "nginx/certs/privkey.pem" ]] || fail "nginx cert missing: nginx/certs/privkey.pem not found but default.conf requires it (expected the deploy driver to generate it)"
+    [[ -f "nginx/certs/fullchain.pem" ]] || fail "nginx cert missing: nginx/certs/fullchain.pem not found but default.conf requires it (expected the installer to generate it)"
+    [[ -f "nginx/certs/privkey.pem" ]] || fail "nginx cert missing: nginx/certs/privkey.pem not found but default.conf requires it (expected the installer to generate it)"
 fi
 docker compose up -d --force-recreate nginx || fail "nginx up failed"
 

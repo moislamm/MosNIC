@@ -41,7 +41,7 @@ import type { Simulation, SimulationLinkDatum, SimulationNodeDatum } from 'd3-fo
 import type { DeviceType } from '../api/types'
 import type { IconSetId } from '../theme'
 
-export type GraphLayout = 'force' | 'hierarchical' | 'grid'
+export type GraphLayout = 'force' | 'hierarchical' | 'grid' | 'grouped'
 
 /** Edge honesty (Deep Discovery §5.2, non-negotiable): CONFIRMED =
  *  CDP/LLDP or FDB (solid); INFERRED = same subnet + ARP only
@@ -65,6 +65,12 @@ export interface GraphNode {
   /** Live hover text (hostname, IPs, MAC, vendor/model, switch/port,
    *  VLANs, neighbours, status, last seen). Never a secret. */
   tooltip?: string
+  /** Short text badge(s), e.g. "KEV 2" (1.35.11 flexible display). */
+  badge?: string
+  /** Non-colour marker letter paired with the legend value. */
+  marker?: string
+  /** Group value for the grouped layout. */
+  group?: string
 }
 
 export interface GraphEdge {
@@ -437,6 +443,29 @@ const ForceGraph = forwardRef<ForceGraphHandle, ForceGraphProps>(function ForceG
    *  row-major; hierarchical layers by BFS depth from roots (nodes
    *  with no incoming edge), one layer per hop. */
   const applyLayoutPositions = useCallback((list: SimNode[], links: SimLink[]) => {
+    if (layout === 'grouped') {
+      const groups = new Map<string, SimNode[]>()
+      for (const sn of list) {
+        const group = sn.datum.group || 'Unknown'
+        if (!groups.has(group)) groups.set(group, [])
+        groups.get(group)!.push(sn)
+      }
+      const names = [...groups.keys()].sort((a, b) => a.localeCompare(b))
+      const cols = Math.max(1, Math.ceil(Math.sqrt(names.length)))
+      names.forEach((name, gi) => {
+        const cx = 150 + (gi % cols) * Math.max(220, 760 / cols)
+        const cy = 120 + Math.floor(gi / cols) * 230
+        groups.get(name)!.forEach((sn, i) => {
+          const angle = (2 * Math.PI * i) / Math.max(groups.get(name)!.length, 1)
+          const ring = groups.get(name)!.length === 1 ? 0 : 58
+          sn.x = cx + ring * Math.cos(angle)
+          sn.y = cy + ring * Math.sin(angle)
+          sn.fx = sn.x
+          sn.fy = sn.y
+        })
+      })
+      return
+    }
     if (layout === 'grid') {
       const cols = Math.max(1, Math.ceil(Math.sqrt(list.length)))
       list.forEach((sn, i) => {
@@ -871,6 +900,24 @@ const ForceGraph = forwardRef<ForceGraphHandle, ForceGraphProps>(function ForceG
                 <g transform={`translate(-8 -8) scale(${16 / 24})`}>
                   <NodeIcon type={n.deviceType} variant={iconSet} />
                 </g>
+                {n.marker && (
+                  <g transform={`translate(${n.radius - 2} ${-n.radius + 2})`}>
+                    <circle r={8} fill="#ffffff" stroke="#0f172a" strokeWidth={1.2} />
+                    <text y={3.5} textAnchor="middle" fontSize={9} fontWeight={800} fill="#0f172a">
+                      {n.marker}
+                    </text>
+                  </g>
+                )}
+                {n.badge && (
+                  <g transform={`translate(0 ${n.radius + 24})`}>
+                    <rect x={-Math.max(24, n.badge.length * 3.6)} y={-9}
+                      width={Math.max(48, n.badge.length * 7.2)} height={16} rx={8}
+                      fill="#0f172a" opacity={0.88} />
+                    <text y={3} textAnchor="middle" fontSize={9} fontWeight={700} fill="#ffffff">
+                      {n.badge}
+                    </text>
+                  </g>
+                )}
                 {showLabels && (
                   <>
                     <text y={n.radius + 14} textAnchor="middle" fontSize={11} fontWeight={600} fill="#334155">

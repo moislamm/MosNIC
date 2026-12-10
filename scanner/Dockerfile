@@ -215,6 +215,88 @@ RUN apt-get update && apt-get install -y --no-install-recommends gcc g++ libc6-d
     && (subfinder -ls | head -5 || true) \
     && prowler --version \
     && prowler aws --list-checks >/dev/null
+# ---------------------------------------------------------------------
+# 1.32.0 NetExec engine. Pin: git tag v1.5.1 (commit c7dc286,
+# verified by git ls-remote + probe install 2026-12-07 — see
+# netexec-13200/probe-notes.md). There is no PyPI 'netexec' package.
+# Install shape, all three points load-bearing:
+#   1. python3.11 venv at /opt/netexec (the Prowler pattern above;
+#      python3.11 is already installed for Prowler and stays).
+#      NetExec's dependency tree (Impacket, lsassy, pypykatz, ...)
+#      must NOT land in the scanner's Python 3.14 environment.
+#   2. The four git dependencies in pyproject.toml are UNPINNED
+#      (HEAD) upstream and have already drifted: a plain
+#      `pip install git+https://github.com/Pennyw0rth/NetExec@v1.5.1`
+#      now FAILS (certipy HEAD renamed itself certipy-nxc, so pip
+#      rejects it as certipy-ad). The sed below pins each git dep to
+#      the exact commit in the tag's poetry.lock.
+#   3. PyPI dependencies are constrained to poetry.lock versions
+#      (generated from the lock at build time). Unconstrained,
+#      dploot 4.x removed dploot.lib.smb and the SMB protocol
+#      crashes at import (probed) — the lock is the only known-good
+#      set. Dev-only and Windows-only lock entries are skipped.
+# Probes: `nxc --version` EXITS 1 even on success (upstream quirk),
+# so the probe greps its output instead of trusting the exit code;
+# a bare `nxc --version` in this &&-chain would fail every build.
+# NXC_PATH points at a throwaway dir for the probes so no ~/.nxc
+# credential database is baked into the image; the runner sets a
+# per-run NXC_PATH and deletes it after every run.
+# ---------------------------------------------------------------------
+ARG NETEXEC_VERSION=1.5.1
+ARG NETEXEC_COMMIT=c7dc286ba65daf10402cdc470e531b84e6d3d911
+RUN git clone --depth 1 --branch "v${NETEXEC_VERSION}" \
+        https://github.com/Pennyw0rth/NetExec.git /tmp/netexec-src \
+    && test "$(git -C /tmp/netexec-src rev-parse HEAD)" = "${NETEXEC_COMMIT}" \
+    && sed -i \
+        -e 's|certipy-ad @ git+https://github.com/Pennyw0rth/Certipy"|certipy-ad @ git+https://github.com/Pennyw0rth/Certipy@017dab8ff4d4447976b2a0c2b2203fd61b888681"|' \
+        -e 's|impacket @ git+https://github.com/fortra/impacket"|impacket @ git+https://github.com/fortra/impacket@caba5facdd3a01b5d0decc6daf5871839f22f792"|' \
+        -e 's|oscrypto @ git+https://github.com/wbond/oscrypto"|oscrypto @ git+https://github.com/wbond/oscrypto@1547f535001ba568b239b8797465536759c742a3"|' \
+        -e 's|pynfsclient @ git+https://github.com/Pennyw0rth/NfsClient"|pynfsclient @ git+https://github.com/Pennyw0rth/NfsClient@9b61e0a6385743923ccffa6a80f8dbbf0714121d"|' \
+        /tmp/netexec-src/pyproject.toml \
+    && grep -q "Certipy@017dab8" /tmp/netexec-src/pyproject.toml \
+    && python3 -c "import tomllib; d=tomllib.load(open('/tmp/netexec-src/poetry.lock','rb')); skip={'flake8','pytest','ruff','shiv','iniconfig','pluggy','mccabe','pycodestyle','pyflakes','pip','pyreadline3','sspilib','exceptiongroup','tomli'}; lines=[p['name']+'=='+p['version'] for p in d['package'] if p['name'].lower() not in skip and p.get('source',{}).get('type')!='git']; open('/tmp/netexec-constraints.txt','w').write(chr(10).join(lines)+chr(10)); print('netexec constraints:',len(lines))" \
+    && python3.11 -m venv /opt/netexec \
+    && /opt/netexec/bin/pip install --no-cache-dir --upgrade pip \
+    && /opt/netexec/bin/pip install --no-cache-dir -c /tmp/netexec-constraints.txt /tmp/netexec-src \
+    && (/opt/netexec/bin/pip check || echo "WARNING: pip check found dependency conflicts in the NetExec venv — record them in the project notes; a conflict here must NOT silently ship.") \
+    && ln -sf /opt/netexec/bin/nxc /usr/local/bin/nxc \
+    && rm -rf /tmp/netexec-src /tmp/netexec-constraints.txt \
+    && export NXC_PATH=/tmp/nxc-build-probe \
+    && (nxc --version > /tmp/nxc-version.txt 2>&1 || true) \
+    && grep -q "${NETEXEC_VERSION}" /tmp/nxc-version.txt \
+    && nxc smb --help >/dev/null \
+    && nxc ldap --help >/dev/null \
+    && nxc winrm --help >/dev/null \
+    && nxc rdp --help >/dev/null \
+    && nxc mssql --help >/dev/null \
+    && nxc ssh --help >/dev/null \
+    && nxc smb -L > /tmp/nxc-smb-modules.txt 2>&1 \
+    && grep -q "spooler" /tmp/nxc-smb-modules.txt \
+    && grep -q "smbghost" /tmp/nxc-smb-modules.txt \
+    && nxc ldap -L > /tmp/nxc-ldap-modules.txt 2>&1 \
+    && grep -q "maq" /tmp/nxc-ldap-modules.txt \
+    && nxc winrm -L >/dev/null \
+    && nxc rdp -L >/dev/null \
+    && nxc mssql -L >/dev/null \
+    && nxc ssh -L >/dev/null \
+    && ! grep -q "Failed loading" /tmp/nxc-smb-modules.txt /tmp/nxc-ldap-modules.txt \
+    && rm -rf /tmp/nxc-build-probe /tmp/nxc-version.txt /tmp/nxc-smb-modules.txt /tmp/nxc-ldap-modules.txt
+# 1.33.0 BloodHound CE collector. Pin: bloodhound-ce==1.9.1 (CE
+# collector; the legacy package is `bloodhound` / binary
+# bloodhound-python — never install that). Isolated python3.11
+# venv at /opt/bloodhound-ce (the Prowler/NetExec pattern) so its
+# dependency tree cannot disturb the scanner's own. The runner
+# invokes the fixed argv bloodhound-ce-python -d/-dc/-u/-p/-c/
+# --zip/-op only.
+RUN python3.11 -m venv /opt/bloodhound-ce \
+    && /opt/bloodhound-ce/bin/pip install --no-cache-dir --upgrade pip \
+    && /opt/bloodhound-ce/bin/pip install --no-cache-dir "bloodhound-ce==1.9.1" \
+    && (/opt/bloodhound-ce/bin/pip check || echo "WARNING: pip check found dependency conflicts in the BloodHound venv — record them in the project notes; a conflict here must NOT silently ship.") \
+    && ln -sf /opt/bloodhound-ce/bin/bloodhound-ce-python /usr/local/bin/bloodhound-ce-python \
+    && command -v bloodhound-ce-python \
+    && bloodhound-ce-python --help > /tmp/bloodhound-help.txt 2>&1 \
+    && grep -qi "collection" /tmp/bloodhound-help.txt \
+    && rm -f /tmp/bloodhound-help.txt
 COPY backend/requirements.txt ./requirements.txt
 # pip install MUST fail the build on error: the first 1.10.0 build
 # swallowed its failure with `&& pip check || echo WARNING`, so the
@@ -276,7 +358,7 @@ RUN chmod +x /app/scanner/entrypoint.sh
 # (1.28.0 SSH collector: paramiko gets the same treatment — the
 # 1.17.15 Nikto SSL lesson. A scanner image without paramiko must
 # fail the build, not the first SSH run.)
-RUN for b in theHarvester masscan amass whatweb nikto gobuster ffuf snmpwalk onesixtyone zmap nuclei nmap celery prowler massdns subfinder; do command -v "$b" >/dev/null || { echo "MISSING BINARY: $b"; exit 1; }; done \
+RUN for b in theHarvester masscan amass whatweb nikto gobuster ffuf snmpwalk onesixtyone zmap nuclei nmap celery prowler massdns subfinder nxc bloodhound-ce-python; do command -v "$b" >/dev/null || { echo "MISSING BINARY: $b"; exit 1; }; done \
     && python3 -c "import pysnmp, winrm, scapy, dns, paramiko; print('deep-discovery deps ok: pysnmp', pysnmp.__version__, 'paramiko', paramiko.__version__)"
 ENTRYPOINT ["/app/scanner/entrypoint.sh"]
 # Runs the Celery scan worker (queue 'scans'); same code as worker image.

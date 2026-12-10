@@ -30,11 +30,14 @@ Stdlib only (http.client over AF_UNIX): no docker SDK dependency.
 """
 from __future__ import annotations
 
+import copy
 import http.client
 import json
 import os
 import re
 import socket
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
@@ -191,17 +194,41 @@ def build_container_row(list_row: dict, inspect: dict | None, stats: dict | None
     }
 
 
+# 1.35.3: inspect (StartedAt/RestartCount) changes rarely, unlike
+# one-shot stats. Cache it 25 s per container so a stats refresh
+# does not re-inspect every container; stats stay uncached here
+# (the collect-level cache below bounds their rate).
+_INSPECT_CACHE: dict = {}
+_INSPECT_CACHE_TTL = 25.0
+_INSPECT_LOCK = threading.Lock()
+
+
+def _inspect_cached(sock_path: str, cid: str):
+    key = (sock_path, cid)
+    now = time.monotonic()
+    with _INSPECT_LOCK:
+        hit = _INSPECT_CACHE.get(key)
+        if hit is not None and now - hit[0] < _INSPECT_CACHE_TTL:
+            return hit[1]
+    try:
+        inspect = docker_get(sock_path, f"/containers/{cid}/json")
+    except Exception:
+        return None
+    if isinstance(inspect, dict):
+        with _INSPECT_LOCK:
+            if len(_INSPECT_CACHE) > 256:
+                _INSPECT_CACHE.clear()
+            _INSPECT_CACHE[key] = (time.monotonic(), inspect)
+    return inspect
+
+
 def _fetch_one(sock_path: str, list_row: dict) -> dict:
     """inspect + one-shot stats for one container. Failures are
     per-container only: a missing/slow stats payload yields a row with
     cpu/memory None, never a failed endpoint."""
     cid = list_row.get("Id") or ""
-    inspect = None
+    inspect = _inspect_cached(sock_path, cid)
     stats = None
-    try:
-        inspect = docker_get(sock_path, f"/containers/{cid}/json")
-    except Exception:
-        inspect = None
     try:
         stats = docker_get(sock_path, f"/containers/{cid}/stats?stream=false")
     except Exception:
@@ -257,6 +284,18 @@ def image_info_for_container(container_name: str,
             "repo_tags": info.get("RepoTags")}
 
 
+# 1.35.1: 10 s result cache — the Health page polls this and each
+# collect fans out to ~30 Docker API calls; overlapping polls under
+# load stacked up behind the single backend worker.
+_COLLECT_CACHE: dict = {}
+_COLLECT_LOCK = threading.Lock()
+_COLLECT_TTL = 10.0
+# Single-flight: concurrent cache misses queue on this lock and
+# re-check the cache instead of each fanning out ~30 Docker calls.
+_COLLECT_FLIGHT_LOCK = threading.Lock()
+_DOCKER_WORKERS = 32
+
+
 def collect_docker_containers(sock_path: str | None = None) -> dict:
     """List + inspect + one-shot stats for the MosNIC containers only.
 
@@ -266,7 +305,7 @@ def collect_docker_containers(sock_path: str | None = None) -> dict:
     the Health page's Docker table sat on its spinner (and, under the
     UI's 15 s poll, requests queued behind each other until a poll
     hung for 90 s+). The per-container fetches now run in parallel
-    (ThreadPoolExecutor, 12 workers), so the whole endpoint costs
+    (ThreadPoolExecutor, up to 32 workers), so the whole endpoint costs
     ~2 s — the single slowest call — and a slow container can only
     delay its own row (docker_get's 3 s timeout still bounds it).
 
@@ -275,6 +314,20 @@ def collect_docker_containers(sock_path: str | None = None) -> dict:
     socket — the endpoint must stay a 200 with an honest empty state.
     """
     path = sock_path or DOCKER_SOCK
+    with _COLLECT_LOCK:
+        hit = _COLLECT_CACHE.get(path)
+        if hit is not None and time.monotonic() - hit[0] < _COLLECT_TTL:
+            return copy.deepcopy(hit[1])
+    with _COLLECT_FLIGHT_LOCK:
+        # Another thread may have filled the cache while we waited.
+        with _COLLECT_LOCK:
+            hit = _COLLECT_CACHE.get(path)
+            if hit is not None and time.monotonic() - hit[0] < _COLLECT_TTL:
+                return copy.deepcopy(hit[1])
+        return _collect_uncached(path)
+
+
+def _collect_uncached(path: str) -> dict:
     present = os.path.exists(path)
     if not present:
         return {"available": False, "socket_present": False, "containers": [],
@@ -289,7 +342,11 @@ def collect_docker_containers(sock_path: str | None = None) -> dict:
                 "error": "Docker API returned an unexpected response"}
     mosnic_rows = [row for row in listed
                    if any(is_mosnic_container(n) for n in row.get("Names") or [])]
-    with ThreadPoolExecutor(max_workers=12) as pool:
+    with ThreadPoolExecutor(max_workers=min(_DOCKER_WORKERS, max(1, len(mosnic_rows)))) as pool:
         rows = list(pool.map(lambda r: _fetch_one(path, r), mosnic_rows))
     rows.sort(key=lambda r: r["name"])
-    return {"available": True, "socket_present": True, "containers": rows, "error": None}
+    result = {"available": True, "socket_present": True,
+              "containers": rows, "error": None}
+    with _COLLECT_LOCK:
+        _COLLECT_CACHE[path] = (time.monotonic(), result)
+    return copy.deepcopy(result)

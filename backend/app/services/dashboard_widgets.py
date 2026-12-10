@@ -11,18 +11,18 @@ cannot enable the widget. Two special cases (brief §4.1/§4.3):
 - `engine-status`: permission is per engine, not per widget — the
   registry entry carries `engine_permissions` and the widget can be
   enabled when the caller holds at least one of them.
-- `master-scan-progress`: permission `masterscan.view` is catalogued
-  but ungranted (Master Scan has not landed — see permissions.py,
-  1.30.0 audit G11), so the widget is `available: False` and is never
-  permission-gated at save time — it renders "not available yet",
-  never a 400 for every user.
+- `master-scan-progress`: Master Scan landed in 1.30.11 and
+  `masterscan.view` is granted, so (1.30.20) the widget is available
+  like any other and IS permission-gated at save time; with the
+  engine off its data endpoint 403s and the card renders its
+  off-state.
 
 This module is pure (no DB imports at module level) so the validator
 and the tests can use it without a session. `validate_layout` needs
 the caller's permission keys; pass them in — it never reads the DB.
 
 Empty by default (1.15.0, brief §2.6): every registry entry is
-`"default": "off"` and `default_layout()` hides all 38 — a user with
+`"default": "off"` and `default_layout()` hides all 54 — a user with
 no saved layout starts with an empty dashboard and adds only the
 widgets they want. A saved layout (or an explicit full-visible save)
 is untouched; reset returns to this empty default.
@@ -66,7 +66,7 @@ def _sz(*names: str) -> list[list[int]]:
 # --- Display modes + text sizes (1.24.0, dashboard-ux-brief.md §3/§4;
 # 1.26.0: numeric sizes) ------------------------------------------------
 # A widget's display modes are declared in the registry (see WIDGETS
-# below): chart widgets + posture offer all three; everything else is
+# below): chartable widgets offer all three; everything else is
 # stats-only. Text size is a point size in px, one of 10/12/14/16/18/20
 # (steps of 2, agreed with the user 2026-12-03 — the 1.24.0 S/M/L steps
 # felt flat); 14 is the default, exactly today's sizes. Layouts saved
@@ -99,32 +99,43 @@ def normalise_text_size(value):
 # nav order of the brief's §2.2 — it is also the order the tab strip
 # renders, and the order GET /dashboard/tabs returns.
 # 1.30.1 D2: one "Deep Discovery" tab, last — a GROUP tab, not an
-# engine tab. It holds exactly the three 1.30.0 summary widgets
-# (config-drift-summary, syslog-ingest, flow-summary, scoped to it
-# below); it has no engine-summary widget and no /dashboard/engine/
-# summary (see api/v1/dashboard.py). Its permission is dashboard.view
-# (tab_permission special case); GET /dashboard/tabs shows it when the
-# caller holds at least one of the three widgets' permissions and at
-# least one of the three engines is on.
+# engine tab. It holds the scoped summary widgets below (the three
+# 1.30.0 widgets plus, since 1.30.20, neighbours/firewall/sweep/wmi/
+# zeroconf/banner/correlation — ten in all); it has no engine-summary
+# widget and no /dashboard/engine/ summary (see api/v1/dashboard.py).
+# Its permission is dashboard.view (tab_permission special case);
+# GET /dashboard/tabs shows it when the caller holds at least one of
+# the ten widgets' permissions and at least one of the ten engines
+# is on.
 TAB_ORDER = [
     "nmap", "masscan", "zmap", "amass", "subfinder", "massdns",
     "harvester", "whatweb", "nikto", "gobuster", "ffuf", "snmp", "prowler",
-    "deep-discovery",
+    "netexec", "bloodhound", "traceroute", "deep-discovery",
 ]
 TAB_LABELS = {
     "nmap": "Nmap", "masscan": "Masscan", "zmap": "ZMap", "amass": "Amass",
     "subfinder": "subfinder", "massdns": "massdns", "harvester": "theHarvester",
     "whatweb": "WhatWeb", "nikto": "Nikto", "gobuster": "Gobuster",
-    "ffuf": "ffuf", "snmp": "SNMP", "prowler": "Prowler",
+    "ffuf": "ffuf", "snmp": "SNMP", "prowler": "Prowler", "netexec": "NetExec",
+    "bloodhound": "BloodHound CE", "traceroute": "Traceroute",
     "deep-discovery": "Deep Discovery",
 }
-# The Deep Discovery tab's three widgets (1.30.1 D2): the engines
-# behind them, and the permissions that gate them. GET /dashboard/tabs
-# shows the tab when any engine here is on and the caller holds any
-# of these permissions.
-DEEP_DISCOVERY_ENGINES = ("config_drift", "syslog_ingest", "flow")
-DEEP_DISCOVERY_PERMISSIONS = ("config_drift.view", "syslog_ingest.view", "flow.view")
-DEEP_DISCOVERY_WIDGETS = ("config-drift-summary", "syslog-ingest", "flow-summary")
+# The Deep Discovery tab's ten scoped widgets (1.30.1 D2, expanded
+# 1.30.20): the engines behind them, and the permissions that gate
+# them, in matching order. GET /dashboard/tabs shows the tab when any
+# engine here is on and the caller holds any of these permissions.
+DEEP_DISCOVERY_ENGINES = (
+    "config_drift", "syslog_ingest", "flow", "neighbours", "firewall",
+    "sweep", "wmi", "zeroconf", "banner", "correlation")
+DEEP_DISCOVERY_PERMISSIONS = (
+    "config_drift.view", "syslog_ingest.view", "flow.view",
+    "neighbours.view", "firewall.view", "sweep.view", "wmi.view",
+    "zeroconf.view", "banner.view", "correlation.view")
+DEEP_DISCOVERY_WIDGETS = (
+    "config-drift-summary", "syslog-ingest", "flow-summary",
+    "neighbours-summary", "firewall-summary", "sweep-summary",
+    "wmi-summary", "zeroconf-summary", "banner-summary",
+    "correlation-summary")
 
 
 def tab_permission(slug: str) -> str:
@@ -144,15 +155,18 @@ def widget_scope(widget: dict) -> str:
     return widget.get("scope", "all")
 
 
-# --- Registry (§3): 22 built-in widgets + 13 engine-summary widgets ------
-# (1.17.7), all "default": "off" (§2.6, 1.15.0). A fresh user starts
-# with an EMPTY dashboard — every widget hidden until they add it.
-# The default is computed from this registry at runtime
-# (default_layout), never a literal list, so a 39th widget stays
-# hidden for no-row users too. `scope` (see widget_scope) says which
-# tab a widget belongs to: the seven KPIs are Global-only, the other
-# fourteen shared widgets belong everywhere, and each engine-summary
-# widget belongs to its own tab (and Global).
+# --- Registry (§3): built-in widgets + one engine-summary per tab ------
+# (1.17.7; 55 in all since 1.35.0), all "default": "off" (§2.6,
+# 1.15.0). A fresh user starts with an EMPTY dashboard — every widget
+# hidden until they add it. The default is computed from this
+# registry at runtime (default_layout), never a literal list, so a
+# newly added widget stays hidden for no-row users too. `scope` (see
+# widget_scope) says which tab a widget belongs to: the seven KPIs
+# are Global-only, the ten Deep Discovery widgets belong to that tab
+# (and Global), each engine-summary widget belongs to its own tab
+# (and Global), and the rest belong everywhere. Chartable widgets
+# (1.30.20) also carry `chart_types` / `default_chart_type` — only
+# the forms their data can honestly draw.
 WIDGETS = [
     {"key": "kpi-total-devices", "title": "Total Devices", "permission": "dashboard.view",
      "kind": "current-state", "default": "off", "sizes": _sz("Compact", "Wide"), "default_size": [1, 1],
@@ -178,34 +192,41 @@ WIDGETS = [
     {"key": "posture", "title": "Security posture", "permission": "dashboard.view",
      "kind": "current-state", "default": "off",
      "sizes": _sz("Large", "Grand", "Tower", "Banner"), "default_size": [3, 2],
-     "modes": ["stats", "graphical", "both"], "default_display": "both"},
+     "modes": ["stats", "graphical", "both"], "default_display": "both",
+     "chart_types": ["trend", "line", "bar"], "default_chart_type": "trend"},
     {"key": "vuln-summary", "title": "Vulnerabilities (summary + by source)",
      "permission": "findings.view", "kind": "range-aware", "default": "off",
      "sizes": _sz("Large", "Grand", "Tower", "Banner"), "default_size": [3, 2]},
     {"key": "chart-hosts-discovered", "title": "Hosts discovered", "permission": "dashboard.view",
      "kind": "range-aware", "default": "off",
      "sizes": _sz("Wide", "Extra wide", "Grand", "Full width"), "default_size": [3, 2],
-     "modes": ["stats", "graphical", "both"], "default_display": "graphical"},
+     "modes": ["stats", "graphical", "both"], "default_display": "graphical",
+     "chart_types": ["trend", "line", "bar"], "default_chart_type": "trend"},
     {"key": "chart-top-ports", "title": "Top open ports", "permission": "dashboard.view",
      "kind": "current-state", "default": "off",
      "sizes": _sz("Wide", "Extra wide", "Grand", "Full width"), "default_size": [3, 2],
-     "modes": ["stats", "graphical", "both"], "default_display": "graphical"},
+     "modes": ["stats", "graphical", "both"], "default_display": "graphical",
+     "chart_types": ["bar", "pie"], "default_chart_type": "bar"},
     {"key": "chart-os", "title": "OS distribution", "permission": "dashboard.view",
      "kind": "current-state", "default": "off",
      "sizes": _sz("Wide", "Extra wide", "Grand", "Full width"), "default_size": [3, 2],
-     "modes": ["stats", "graphical", "both"], "default_display": "graphical"},
+     "modes": ["stats", "graphical", "both"], "default_display": "graphical",
+     "chart_types": ["pie", "bar"], "default_chart_type": "pie"},
     {"key": "chart-scan-outcomes", "title": "Scan outcomes", "permission": "dashboard.view",
      "kind": "range-aware", "default": "off",
      "sizes": _sz("Wide", "Extra wide", "Grand", "Full width"), "default_size": [3, 2],
-     "modes": ["stats", "graphical", "both"], "default_display": "graphical"},
+     "modes": ["stats", "graphical", "both"], "default_display": "graphical",
+     "chart_types": ["pie", "bar"], "default_chart_type": "pie"},
     {"key": "chart-severity-donut", "title": "Findings by severity", "permission": "findings.view",
      "kind": "range-aware", "default": "off",
      "sizes": _sz("Wide", "Extra wide", "Grand", "Full width"), "default_size": [3, 2],
-     "modes": ["stats", "graphical", "both"], "default_display": "graphical"},
+     "modes": ["stats", "graphical", "both"], "default_display": "graphical",
+     "chart_types": ["pie", "bar"], "default_chart_type": "pie"},
     {"key": "chart-top-services", "title": "Top services", "permission": "dashboard.view",
      "kind": "current-state", "default": "off",
      "sizes": _sz("Wide", "Extra wide", "Grand", "Full width"), "default_size": [3, 2],
-     "modes": ["stats", "graphical", "both"], "default_display": "graphical"},
+     "modes": ["stats", "graphical", "both"], "default_display": "graphical",
+     "chart_types": ["bar", "pie"], "default_chart_type": "bar"},
     {"key": "activity-feed", "title": "Recent activity", "permission": "dashboard.view",
      "kind": "range-aware", "default": "off",
      "sizes": _sz("Tall", "Large", "Grand", "Tower", "Banner"), "default_size": [3, 3]},
@@ -219,10 +240,22 @@ WIDGETS = [
     {"key": "netbox-lookup", "title": "NetBox lookup", "permission": "inventory.view",
      "kind": "tool", "default": "off",
      "sizes": _sz("Wide", "Grand", "Full width"), "default_size": [3, 2]},
+    # 1.35.0 NetBox write-back status (off by default like the feature).
+    {"key": "netbox-writeback", "title": "NetBox write-back", "permission": "netbox.view",
+     "kind": "current-state", "default": "off",
+     "sizes": _sz("Large", "Grand", "Tower"), "default_size": [3, 2]},
+    # RADIUS server (1.37.0): off by default like the service.
+    {"key": "radius-server", "title": "RADIUS server", "permission": "radius_server.view",
+     "kind": "current-state", "default": "off",
+     "sizes": _sz("Large", "Grand", "Tower"), "default_size": [3, 2]},
+    # TACACS+ server (1.38.0): off by default like the service.
+    {"key": "tacacs-server", "title": "TACACS+ server", "permission": "tacacs.view",
+     "kind": "current-state", "default": "off",
+     "sizes": _sz("Large", "Grand", "Tower"), "default_size": [3, 2]},
     {"key": "master-scan-progress", "title": "Master Scan progress",
      "permission": "masterscan.view", "kind": "range-aware", "default": "off",
      "sizes": _sz("Large", "Grand", "Tower"), "default_size": [3, 2],
-     "available": False, "feature": "master_scan"},
+     "feature": "master_scan"},
     {"key": "upcoming-scans", "title": "Upcoming scheduled scans", "permission": "schedules.manage",
      "kind": "current-state", "default": "off",
      "sizes": _sz("Wide", "Large", "Grand"), "default_size": [3, 2]},
@@ -233,7 +266,9 @@ WIDGETS = [
     # which come from the findings endpoint.
     {"key": "patch-status", "title": "Patch status", "permission": "patch.view",
      "kind": "current-state", "default": "off",
-     "sizes": _sz("Large", "Grand", "Tower"), "default_size": [3, 2]},
+     "sizes": _sz("Large", "Grand", "Tower"), "default_size": [3, 2],
+     "modes": ["stats", "graphical", "both"], "default_display": "stats",
+     "chart_types": ["pie", "bar"], "default_chart_type": "pie"},
     # 1.30.0 audit G10 (widgets only — NO tab changes): the three
     # engines the audit found with no dashboard presence. The data
     # comes from the engines' own endpoints — GET
@@ -246,41 +281,92 @@ WIDGETS = [
     {"key": "config-drift-summary", "title": "Config drift", "permission": "config_drift.view",
      "kind": "current-state", "default": "off",
      "sizes": _sz("Large", "Grand", "Tower"), "default_size": [3, 2],
-     "scope": "deep-discovery"},
+     "scope": "deep-discovery",
+     "modes": ["stats", "graphical", "both"], "default_display": "stats",
+     "chart_types": ["pie", "bar"], "default_chart_type": "pie"},
     {"key": "syslog-ingest", "title": "Syslog ingest", "permission": "syslog_ingest.view",
      "kind": "current-state", "default": "off",
      "sizes": _sz("Large", "Grand", "Tower"), "default_size": [3, 2],
-     "scope": "deep-discovery"},
+     "scope": "deep-discovery",
+     "modes": ["stats", "graphical", "both"], "default_display": "stats",
+     "chart_types": ["trend", "line", "bar"], "default_chart_type": "trend"},
     {"key": "flow-summary", "title": "Flow", "permission": "flow.view",
      "kind": "current-state", "default": "off",
      "sizes": _sz("Large", "Grand", "Tower"), "default_size": [3, 2],
+     "scope": "deep-discovery",
+     "modes": ["stats", "graphical", "both"], "default_display": "stats",
+     "chart_types": ["trend", "line", "bar"], "default_chart_type": "trend"},
+    # 1.30.20 dashboard widgets: the seven remaining Deep Discovery
+    # methods, scoped to the Deep Discovery tab like the three above
+    # (data from each engine's own runs/conflicts endpoints), plus
+    # threat feeds and the network map, scoped "all". All reuse an
+    # existing .view permission — no new RBAC keys. Stats-only: a
+    # latest-run summary has no chartable series.
+    {"key": "neighbours-summary", "title": "Neighbours", "permission": "neighbours.view",
+     "kind": "current-state", "default": "off",
+     "sizes": _sz("Large", "Grand", "Tower"), "default_size": [3, 2],
      "scope": "deep-discovery"},
+    {"key": "firewall-summary", "title": "Firewall", "permission": "firewall.view",
+     "kind": "current-state", "default": "off",
+     "sizes": _sz("Large", "Grand", "Tower"), "default_size": [3, 2],
+     "scope": "deep-discovery"},
+    {"key": "sweep-summary", "title": "LAN sweep", "permission": "sweep.view",
+     "kind": "current-state", "default": "off",
+     "sizes": _sz("Large", "Grand", "Tower"), "default_size": [3, 2],
+     "scope": "deep-discovery"},
+    {"key": "wmi-summary", "title": "WMI", "permission": "wmi.view",
+     "kind": "current-state", "default": "off",
+     "sizes": _sz("Large", "Grand", "Tower"), "default_size": [3, 2],
+     "scope": "deep-discovery"},
+    {"key": "zeroconf-summary", "title": "mDNS / SSDP", "permission": "zeroconf.view",
+     "kind": "current-state", "default": "off",
+     "sizes": _sz("Large", "Grand", "Tower"), "default_size": [3, 2],
+     "scope": "deep-discovery"},
+    {"key": "banner-summary", "title": "Banner", "permission": "banner.view",
+     "kind": "current-state", "default": "off",
+     "sizes": _sz("Large", "Grand", "Tower"), "default_size": [3, 2],
+     "scope": "deep-discovery"},
+    {"key": "correlation-summary", "title": "Correlation", "permission": "correlation.view",
+     "kind": "current-state", "default": "off",
+     "sizes": _sz("Large", "Grand", "Tower"), "default_size": [3, 2],
+     "scope": "deep-discovery"},
+    {"key": "ioc-summary", "title": "Threat feeds", "permission": "findings.view",
+     "kind": "current-state", "default": "off",
+     "sizes": _sz("Large", "Grand", "Tower"), "default_size": [3, 2],
+     "scope": "all"},
+    {"key": "topology-summary", "title": "Network map", "permission": "inventory.view",
+     "kind": "current-state", "default": "off",
+     "sizes": _sz("Large", "Grand", "Tower"), "default_size": [3, 2],
+     "scope": "all"},
     # 1.30.5 NetFlow traffic analysis (netflow-brief.md §5.3): four
     # widgets ADDITIONAL to flow-summary, gated by traffic.view.
     # They use the standard chart components (GenericBarChart /
-    # GenericLineChart) so the later dashboard-widgets build's
-    # per-widget chart-type picker can adopt them — no chart picker
-    # is built here. Scope is the default ("all"): they are NOT
-    # deep-discovery-scoped, so the Deep Discovery tab keeps
-    # exactly its three 1.30.0 widgets (DEEP_DISCOVERY_WIDGETS).
+    # GenericLineChart); 1.30.20's per-widget chart-type picker
+    # adopts them (bar/pie for the ranked lists, trend/line/bar for
+    # over-time, preserving the line default). Scope is the default
+    # ("all"): they are NOT deep-discovery-scoped.
     # Data comes from GET /traffic/overview, like flow-summary
     # reads GET /flow/status.
     {"key": "traffic-top-talkers", "title": "Top talkers (traffic)", "permission": "traffic.view",
      "kind": "range-aware", "default": "off",
      "sizes": _sz("Large", "Grand", "Tower"), "default_size": [3, 2],
-     "modes": ["stats", "graphical", "both"], "default_display": "both"},
+     "modes": ["stats", "graphical", "both"], "default_display": "both",
+     "chart_types": ["bar", "pie"], "default_chart_type": "bar"},
     {"key": "traffic-top-apps", "title": "Top applications (traffic)", "permission": "traffic.view",
      "kind": "range-aware", "default": "off",
      "sizes": _sz("Large", "Grand", "Tower"), "default_size": [3, 2],
-     "modes": ["stats", "graphical", "both"], "default_display": "both"},
+     "modes": ["stats", "graphical", "both"], "default_display": "both",
+     "chart_types": ["bar", "pie"], "default_chart_type": "bar"},
     {"key": "traffic-over-time", "title": "Traffic over time", "permission": "traffic.view",
      "kind": "range-aware", "default": "off",
      "sizes": _sz("Wide", "Extra wide", "Grand", "Full width"), "default_size": [3, 2],
-     "modes": ["stats", "graphical", "both"], "default_display": "graphical"},
+     "modes": ["stats", "graphical", "both"], "default_display": "graphical",
+     "chart_types": ["trend", "line", "bar"], "default_chart_type": "line"},
     {"key": "traffic-top-domains", "title": "Top domains (traffic)", "permission": "traffic.view",
      "kind": "range-aware", "default": "off",
      "sizes": _sz("Large", "Grand", "Tower"), "default_size": [3, 2],
-     "modes": ["stats", "graphical", "both"], "default_display": "both"},
+     "modes": ["stats", "graphical", "both"], "default_display": "both",
+     "chart_types": ["bar", "pie"], "default_chart_type": "bar"},
 ]
 
 # --- Engine summary widgets (1.17.7, multi-dashboard-tabs-brief.md §3) --
@@ -289,8 +375,8 @@ WIDGETS = [
 # addable on Global). Appended after the literal above so the registry
 # stays readable; WIDGET_BY_KEY below covers them like any other.
 # 1.30.1 D2: the Deep Discovery group tab gets NO engine-summary
-# widget — its tab holds the three scoped widgets above instead, so
-# the loop skips it and the registry stays at 38.
+# widget — its tab holds the ten scoped widgets above instead, so
+# the loop skips it (55 widgets in all since 1.35.0).
 for _slug in TAB_ORDER:
     if _slug == "deep-discovery":
         continue
@@ -322,21 +408,49 @@ def widget_default_display(widget: dict) -> str:
     return default if default in widget_modes(widget) else "stats"
 
 
+CHART_TYPES = ("pie", "bar", "line", "trend")
+
+
+def widget_chart_types(widget: dict) -> list[str]:
+    """Chart forms a widget offers (1.30.20): the registry's
+    `chart_types` filtered to the known forms, else [] — a widget
+    with no chartable data offers no choice and the frontend hides
+    the control."""
+    types = widget.get("chart_types") or []
+    out: list[str] = []
+    for t in types:
+        if t in CHART_TYPES and t not in out:
+            out.append(t)
+    return out
+
+
+def widget_default_chart_type(widget: dict) -> str | None:
+    """The chart form a widget renders with when the layout stores
+    none: its declared default when offered, else the first offered
+    form, else None (no chart choice)."""
+    types = widget_chart_types(widget)
+    if not types:
+        return None
+    default = widget.get("default_chart_type")
+    return default if default in types else types[0]
+
+
 def default_layout() -> dict:
     """The empty default (§2.6): every registered widget hidden.
 
     Computed from the registry at runtime, never a literal list — a
-    39th widget stays hidden for no-row users too. `hidden` is sorted
-    so the stored JSON is stable. `display`/`text_size` are absent
-    by design: a missing entry means the widget's default."""
+    newly added widget stays hidden for no-row users too. `hidden`
+    is sorted so the stored JSON is stable. `display`/`text_size`/
+    `chart_type` entries are absent by design: a missing entry means
+    the widget's default."""
     return {"hidden": sorted(WIDGET_BY_KEY), "sizes": {}, "labels": {},
-            "order": [], "display": {}, "text_size": {}}
+            "order": [], "display": {}, "text_size": {}, "chart_type": {}}
 
 
 DEFAULT_LAYOUT = default_layout()
 DEFAULT_RANGE = {"preset": "24h", "from": None, "to": None}
 RANGE_PRESETS = ("24h", "7d", "30d", "custom")
-MAX_HIDDEN = 50
+MAX_HIDDEN = 100  # 55 widgets since 1.35.0 — the empty default hides all
 MAX_LABEL_CHARS = 60
 MAX_RANGE_DAYS = 365
 
@@ -346,9 +460,10 @@ def get_widget(key: str) -> dict | None:
 
 
 def widget_available(widget: dict) -> bool:
-    """False only for a widget whose feature has not landed yet
-    (Master Scan). Every other widget is available; a feature that is
-    deployed but toggled off renders its off-state, not unavailability."""
+    """False only for a widget whose feature has not landed yet (no
+    registry entry is unavailable since Master Scan landed and its
+    widget was enabled in 1.30.20). A feature that is deployed but
+    toggled off renders its off-state, not unavailability."""
     return bool(widget.get("available", True))
 
 
@@ -356,8 +471,10 @@ def widget_permitted(widget: dict, permissions) -> bool:
     """True when the caller may see this widget's data. engine-status
     is per engine (§4.1): any one engine permission is enough for the
     card; rows for engines the caller may not see are omitted by the
-    frontend. A not-yet-deployed widget is never permission-gated
-    (it renders "not available yet" for everyone)."""
+    frontend. A not-yet-deployed widget (none currently) would
+    never be permission-gated — it renders "not available yet" for
+    everyone. Master Scan's widget IS gated now: masterscan.view is
+    granted (1.30.11) and the widget is available (1.30.20)."""
     if not widget_available(widget):
         return True
     perms = set(permissions or [])
@@ -454,7 +571,7 @@ def validate_layout(value, permissions, scope: str | None = None) -> str:
     visible widget requiring a permission the caller lacks → 400
     naming it. Hiding a widget the caller lacks is always allowed
     (it is already invisible to them). Labels ≤ 60 chars; an empty
-    label deletes the override. Max 50 hidden entries.
+    label deletes the override. Max 100 hidden entries.
 
     `scope` (1.17.7) is the tab the layout belongs to: when it is an
     engine slug, a visible widget must belong to that tab — a KPI
@@ -463,11 +580,12 @@ def validate_layout(value, permissions, scope: str | None = None) -> str:
     visible."""
     layout = _as_dict(value, "dashboard_layout")
     unknown = sorted(set(layout) - {"hidden", "sizes", "labels", "order",
-                                    "display", "text_size"})
+                                    "display", "text_size", "chart_type"})
     if unknown:
         raise ValueError(
             f"dashboard_layout has unknown field(s): {', '.join(unknown)} "
-            f"(allowed: hidden, sizes, labels, order, display, text_size)")
+            f"(allowed: hidden, sizes, labels, order, display, text_size, "
+            f"chart_type)")
     hidden = layout.get("hidden", [])
     if not isinstance(hidden, list) or not all(isinstance(h, str) for h in hidden):
         raise ValueError("dashboard_layout.hidden must be a list of widget keys")
@@ -549,10 +667,28 @@ def validate_layout(value, permissions, scope: str | None = None) -> str:
         if size is None or size == DEFAULT_TEXT_SIZE:
             continue
         text_size[key] = size
+    # Chart types (1.30.20): the display field's exact drop rules —
+    # unknown widget, unknown value, a form the widget does not
+    # offer, or the widget's default (implicit, not stored) all drop
+    # silently; only a non-object chart_type is a 400, like display.
+    chart_type_in = layout.get("chart_type", {})
+    if not isinstance(chart_type_in, dict):
+        raise ValueError("dashboard_layout.chart_type must be an object of widget key to chart type")
+    chart_type: dict[str, str] = {}
+    for key, ctype in chart_type_in.items():
+        widget = WIDGET_BY_KEY.get(key)
+        if widget is None:
+            continue
+        if ctype not in CHART_TYPES or ctype not in widget_chart_types(widget):
+            continue
+        if ctype == widget_default_chart_type(widget):
+            continue
+        chart_type[key] = ctype
     order = _normalise_order(layout.get("order"), strict=True)
     return json.dumps({"hidden": sorted(hidden_set), "sizes": sizes,
                        "labels": labels, "order": order,
-                       "display": display, "text_size": text_size},
+                       "display": display, "text_size": text_size,
+                       "chart_type": chart_type},
                       sort_keys=True)
 
 
@@ -585,6 +721,9 @@ def parse_layout(value) -> dict:
                      if k in WIDGET_BY_KEY)
         known.update(k for k in (layout.get("text_size", {}) or {})
                      if k in WIDGET_BY_KEY)
+        if isinstance(layout.get("chart_type"), dict):
+            known.update(k for k in layout["chart_type"]
+                         if k in WIDGET_BY_KEY)
         known.update(k for k in raw_order if k in WIDGET_BY_KEY)
         hidden.extend(k for k in WIDGET_BY_KEY if k not in known)
     sizes = {}
@@ -620,9 +759,22 @@ def parse_layout(value) -> dict:
         if (key in WIDGET_BY_KEY and size is not None
                 and size != DEFAULT_TEXT_SIZE):
             text_size[key] = size
+    # Chart types (1.30.20): same drop rules as the validator.
+    chart_type = {}
+    raw_chart_type = layout.get("chart_type")
+    if isinstance(raw_chart_type, dict):
+        for key, ctype in raw_chart_type.items():
+            widget = WIDGET_BY_KEY.get(key)
+            if widget is None:
+                continue
+            if (ctype in CHART_TYPES
+                    and ctype in widget_chart_types(widget)
+                    and ctype != widget_default_chart_type(widget)):
+                chart_type[key] = ctype
     return {"hidden": hidden, "sizes": sizes, "labels": labels,
             "order": _normalise_order(layout.get("order"), strict=False),
-            "display": display, "text_size": text_size}
+            "display": display, "text_size": text_size,
+            "chart_type": chart_type}
 
 
 # --- Dashboard tabs (1.17.7) ------------------------------------------------

@@ -52,7 +52,7 @@ def test_process_metrics_shape(client, auth_headers):
     body = r.json()
     assert set(body) == {"pid", "uptime_seconds", "version", "memory",
                          "gc", "tracemalloc", "caches"}
-    assert body["version"] == "1.30.10"
+    assert body["version"] == "1.38.0"
     assert body["pid"] > 0
     assert body["uptime_seconds"] >= 0
     mem = body["memory"]

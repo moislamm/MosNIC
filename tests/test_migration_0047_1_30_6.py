@@ -8,7 +8,7 @@ and applies 0047:
 1. `test_migration_0047_backfills_traffic_keys` — every built-in
    role gains traffic.view, superadmin alone gains traffic.manage;
    afterwards every built-in role's DB row equals BASE_ROLES exactly
-   (39/185/198/212), so a future delta backfill cannot recur
+   (42/202/215/229), so a future delta backfill cannot recur
    silently. A custom role is untouched.
 2. `test_migration_0047_upgrade_is_idempotent` — applying upgrade
    twice passes and leaves the rows unchanged.
@@ -69,10 +69,10 @@ def _stub_schema(engine):
             "superadmin": [k for k in BASE_ROLES["superadmin"]["permissions"]
                            if k not in ("traffic.view", "traffic.manage")],
         }
-        assert len(stale["junior"]) == 38
-        assert len(stale["senior"]) == 184
-        assert len(stale["manager"]) == 197
-        assert len(stale["superadmin"]) == 210
+        assert len(stale["junior"]) == 47
+        assert len(stale["senior"]) == 224
+        assert len(stale["manager"]) == 245
+        assert len(stale["superadmin"]) == 261
         assert all("traffic.view" not in p for p in stale.values())
         assert all("traffic.manage" not in p for p in stale.values())
         for i, (name, perms) in enumerate(stale.items()):
@@ -121,10 +121,10 @@ def test_migration_0047_backfills_traffic_keys():
     assert "traffic.manage" not in perms["senior"]
     assert "traffic.manage" not in perms["manager"]
     # Every built-in role's DB row now equals BASE_ROLES exactly.
-    assert len(perms["junior"]) == 39
-    assert len(perms["senior"]) == 185
-    assert len(perms["manager"]) == 198
-    assert len(perms["superadmin"]) == 212
+    assert len(perms["junior"]) == 48
+    assert len(perms["senior"]) == 225
+    assert len(perms["manager"]) == 246
+    assert len(perms["superadmin"]) == 263
     assert sorted(perms["junior"]) == sorted(BASE_ROLES["junior"]["permissions"])
     assert sorted(perms["senior"]) == sorted(BASE_ROLES["senior"]["permissions"])
     assert sorted(perms["manager"]) == sorted(BASE_ROLES["manager"]["permissions"])
@@ -146,12 +146,12 @@ def test_migration_0047_downgrade_strips_only_new_keys():
     _run(engine, mod, "upgrade")
     _run(engine, mod, "downgrade")
     perms = _role_perms(engine)
-    assert len(perms["junior"]) == 38
-    assert len(perms["senior"]) == 184
-    assert len(perms["manager"]) == 197
-    assert len(perms["superadmin"]) == 210
+    assert len(perms["junior"]) == 47
+    assert len(perms["senior"]) == 224
+    assert len(perms["manager"]) == 245
+    assert len(perms["superadmin"]) == 261
     assert all("traffic.view" not in p for p in perms.values())
     assert all("traffic.manage" not in p for p in perms.values())
     assert perms["custom-ops"] == ["scans.view"]
     _run(engine, mod, "upgrade")
-    assert len(_role_perms(engine)["superadmin"]) == 212
+    assert len(_role_perms(engine)["superadmin"]) == 263

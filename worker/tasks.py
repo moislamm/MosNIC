@@ -256,6 +256,7 @@ def run_scheduled_scan(self, schedule_id: str):
                     lldp_discovery=_seed["lldp_discovery"],
                     wmi_discovery=_seed["wmi_discovery"],
                     public_confirmed=bool(getattr(sched, "public_confirmed", False)),
+                    nuclei_full_mode=False, nuclei_full_confirmed=False,
                     created_by=sched.created_by)
         db.add(scan)
         sched.last_run = datetime.utcnow()
@@ -361,6 +362,25 @@ def send_notification(self, event: str, payload: dict):
         db.close()
 
 
+@celery_app.task(name="worker.celery_app.check_netbox_writeback_schedule",
+                 bind=True, max_retries=0)
+def check_netbox_writeback_schedule(self):
+    """Beat every 60s (1.35.9): fire the saved NetBox write-back
+    schedule once when due. OFF/dry-run-only by default; the
+    service enforces the auto-apply gates, run lock, catch-up-once
+    missed policy and audit. No retries — a failure waits for the
+    next occurrence."""
+    _ensure_project_root()
+    from backend.app.database import SessionLocal
+    from backend.app.services.netbox_writeback import (
+        check_due_writeback_schedule)
+    db = SessionLocal()
+    try:
+        return check_due_writeback_schedule(db)
+    finally:
+        db.close()
+
+
 @celery_app.task(name="worker.celery_app.check_schedules", bind=True)
 def check_schedules(self):
     """Beat calls this every 60s; the scheduler package contains the same
@@ -369,6 +389,57 @@ def check_schedules(self):
     _ensure_project_root()
     from scheduler.scheduler import check_due_schedules
     return check_due_schedules()
+
+
+# --- 1.30.11 Master Scan (brief §1.2) -------------------------------------
+# Orchestrator + beat poller. The orchestrator does NO engine work:
+# it drives the first poller pass (which creates + enqueues the first
+# stage through the service) and returns. The poller is the state
+# machine and the authority — if the orchestrator dies, the next
+# beat tick re-drives the run. Both are idempotent.
+
+@celery_app.task(name="worker.celery_app.run_master_scan", bind=True, max_retries=0)
+def run_master_scan(self, master_run_id: str):
+    """Start one master scan: one poller pass over the run (creates
+    + enqueues the first stage via the service) and return. Never
+    blocks waiting for a stage."""
+    _ensure_project_root()
+    import uuid as _uuid_mod
+    from backend.app.database import SessionLocal
+    from backend.app.models import MasterRun
+    from backend.app.services.master_scan import poll_master_run
+    db = SessionLocal()
+    try:
+        try:
+            rid = _uuid_mod.UUID(str(master_run_id))
+        except (ValueError, TypeError, AttributeError):
+            logger.warning("run_master_scan: invalid master run id %r", master_run_id)
+            return {"status": "not_found"}
+        run = db.query(MasterRun).filter(MasterRun.id == rid).first()
+        if run is None:
+            return {"status": "not_found"}
+        if run.status in ("completed", "failed", "cancelled"):
+            return {"status": run.status, "run_id": str(run.id)}
+        return poll_master_run(db, run)
+    finally:
+        db.close()
+
+
+@celery_app.task(name="worker.celery_app.check_master_scans", bind=True, max_retries=0)
+def check_master_scans(self):
+    """Beat calls this every 60s (1.30.11, brief §1.2): the master-scan
+    state machine. For each pending/running master run it reconciles
+    the current stage(s) (terminal run row -> copy counts, fire the
+    next rule/stage, or finish the run; gone Celery task -> stage
+    failed; nothing to do -> left alone). Idempotent per pass."""
+    _ensure_project_root()
+    from backend.app.database import SessionLocal
+    from backend.app.services.master_scan import poll_master_runs
+    db = SessionLocal()
+    try:
+        return poll_master_runs(db)
+    finally:
+        db.close()
 
 
 @celery_app.task(name="worker.celery_app.poll_discovery", bind=True)
@@ -902,6 +973,25 @@ def refresh_vuln_data(self, *, trigger: str = "nightly",
         db.close()
 
 
+@celery_app.task(name="worker.celery_app.refresh_geo_data",
+                 bind=True, max_retries=0)
+def refresh_geo_data(self, *, trigger: str = "monthly",
+                     username: str | None = None):
+    """Monthly (Beat, 5th 04:00), manual (Updates page) or
+    auto-download-if-missing (backend startup) DB-IP Lite location
+    data refresh (1.30.14). Keyless HTTPS; the service downloads and
+    validates all three editions before renaming any into place, so
+    a failure keeps the previous edition. Never raises — the outcome
+    dict and the geo status file carry the result."""
+    _ensure_project_root()
+    from backend.app.services.geo import download_geo_databases
+    try:
+        return download_geo_databases(trigger=trigger)
+    except Exception as e:  # pragma: no cover — belt and braces
+        logger.exception("Geo data refresh failed: %s", e)
+        return {"status": "failed", "error": str(e)[:500]}
+
+
 @celery_app.task(name="worker.celery_app.collect_config_drift",
                  bind=True, max_retries=0)
 def collect_config_drift(self, *, run_id: str | None = None,
@@ -1010,6 +1100,14 @@ _ENGINE_RUNNER_FN = {
     "prowler": ("scanner.prowler_runner", "run_prowler_run"),
     "massdns": ("scanner.massdns_runner", "run_massdns_run"),
     "subfinder": ("scanner.subfinder_runner", "run_subfinder_run"),
+    # 1.32.0 NetExec: NOT run via run_engine_run (its runner
+    # contract is run_netexec(run_id, target, options, credential)
+    # — see the run_netexec task below). Listed so engine->runner
+    # inventories stay complete.
+    "netexec": ("scanner.netexec_runner", "run_netexec"),
+    # 1.33.0 BloodHound: own task below (credential transient).
+    "bloodhound": ("scanner.bloodhound_runner", "run_bloodhound"),
+    "traceroute": ("scanner.traceroute_runner", "run_traceroute_run"),
 }
 
 _ENGINE_SCAN_RUNNER_FN = {
@@ -1242,6 +1340,102 @@ def run_massdns(self, run_id: str, secrets: dict | None = None):
 @celery_app.task(name="worker.celery_app.run_subfinder", bind=True, max_retries=0)
 def run_subfinder(self, run_id: str, secrets: dict | None = None):
     return run_engine_run("subfinder", run_id, secrets=secrets)
+
+
+@celery_app.task(name="worker.celery_app.run_traceroute", bind=True, max_retries=0)
+def run_traceroute(self, run_id: str, secrets: dict | None = None):
+    return run_engine_run("traceroute", run_id, secrets=secrets)
+
+
+@celery_app.task(name="worker.celery_app.run_netexec", bind=True, max_retries=0)
+def run_netexec(self, run_id: str, secrets: dict | None = None):
+    """NetExec run (1.32.0): adapts the generic factory enqueue
+    (run_id + transient secrets) to the scanner contract
+    run_netexec(run_id, target, options, credential). The
+    credential travels only as this task arg — it is never read
+    from, or written to, the run row, and never logged."""
+    _ensure_project_root()
+    import uuid as _uuid
+    from backend.app.database import SessionLocal
+    from backend.app.models import engine_run_model
+    credential = dict((secrets or {}).get("netexec_credential") or {})
+    db = SessionLocal()
+    try:
+        model = engine_run_model("netexec")
+        run = db.query(model).filter(
+            model.id == _uuid.UUID(str(run_id))).first()
+        if run is None:
+            raise RuntimeError(f"netexec run {run_id} not found")
+        target = run.target
+        options = dict(run.options or {})
+        # Runner contract: spray_passwords travels transiently in
+        # options (policy re-validation requires it for P6); the
+        # credential dict is {username, password, domain, local_auth}.
+        _spray = credential.pop("spray_passwords", None)
+        if _spray:
+            options["spray_passwords"] = list(_spray)
+    finally:
+        db.close()
+    from scanner.netexec_runner import run_netexec as _run_netexec
+    try:
+        result = _run_netexec(run_id, target, options, credential)
+    except Exception as e:
+        logger.exception("netexec run %s failed: %s", run_id, e)
+        _notify_engine_run("netexec", run_id, status="failed", error=str(e))
+        raise
+    if isinstance(result, dict) and result.get("cancelled"):
+        return result
+    if isinstance(result, dict) and result.get("status") in ("failed", "FAILED"):
+        _notify_engine_run("netexec", run_id, status="failed",
+                           error=result.get("error") or "netexec run failed")
+        raise RuntimeError(result.get("error") or "netexec run failed")
+    _notify_engine_run("netexec", run_id, status="completed",
+                       result=result or {})
+    return result or {}
+
+
+@celery_app.task(name="worker.celery_app.run_bloodhound", bind=True,
+                 max_retries=0)
+def run_bloodhound(self, run_id: str, secrets: dict | None = None):
+    """BloodHound collect (1.33.0): adapts the factory enqueue to
+    scanner.bloodhound_runner.run_bloodhound. The domain password
+    travels only as this transient task arg — never stored on the
+    run row, never logged."""
+    _ensure_project_root()
+    import uuid as _uuid
+    from backend.app.database import SessionLocal
+    from backend.app.models import engine_run_model
+    credential = dict((secrets or {}).get("bloodhound_credential") or {})
+    db = SessionLocal()
+    try:
+        model = engine_run_model("bloodhound")
+        run = db.query(model).filter(
+            model.id == _uuid.UUID(str(run_id))).first()
+        if run is None:
+            raise RuntimeError(f"bloodhound run {run_id} not found")
+        target = run.target
+        options = dict(run.options or {})
+    finally:
+        db.close()
+    from scanner.bloodhound_runner import run_bloodhound as _run
+    try:
+        result = _run(run_id, target, options, credential)
+    except Exception as e:
+        logger.exception("bloodhound run %s failed: %s", run_id, e)
+        _notify_engine_run("bloodhound", run_id, status="failed",
+                           error=str(e))
+        raise
+    if isinstance(result, dict) and result.get("cancelled"):
+        return result
+    if isinstance(result, dict) and result.get("status") in (
+            "failed", "FAILED"):
+        _notify_engine_run(
+            "bloodhound", run_id, status="failed",
+            error=result.get("error") or "bloodhound run failed")
+        raise RuntimeError(result.get("error") or "bloodhound run failed")
+    _notify_engine_run("bloodhound", run_id, status="completed",
+                       result=result or {})
+    return result or {}
 
 
 @celery_app.task(name="worker.celery_app.test_engine_credential",

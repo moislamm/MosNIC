@@ -2,7 +2,7 @@ import type { ReactElement } from 'react'
 import { Link } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 import { permissionLabel } from '../api/permissions'
-import { Card, Skeleton } from './ui'
+import { Button, Card, Skeleton } from './ui'
 
 /**
  * Shared permission-gating UI.
@@ -62,7 +62,18 @@ export function RequirePermission({
   what?: string
   children: ReactElement
 }) {
-  const { hasPermission, meLoaded } = useAuth()
+  const { hasPermission, meLoaded, meError, refreshMe } = useAuth()
+  if (!meLoaded && meError) {
+    return (
+      <Card className="max-w-xl p-6">
+        <h1 className="text-xl font-bold tracking-tight">Couldn&apos;t load your permissions</h1>
+        <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+          The backend may be restarting. This is not an access decision — retry in a moment.
+        </p>
+        <Button className="mt-4" onClick={() => void refreshMe()}>Retry</Button>
+      </Card>
+    )
+  }
   if (!meLoaded) {
     return (
       <div>

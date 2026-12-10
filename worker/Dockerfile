@@ -13,6 +13,6 @@ COPY scheduler ./scheduler
 # verification 2026-11-28 — no Dockerfile copied it).
 COPY VERSION ./VERSION
 RUN useradd -m -u 10001 mosnic && chown -R mosnic:mosnic /app \
-    && mkdir -p /app/reports/scans /app/backups && chown -R mosnic:mosnic /app/reports /app/backups
+    && mkdir -p /app/reports/scans /app/backups /app/data/geo && chown -R mosnic:mosnic /app/reports /app/backups /app/data/geo
 USER mosnic
 CMD ["celery", "-A", "worker.celery_app", "worker", "--loglevel=info"]

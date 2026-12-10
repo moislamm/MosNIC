@@ -37,6 +37,7 @@ import { useAuth } from '../context/AuthContext'
 import { PermissionNote } from '../components/Access'
 import TotpSection from '../components/TotpSection'
 import AppearancePicker from '../components/AppearancePicker'
+import NetBoxObjectTypes, { effectiveObjectTypes, parseObjectTypes } from '../components/NetBoxObjectTypes'
 import { useCollapseAll } from '../components/useCollapseAll'
 
 /**
@@ -98,9 +99,9 @@ type SettingsSectionId =
   | 'engine-ffuf' | 'engine-snmp' | 'engine-zmap'
   | 'engine-prowler' | 'engine-massdns' | 'engine-subfinder' | 'engine-credentials'
   | 'engine-neighbours' | 'engine-wmi' | 'engine-sweep' | 'engine-zeroconf'
-  | 'engine-banner' | 'traffic' | 'engine-firewall' | 'engine-ssh'
+  | 'engine-banner' | 'traffic' | 'engine-firewall' | 'engine-ssh' | 'engine-netexec' | 'engine-bloodhound' | 'engine-traceroute'
   | 'discovery-correlation' | 'discovery-polling' | 'appearance'
-  | 'radius' | 'email' | 'notifications' | 'netbox' | 'totp' | 'purge'
+  | 'authentication' | 'email' | 'notifications' | 'netbox' | 'purge'
   | 'arp-sources' | 'syslog' | 'syslog-ingest' | 'threat-intel' | 'updates'
   | 'config-drift'
 
@@ -202,6 +203,7 @@ const ENGINE_SETTING_DEFAULTS: Record<string, string> = {
   correlation_run_on_ingest: 'true',
   firewall_enabled: 'false',
   firewall_vendor: 'opnsense',
+  firewall_vendor_by_device: '{}',
   firewall_collection: 'api,snmp,ssh',
   firewall_unused_days: '30',
   firewall_poll_minutes: '60',
@@ -238,6 +240,38 @@ const ENGINE_SETTING_DEFAULTS: Record<string, string> = {
   config_drift_hour: '3',
   config_drift_minute: '30',
   config_drift_retention_days: '90',
+  // 1.32.0 NetExec (brief §2.9): OFF by default. Default tier
+  // check; timeout 0 = no limit; spray limits are safety defaults
+  // (gfail/ufail 3), not caps; wordlist is the named common list.
+  netexec_enabled: 'false',
+  netexec_default_tier: 'check',
+  netexec_default_threads: '',
+  netexec_timeout_seconds: '0',
+  netexec_spray_gfail_limit: '3',
+  netexec_spray_ufail_limit: '3',
+  netexec_wordlist: 'default',
+  // 1.33.0 BloodHound CE (brief §2.9): OFF by default. Default
+  // scope dc_only; schedule off; Neo4j heap 1G; timeout 0 = no
+  // limit; throttle blank = the tool's own default.
+  bloodhound_enabled: 'false',
+  bloodhound_default_scope: 'dc_only',
+  bloodhound_schedule: 'off',
+  bloodhound_neo4j_heap: '512m',
+  bloodhound_timeout_seconds: '0',
+  bloodhound_collect_throttle_ms: '0',
+  // 1.34.0 Traceroute (brief §9.3): OFF by default, public
+  // destinations OFF until switched on. Defaults pre-fill the run
+  // form; Paris mode and reverse DNS on.
+  traceroute_enabled: 'false',
+  traceroute_public_enabled: 'false',
+  traceroute_default_probe_type: 'https',
+  traceroute_default_max_hops: '30',
+  traceroute_default_probes_per_hop: '10',
+  traceroute_default_timeout_seconds: '2',
+  traceroute_default_interval_ms: '50',
+  traceroute_default_packet_size: '64',
+  traceroute_paris_mode: 'true',
+  traceroute_reverse_dns: 'true',
 }
 const ENGINE_SETTING_KEYS = Object.keys(ENGINE_SETTING_DEFAULTS)
 
@@ -290,17 +324,23 @@ const SECTION_KEYS: Record<SettingsSectionId, string[]> = {
   'engine-zeroconf': ['zeroconf_enabled', 'zeroconf_listen_seconds'],
   'engine-banner': ['banner_enabled', 'banner_ssh_ports', 'banner_http_ports'],
   'traffic': ['traffic_enabled', 'flow_ports', 'traffic_5m_retention_days', 'traffic_hourly_retention_days', 'traffic_raw_retention_hours', 'traffic_raw_cap_rows', 'traffic_ioc_matching'],
-  'engine-firewall': ['firewall_enabled', 'firewall_vendor', 'firewall_collection', 'firewall_unused_days', 'firewall_poll_minutes'],
+  'engine-firewall': ['firewall_enabled', 'firewall_vendor', 'firewall_vendor_by_device', 'firewall_collection', 'firewall_unused_days', 'firewall_poll_minutes'],
+  // 1.32.0 NetExec: one section, its own Save (brief §2.9).
+  'engine-netexec': ['netexec_enabled', 'netexec_default_tier', 'netexec_default_threads', 'netexec_timeout_seconds', 'netexec_spray_gfail_limit', 'netexec_spray_ufail_limit', 'netexec_wordlist'],
+  // 1.33.0 BloodHound: one section, its own Save (brief §2.9).
+  'engine-bloodhound': ['bloodhound_enabled', 'bloodhound_default_scope', 'bloodhound_schedule', 'bloodhound_neo4j_heap', 'bloodhound_timeout_seconds', 'bloodhound_collect_throttle_ms'],
+  // 1.34.0 Traceroute: one section, its own Save (brief §9.3).
+  'engine-traceroute': ['traceroute_enabled', 'traceroute_public_enabled', 'traceroute_default_probe_type', 'traceroute_default_max_hops', 'traceroute_default_probes_per_hop', 'traceroute_default_timeout_seconds', 'traceroute_default_interval_ms', 'traceroute_default_packet_size', 'traceroute_paris_mode', 'traceroute_reverse_dns'],
   'discovery-correlation': ['correlation_enabled', 'correlation_auto_resolve_dhcp_churn', 'correlation_disappeared_polls', 'correlation_run_on_ingest'],
   'discovery-polling': ['discovery_poll_enabled', 'discovery_poll_interval_minutes', 'discovery_poll_targets'],
   // 1.27.0 appearance: per-user, saved to /my-settings by the picker
   // itself — no /settings keys, so the section's Save is a no-op save
   // that just confirms the picker's state (see AppearancePicker).
   appearance: [],
-  radius: ['radius_enabled', 'radius_host', 'radius_port', 'radius_secret', 'radius_timeout', 'radius_retries', 'radius_role_map'],
+  authentication: ['auth_method_order', 'radius_enabled', 'radius_host', 'radius_port', 'radius_secret', 'radius_timeout', 'radius_retries', 'radius_role_map', 'tacacs_enabled', 'tacacs_host', 'tacacs_port', 'tacacs_secret', 'tacacs_auth_type', 'tacacs_timeout', 'tacacs_retries', 'tacacs_role_map', 'tacacs_role_attr', 'tacacs_priv_map', 'entra_enabled', 'entra_tenant_id', 'entra_client_id', 'entra_client_secret', 'entra_public_base_url', 'entra_role_map', 'totp_required_roles'],
   email: ['smtp_provider', 'smtp_host', 'smtp_port', 'smtp_use_tls', 'smtp_user', 'smtp_password', 'smtp_from'],
   notifications: ['telegram_bot_token'],
-  netbox: ['netbox_url', 'netbox_token', 'netbox_lookup_enabled'],
+  netbox: ['netbox_url', 'netbox_token', 'netbox_lookup_enabled', 'netbox_writeback_enabled', 'netbox_writeback_mode', 'netbox_write_url', 'netbox_write_token', 'netbox_writeback_tag_name', 'netbox_writeback_tag_slug', 'netbox_writeback_default_site_name', 'netbox_writeback_default_site_slug', 'netbox_writeback_use_default_site', 'netbox_writeback_default_tenant_name', 'netbox_writeback_default_tenant_slug', 'netbox_writeback_default_role_name', 'netbox_writeback_default_role_slug', 'netbox_writeback_placeholder_manufacturer', 'netbox_writeback_placeholder_device_type', 'netbox_writeback_placeholder_platform', 'netbox_writeback_placeholder_manufacturer_slug', 'netbox_writeback_placeholder_device_type_slug', 'netbox_writeback_placeholder_platform_slug', 'netbox_writeback_prefix_bootstrap', 'netbox_writeback_neighbour_creation', 'netbox_writeback_cable_creation', 'netbox_writeback_auto_apply', 'netbox_writeback_object_types'],
   // 1.12.0 syslog / SIEM: the global kill-switch (off by default),
   // the hostname the SIEM sees, the optional PEN, and the queue cap.
   syslog: ['syslog_enabled', 'syslog_hostname', 'syslog_pen', 'syslog_max_queued'],
@@ -308,7 +348,6 @@ const SECTION_KEYS: Record<SettingsSectionId, string[]> = {
   // networks (what counts as yours), retention + caps, alert
   // thresholds, the per-source rate cap, and the DNS toggle.
   'syslog-ingest': ['syslog_ingest_enabled', 'syslog_ingest_owned_networks', 'syslog_ingest_raw_retention_hours', 'syslog_ingest_raw_cap_rows', 'syslog_ingest_minute_retention_days', 'syslog_ingest_hourly_retention_days', 'syslog_ingest_rate_threshold', 'syslog_ingest_rate_window_minutes', 'syslog_ingest_flood_threshold', 'syslog_ingest_silent_minutes', 'syslog_ingest_alert_cooldown_minutes', 'syslog_ingest_global_rate_cap', 'syslog_ingest_dns_enabled'],
-  totp: ['totp_required_roles'],
   // 1.14.0 engine pack: Prowler (cloud), massdns, subfinder.
   'engine-prowler': ['prowler_enabled', 'prowler_default_severity', 'prowler_providers', 'prowler_timeout_seconds'],
   'engine-massdns': ['massdns_enabled', 'massdns_resolvers', 'massdns_custom_resolvers', 'massdns_record_types', 'massdns_retries', 'massdns_timeout_seconds'],
@@ -321,7 +360,9 @@ const SECTION_KEYS: Record<SettingsSectionId, string[]> = {
   // list (JSON), the recency filter, the allowlist, the blocklist
   // token (masked secret, same "********" rule as the others), the
   // optional abuse.ch key (masked), and the CVE watch list (JSON).
-  'threat-intel': ['ioc_enabled', 'ioc.feeds', 'ioc_event_max_age_days', 'ioc_allowlist', 'ioc_blocklist_token', 'abusech_auth_key', 'cve_watch_list'],
+  // 1.30.13: cve_watch_min_severity — the CVE watch alert floor
+  // (alerts only; the feed still shows every severity).
+  'threat-intel': ['ioc_enabled', 'ioc.feeds', 'ioc_event_max_age_days', 'ioc_allowlist', 'ioc_blocklist_token', 'abusech_auth_key', 'cve_watch_list', 'cve_watch_min_severity'],
   // 1.10.7 ARP sources: no /settings keys — sources are saved through
   // their own API (POST/PUT /arp-sources), so the section's Save
   // persists the open draft instead of PUT /settings (see saveArpDraft).
@@ -630,7 +671,10 @@ function parseRoleMap(value: unknown): RoleMapRow[] {
  *  the field is blank (its masked "********" is never sent back).
  *  Provider is derived from the kind for Prowler; for subfinder it
  *  is the source the key belongs to. */
-type CredKind = 'prowler_aws' | 'prowler_azure' | 'prowler_gcp' | 'subfinder' | 'ssh_password' | 'firewall_api' | 'snmp_v1v2c' | 'snmp_v3' | 'wmi'
+type CredKind = 'prowler_aws' | 'prowler_azure' | 'prowler_gcp' | 'subfinder' | 'ssh_password' | 'firewall_api' | 'firewall_paloalto' | 'firewall_fortios' | 'firewall_asa' | 'firewall_ftd' | 'firewall_srx' | 'firewall_checkpoint' | 'firewall_sophos' | 'firewall_sonicwall' | 'firewall_watchguard' | 'firewall_meraki' | 'firewall_pfsense' | 'snmp_v1v2c' | 'snmp_v3' | 'wmi' | 'netexec' | 'bloodhound'
+
+/** 1.31.0 multi-vendor firewall credential kinds. */
+const FIREWALL_CRED_KINDS: CredKind[] = ['firewall_api', 'firewall_paloalto', 'firewall_fortios', 'firewall_asa', 'firewall_ftd', 'firewall_srx', 'firewall_checkpoint', 'firewall_sophos', 'firewall_sonicwall', 'firewall_watchguard', 'firewall_meraki', 'firewall_pfsense']
 
 /** 1.30.1 D4: one home for credentials. Scope — global (the
  *  default for everything), device (one host), group (every
@@ -659,6 +703,11 @@ interface CredDraft {
   /** 1.30.1 D4: the WMI domain (identifiers.domain, optional)
    *  for a wmi row. */
   domain: string
+  /** 1.31.0 vendor identifiers (WatchGuard / Meraki). */
+  account_id: string
+  wg_api_key: string
+  organization_id: string
+  network_id: string
   scope: CredScope
   scope_ref: string
   /** 1.30.1 D4: the engine slug for scope 'engine'. */
@@ -674,9 +723,22 @@ const CRED_KIND_LABELS: Record<CredKind, string> = {
   subfinder: 'subfinder — API key',
   ssh_password: 'SSH — password login',
   firewall_api: 'OPNsense API — key + secret',
+  firewall_paloalto: 'Palo Alto PAN-OS — API key',
+  firewall_fortios: 'FortiOS — API token',
+  firewall_asa: 'Cisco ASA — login',
+  firewall_ftd: 'Cisco FTD/FMC — login',
+  firewall_srx: 'Juniper SRX — login',
+  firewall_checkpoint: 'Check Point — manager login',
+  firewall_sophos: 'Sophos — login',
+  firewall_sonicwall: 'SonicWall — login',
+  firewall_watchguard: 'WatchGuard Cloud — read-only Access ID',
+  firewall_meraki: 'Meraki — Dashboard API key',
+  firewall_pfsense: 'pfSense — SSH login',
   snmp_v1v2c: 'SNMP — community (v2c)',
   snmp_v3: 'SNMP — user (v3)',
   wmi: 'WMI — Windows login',
+  netexec: 'NetExec — Windows login (test account)',
+  bloodhound: 'BloodHound — domain login (read-only)',
 }
 
 /** Engine slugs a credential can be scoped to. These are the
@@ -693,6 +755,8 @@ const CRED_ENGINE_SLUGS: { slug: string; label: string }[] = [
   { slug: 'sweep', label: 'LAN sweep' },
   { slug: 'banner', label: 'Banner' },
   { slug: 'firewall', label: 'Firewall' },
+  { slug: 'netexec', label: 'NetExec' },
+  { slug: 'bloodhound', label: 'BloodHound' },
 ]
 
 function newCredDraft(): CredDraft {
@@ -707,6 +771,10 @@ function newCredDraft(): CredDraft {
     username: '',
     base_url: '',
     domain: '',
+    account_id: '',
+    wg_api_key: '',
+    organization_id: '',
+    network_id: '',
     scope: 'global',
     scope_ref: '',
     scope_ref_text: '',
@@ -728,6 +796,10 @@ function credDraftFromRow(c: EngineCredential): CredDraft {
   d.username = c.identifiers.username || ''
   d.base_url = c.identifiers.base_url || ''
   d.domain = c.identifiers.domain || ''
+  d.account_id = c.identifiers.account_id || ''
+  d.wg_api_key = c.identifiers.api_key || ''
+  d.organization_id = c.identifiers.organization_id || ''
+  d.network_id = c.identifiers.network_id || ''
   d.scope = (c.scope === 'device' || c.scope === 'group' || c.scope === 'engine' ? c.scope : 'global')
   d.scope_ref = c.scope_ref || ''
   d.scope_ref_text = c.scope_ref_text || ''
@@ -846,6 +918,30 @@ export default function Settings() {
   const [testPass, setTestPass] = useState('')
   const [testResult, setTestResult] = useState('')
   const [testBusy, setTestBusy] = useState(false)
+  // 1.36.0 unified authentication: method order + TACACS+ + Entra.
+  const [authMethodOrder, setAuthMethodOrder] = useState<string[]>(['radius', 'tacacs', 'local'])
+  const [tacacsEnabled, setTacacsEnabled] = useState(false)
+  const [tacacsHost, setTacacsHost] = useState('')
+  const [tacacsPort, setTacacsPort] = useState(49)
+  const [tacacsSecret, setTacacsSecret] = useState('')
+  const [tacacsAuthType, setTacacsAuthType] = useState('pap')
+  const [tacacsTimeout, setTacacsTimeout] = useState(5)
+  const [tacacsRetries, setTacacsRetries] = useState(2)
+  const [tacacsRoleAttr, setTacacsRoleAttr] = useState('mosnic-role')
+  const [tacacsRoleMapRows, setTacacsRoleMapRows] = useState<RoleMapRow[]>([])
+  const [tacacsPrivMapRows, setTacacsPrivMapRows] = useState<RoleMapRow[]>([])
+  const [tacacsTestUser, setTacacsTestUser] = useState('')
+  const [tacacsTestPass, setTacacsTestPass] = useState('')
+  const [tacacsTestResult, setTacacsTestResult] = useState('')
+  const [tacacsTestBusy, setTacacsTestBusy] = useState(false)
+  const [entraEnabled, setEntraEnabled] = useState(false)
+  const [entraTenantId, setEntraTenantId] = useState('')
+  const [entraClientId, setEntraClientId] = useState('')
+  const [entraClientSecret, setEntraClientSecret] = useState('')
+  const [entraPublicBaseUrl, setEntraPublicBaseUrl] = useState('https://mosnic.local:8443')
+  const [entraRoleMapRows, setEntraRoleMapRows] = useState<RoleMapRow[]>([])
+  const [entraTestResult, setEntraTestResult] = useState('')
+  const [entraTestBusy, setEntraTestBusy] = useState(false)
   const [smtpProvider, setSmtpProvider] = useState('yahoo')
   const [smtpHost, setSmtpHost] = useState('smtp.mail.yahoo.com')
   const [smtpPort, setSmtpPort] = useState(587)
@@ -867,6 +963,32 @@ export default function Settings() {
   // IPAM lookup kill-switch (1.11.0): the global off-switch for the
   // NetBox IPAM lookup tab. On by default.
   const [netboxLookupEnabled, setNetboxLookupEnabled] = useState(true)
+  // NetBox write-back (1.35.0): off by default, review mode, separate
+  // write token. One record state mirrors the settings keys.
+  const [netboxWb, setNetboxWb] = useState<Record<string, string>>({
+    netbox_writeback_enabled: 'false', netbox_writeback_mode: 'review',
+    netbox_write_url: '', netbox_write_token: '',
+    netbox_writeback_tag_name: 'MosNIC discovered',
+    netbox_writeback_tag_slug: 'mosnic-discovered',
+    netbox_writeback_default_site_name: '', netbox_writeback_default_site_slug: '',
+    netbox_writeback_use_default_site: 'false',
+    netbox_writeback_default_tenant_name: '', netbox_writeback_default_tenant_slug: '',
+    netbox_writeback_default_role_name: 'Network device',
+    netbox_writeback_default_role_slug: 'network-device',
+    netbox_writeback_placeholder_manufacturer: 'Unknown',
+    netbox_writeback_placeholder_device_type: 'Unknown network device',
+    netbox_writeback_placeholder_platform: '',
+    netbox_writeback_placeholder_manufacturer_slug: '',
+    netbox_writeback_placeholder_device_type_slug: '',
+    netbox_writeback_placeholder_platform_slug: '',
+    netbox_writeback_prefix_bootstrap: 'false',
+    netbox_writeback_neighbour_creation: 'false',
+    netbox_writeback_cable_creation: 'false',
+    netbox_writeback_auto_apply: 'false',
+    netbox_writeback_object_types: '',
+  })
+  const setWb = (key: string, value: string) =>
+    setNetboxWb((prev) => ({ ...prev, [key]: value }))
   // 1.12.0 syslog / SIEM: the global kill-switch (off by default),
   // the hostname the SIEM sees, the optional PEN, and the queue cap.
   const [syslogEnabled, setSyslogEnabled] = useState(false)
@@ -908,6 +1030,10 @@ export default function Settings() {
   const [iocStatus, setIocStatus] = useState<IocStatus | null>(null)
   const [cveWatchList, setCveWatchList] = useState<string[]>([])
   const [cveWatchDraft, setCveWatchDraft] = useState('')
+  // 1.30.13 CVE watch alert floor: none/low/medium/high/critical.
+  // Alerts only — the header feed and /cve-watch page show every
+  // severity regardless, and lowering it never retro-alerts.
+  const [cveWatchMinSeverity, setCveWatchMinSeverity] = useState('none')
   const [rotateBusy, setRotateBusy] = useState(false)
   const [rotatedToken, setRotatedToken] = useState<string | null>(null)
   const [tokenCopied, setTokenCopied] = useState(false)
@@ -1038,14 +1164,13 @@ export default function Settings() {
     'updates': 'Updates Patch tracking Patch tracking enabled Patch score enabled',
     'config-drift': 'Config drift Config drift enabled Nightly hour Nightly minute Retention days Collector Credentials Assignment',
     'engine-credentials': 'Credentials Name Kind Source Access key id Session token Tenant id Client id Subscription id SSH Username Scope Device Group Tag Engine Password SNMP community WMI',
-    radius: 'RADIUS authentication RADIUS server Port Shared secret Timeout Retries Test username Test password',
+    authentication: 'Authentication Local sign-in Method order RADIUS authentication RADIUS server TACACS+ server Entra ID SSO Microsoft Tenant Client secret Redirect URI Two-factor authentication Roles that require two-factor authentication Port Shared secret Timeout Retries Test username Test password',
     email: 'Email SMTP Provider SMTP host Port Username App password From address Test recipient',
     notifications: 'Notifications system Telegram bot token',
-    netbox: 'NetBox system default NetBox URL NetBox API token',
+    netbox: 'NetBox system default NetBox URL NetBox API token write-back write token tag slug default site tenant role mode review assisted strict neighbour prefix cable auto apply object types filter devices interfaces IP addresses prefixes VLANs modules platforms cables supporting catalogue',
     syslog: 'Syslog SIEM Syslog hostname IANA PEN Queue cap Owned networks Per-source rate cap',
     'syslog-ingest': 'Syslog ingest Owned networks Per-source rate cap Raw lines kept Raw lines cap Minute rollups kept Hourly rollups kept Rate alert threshold Rate window Flood threshold Silence threshold Alert cooldown',
-    'threat-intel': 'Threat intelligence feeds CIRCL botvrij Spamhaus DROP abuse.ch key listings from the last Allowlist CVE watch Vendor or product Firewall blocklists blocklist token',
-    totp: 'Two-factor authentication Roles that require two-factor authentication Your own setup authenticator QR code backup codes',
+    'threat-intel': 'Threat intelligence feeds CIRCL botvrij Spamhaus DROP abuse.ch key listings from the last Allowlist CVE watch Vendor or product Minimum severity for CVE watch alerts alert floor alerts only Firewall blocklists blocklist token',
     'arp-sources': 'ARP sources Name Device kind Method Host Port Sync interval Priority API key API secret SSH username SSH password SSH private key SNMP username community security level Auth protocol Privacy protocol Privacy password SNMP context SNMP engine ID TLS fingerprint',
     'discovery-correlation': 'Correlation Auto-resolve Disappeared polls Run on ingest Conflicts Merge',
     'discovery-polling': 'Discovery polling Poll interval Poll targets Seed list',
@@ -1120,12 +1245,18 @@ export default function Settings() {
     { id: 'engine-banner', name: 'Banner', enabledKey: 'banner_enabled' },
     { id: 'traffic', name: 'Traffic (NetFlow)', enabledKey: 'traffic_enabled' },
     { id: 'engine-firewall', name: 'Firewall', enabledKey: 'firewall_enabled' },
+    // 1.32.0 NetExec — off by default.
+    { id: 'engine-netexec', name: 'NetExec', enabledKey: 'netexec_enabled' },
+    // 1.33.0 BloodHound CE — off by default.
+    { id: 'engine-bloodhound', name: 'BloodHound', enabledKey: 'bloodhound_enabled' },
+    // 1.34.0 Traceroute — off by default.
+    { id: 'engine-traceroute', name: 'Traceroute', enabledKey: 'traceroute_enabled' },
   ]
 
   /** Every collapsible unit on the page (1.25.0): the 17 section
    *  cards plus the Engines container. Engine rows are appended
    *  separately (they default collapsed). */
-  const SECTION_IDS: string[] = ['scan-defaults', 'seed-discovery', 'engine-credentials', 'radius', 'email', 'notifications', 'netbox', 'syslog', 'syslog-ingest', 'threat-intel', 'updates', 'config-drift', 'arp-sources', 'totp', 'purge', 'discovery-correlation', 'discovery-polling', 'appearance']
+  const SECTION_IDS: string[] = ['scan-defaults', 'seed-discovery', 'engine-credentials', 'authentication', 'email', 'notifications', 'netbox', 'syslog', 'syslog-ingest', 'threat-intel', 'updates', 'config-drift', 'arp-sources', 'purge', 'discovery-correlation', 'discovery-polling', 'appearance']
   /** The filterable units this user can see (ARP sources only for
    *  admins, purge only for users who may purge) and how many of
    *  them match — the "N of M sections shown" count. */
@@ -1278,6 +1409,28 @@ export default function Settings() {
     if (has('radius_timeout')) setRadiusTimeout(toNum(s.radius_timeout, 5))
     if (has('radius_retries')) setRadiusRetries(toNum(s.radius_retries, 2))
     if (has('radius_role_map')) setRoleMapRows(parseRoleMap(s.radius_role_map))
+    if (has('auth_method_order')) {
+      try {
+        const parsed = typeof s.auth_method_order === 'string' ? JSON.parse(s.auth_method_order) : s.auth_method_order
+        if (Array.isArray(parsed) && parsed.includes('local')) setAuthMethodOrder(parsed.map(String))
+      } catch { /* keep default order */ }
+    }
+    if (has('tacacs_enabled')) setTacacsEnabled(String(s.tacacs_enabled) === 'true')
+    if (has('tacacs_host')) setTacacsHost(typeof s.tacacs_host === 'string' ? s.tacacs_host : '')
+    if (has('tacacs_port')) setTacacsPort(toNum(s.tacacs_port, 49))
+    if (has('tacacs_secret')) setTacacsSecret(typeof s.tacacs_secret === 'string' ? s.tacacs_secret : '')
+    if (has('tacacs_auth_type')) setTacacsAuthType(typeof s.tacacs_auth_type === 'string' ? s.tacacs_auth_type : 'pap')
+    if (has('tacacs_timeout')) setTacacsTimeout(toNum(s.tacacs_timeout, 5))
+    if (has('tacacs_retries')) setTacacsRetries(toNum(s.tacacs_retries, 2))
+    if (has('tacacs_role_attr')) setTacacsRoleAttr(typeof s.tacacs_role_attr === 'string' && s.tacacs_role_attr ? s.tacacs_role_attr : 'mosnic-role')
+    if (has('tacacs_role_map')) setTacacsRoleMapRows(parseRoleMap(s.tacacs_role_map))
+    if (has('tacacs_priv_map')) setTacacsPrivMapRows(parseRoleMap(s.tacacs_priv_map))
+    if (has('entra_enabled')) setEntraEnabled(String(s.entra_enabled) === 'true')
+    if (has('entra_tenant_id')) setEntraTenantId(typeof s.entra_tenant_id === 'string' ? s.entra_tenant_id : '')
+    if (has('entra_client_id')) setEntraClientId(typeof s.entra_client_id === 'string' ? s.entra_client_id : '')
+    if (has('entra_client_secret')) setEntraClientSecret(typeof s.entra_client_secret === 'string' ? s.entra_client_secret : '')
+    if (has('entra_public_base_url')) setEntraPublicBaseUrl(typeof s.entra_public_base_url === 'string' && s.entra_public_base_url ? s.entra_public_base_url : 'https://mosnic.local:8443')
+    if (has('entra_role_map')) setEntraRoleMapRows(parseRoleMap(s.entra_role_map))
     if (has('smtp_provider')) setSmtpProvider(typeof s.smtp_provider === 'string' && s.smtp_provider in SMTP_PRESETS ? s.smtp_provider : 'yahoo')
     if (has('smtp_host')) setSmtpHost(typeof s.smtp_host === 'string' ? s.smtp_host : 'smtp.mail.yahoo.com')
     if (has('smtp_port')) setSmtpPort(toNum(s.smtp_port, 587))
@@ -1292,6 +1445,13 @@ export default function Settings() {
     if (has('netbox_url')) setNetboxUrl(typeof s.netbox_url === 'string' ? s.netbox_url : '')
     if (has('netbox_token')) setNetboxToken(typeof s.netbox_token === 'string' ? s.netbox_token : '')
     if (has('netbox_lookup_enabled')) setNetboxLookupEnabled(s.netbox_lookup_enabled === undefined ? true : String(s.netbox_lookup_enabled) === 'true')
+    setNetboxWb((prev) => {
+      const next = { ...prev }
+      for (const key of Object.keys(prev)) {
+        if (has(key) && typeof s[key] === 'string') next[key] = s[key] as string
+      }
+      return next
+    })
     // 1.12.0 syslog / SIEM: off by default — nothing is sent until
     // the user turns it on.
     if (has('syslog_enabled')) setSyslogEnabled(s.syslog_enabled === undefined ? false : String(s.syslog_enabled) === 'true')
@@ -1332,6 +1492,10 @@ export default function Settings() {
     if (has('ioc_blocklist_token')) setIocBlocklistToken(typeof s.ioc_blocklist_token === 'string' ? s.ioc_blocklist_token : '')
     if (has('abusech_auth_key')) setAbusechAuthKey(typeof s.abusech_auth_key === 'string' ? s.abusech_auth_key : '')
     if (has('cve_watch_list')) setCveWatchList(parseCveWatchList(s.cve_watch_list))
+    if (has('cve_watch_min_severity')) {
+      const floor = String(s.cve_watch_min_severity ?? 'none').toLowerCase()
+      setCveWatchMinSeverity(['none', 'low', 'medium', 'high', 'critical'].includes(floor) ? floor : 'none')
+    }
     // Seed discovery legacy credentials (Alembic 0022, A9): loaded
     // only so saves echo them back unchanged (see the state
     // comment above). Secrets arrive masked ("********") when stored.
@@ -1444,6 +1608,18 @@ export default function Settings() {
     for (const row of roleMapRows) {
       if (row.group.trim()) roleMap[row.group.trim()] = row.role
     }
+    const tacacsRoleMap: Record<string, string> = {}
+    for (const row of tacacsRoleMapRows) {
+      if (row.group.trim()) tacacsRoleMap[row.group.trim()] = row.role
+    }
+    const tacacsPrivMap: Record<string, string> = {}
+    for (const row of tacacsPrivMapRows) {
+      if (row.group.trim()) tacacsPrivMap[row.group.trim()] = row.role
+    }
+    const entraRoleMap: Record<string, string> = {}
+    for (const row of entraRoleMapRows) {
+      if (row.group.trim()) entraRoleMap[row.group.trim()] = row.role
+    }
     return {
       max_concurrent_scans: String(maxConcurrent),
       scan_retention_days: String(retentionDays),
@@ -1464,6 +1640,23 @@ export default function Settings() {
       radius_timeout: String(radiusTimeout),
       radius_retries: String(radiusRetries),
       radius_role_map: JSON.stringify(roleMap),
+      auth_method_order: JSON.stringify(authMethodOrder),
+      tacacs_enabled: String(tacacsEnabled),
+      tacacs_host: tacacsHost.trim(),
+      tacacs_port: String(tacacsPort),
+      tacacs_secret: tacacsSecret,
+      tacacs_auth_type: tacacsAuthType,
+      tacacs_timeout: String(tacacsTimeout),
+      tacacs_retries: String(tacacsRetries),
+      tacacs_role_map: JSON.stringify(tacacsRoleMap),
+      tacacs_role_attr: tacacsRoleAttr.trim() || 'mosnic-role',
+      tacacs_priv_map: JSON.stringify(tacacsPrivMap),
+      entra_enabled: String(entraEnabled),
+      entra_tenant_id: entraTenantId.trim(),
+      entra_client_id: entraClientId.trim(),
+      entra_client_secret: entraClientSecret,
+      entra_public_base_url: entraPublicBaseUrl.trim(),
+      entra_role_map: JSON.stringify(entraRoleMap),
       smtp_provider: smtpProvider,
       smtp_host: smtpHost.trim(),
       smtp_port: String(smtpPort),
@@ -1483,6 +1676,7 @@ export default function Settings() {
       // IPAM lookup kill-switch (1.11.0): the global off-switch for
       // the Lookup tab on the NetBox page.
       netbox_lookup_enabled: String(netboxLookupEnabled),
+      ...netboxWb,
       // Syslog / SIEM streaming (1.12.0): the global kill-switch
       // (off by default), the hostname the SIEM sees, the optional
       // PEN, and the per-destination queue cap.
@@ -1520,6 +1714,7 @@ export default function Settings() {
       ioc_blocklist_token: iocBlocklistToken,
       abusech_auth_key: abusechAuthKey,
       cve_watch_list: JSON.stringify(cveWatchList),
+      cve_watch_min_severity: cveWatchMinSeverity,
       // Seed discovery legacy credentials (Alembic 0022, A9): echoed
       // back unchanged so the inert rows survive a save — the UI no
       // longer edits them (1.30.1 D4). Sending "********" (or "")
@@ -1632,6 +1827,12 @@ export default function Settings() {
         return 'NetFlow / sFlow / IPFIX traffic analysis — 5-minute rollups, top talkers, apps, domains'
       case 'engine-firewall':
         return 'OPNsense firewall discovery — rules, NAT, objects, VPN, read-only'
+      case 'engine-netexec':
+        return 'Windows / AD auditor — shares, users and weak logins in plain language; Full can lock accounts'
+      case 'engine-bloodhound':
+        return 'Active Directory map — who can become Domain Admin, in plain language; read-only'
+      case 'engine-traceroute':
+        return `Traffic path hop by hop — sends probe packets; public destinations ${engBool('traceroute_public_enabled') ? 'on' : 'off'}, default probe ${eng('traceroute_default_probe_type')}`
       default:
         return ''
     }
@@ -1758,6 +1959,46 @@ export default function Settings() {
     } finally {
       setTestBusy(false)
     }
+  }
+
+  async function testTacacs() {
+    setTacacsTestBusy(true)
+    setTacacsTestResult('')
+    try {
+      const res = await api.post<{ status: string; detail: string; role?: string }>('/settings/tacacs/test', {
+        username: tacacsTestUser.trim(),
+        password: tacacsTestPass,
+      })
+      setTacacsTestResult(`${res.status}: ${res.detail}${res.role ? ` (role ${res.role})` : ''}`)
+    } catch (err) {
+      setTacacsTestResult(`error: ${getErrorMessage(err)}`)
+    } finally {
+      setTacacsTestBusy(false)
+    }
+  }
+
+  async function testEntra() {
+    setEntraTestBusy(true)
+    setEntraTestResult('')
+    try {
+      const res = await api.post<{ status: string; detail: string; redirect_uri?: string }>('/settings/entra/test', {})
+      setEntraTestResult(`${res.status}: ${res.detail}${res.redirect_uri ? ` — redirect URI ${res.redirect_uri}` : ''}`)
+    } catch (err) {
+      setEntraTestResult(`error: ${getErrorMessage(err)}`)
+    } finally {
+      setEntraTestBusy(false)
+    }
+  }
+
+  function moveAuthMethod(index: number, delta: number) {
+    setAuthMethodOrder((prev) => {
+      const next = [...prev]
+      const target = index + delta
+      // Local is pinned last and cannot move or be passed.
+      if (next[index] === 'local' || target < 0 || target >= next.length - 1) return prev
+      ;[next[index], next[target]] = [next[target], next[index]]
+      return next
+    })
   }
 
   /** 1.23.0: rotate the blocklist token. The new token is shown
@@ -1969,7 +2210,7 @@ export default function Settings() {
   function onCredKindChange(kind: CredKind) {
     setCredDraft((prev) => {
       if (!prev) return prev
-      const provider = kind === 'prowler_aws' ? 'aws' : kind === 'prowler_azure' ? 'azure' : kind === 'prowler_gcp' ? 'gcp' : kind === 'ssh_password' ? 'ssh' : kind === 'firewall_api' ? 'firewall' : kind === 'snmp_v1v2c' || kind === 'snmp_v3' ? 'snmp' : kind === 'wmi' ? 'wmi' : prev.provider || SUBFINDER_SOURCES[0]
+      const provider = kind === 'prowler_aws' ? 'aws' : kind === 'prowler_azure' ? 'azure' : kind === 'prowler_gcp' ? 'gcp' : kind === 'ssh_password' ? 'ssh' : FIREWALL_CRED_KINDS.includes(kind) ? 'firewall' : kind === 'snmp_v1v2c' || kind === 'snmp_v3' ? 'snmp' : kind === 'wmi' ? 'wmi' : kind === 'netexec' ? 'netexec' : kind === 'bloodhound' ? 'bloodhound' : prev.provider || SUBFINDER_SOURCES[0]
       return { ...prev, kind, provider, secret: '' }
     })
   }
@@ -2003,11 +2244,11 @@ export default function Settings() {
       setCredFeedback('Pick the source this API key belongs to.')
       return
     }
-    if (credDraft.kind === 'ssh_password' || credDraft.kind === 'snmp_v3' || credDraft.kind === 'wmi') {
-      const label = credDraft.kind === 'ssh_password' ? 'an SSH login' : credDraft.kind === 'snmp_v3' ? 'an SNMPv3 user' : 'a WMI login'
+    if (credDraft.kind === 'ssh_password' || credDraft.kind === 'snmp_v3' || credDraft.kind === 'wmi' || credDraft.kind === 'netexec' || credDraft.kind === 'bloodhound') {
+      const label = credDraft.kind === 'ssh_password' ? 'an SSH login' : credDraft.kind === 'snmp_v3' ? 'an SNMPv3 user' : credDraft.kind === 'netexec' ? 'a NetExec login' : credDraft.kind === 'bloodhound' ? 'a BloodHound login' : 'a WMI login'
       if (!credDraft.username.trim()) { setCredFeedback(`Username is required for ${label}.`); return }
       identifiers.username = credDraft.username.trim()
-      if (credDraft.kind === 'wmi' && credDraft.domain.trim()) identifiers.domain = credDraft.domain.trim()
+      if ((credDraft.kind === 'wmi' || credDraft.kind === 'netexec' || credDraft.kind === 'bloodhound') && credDraft.domain.trim()) identifiers.domain = credDraft.domain.trim()
     }
     // 1.30.1 D4: every kind takes a scope now — the picker is in
     // the form for all kinds, not just SSH.
@@ -2019,11 +2260,19 @@ export default function Settings() {
       setCredFeedback('Pick the engine this credential belongs to, or switch the scope to “Global”.')
       return
     }
-    if (credDraft.kind === 'firewall_api') {
-      if (!credDraft.username.trim()) { setCredFeedback('API key id is required for an OPNsense API credential.'); return }
-      identifiers.username = credDraft.username.trim()
-      if (!credDraft.base_url.trim()) { setCredFeedback('Base URL is required for an OPNsense API credential.'); return }
-      identifiers.base_url = credDraft.base_url.trim()
+    if (FIREWALL_CRED_KINDS.includes(credDraft.kind)) {
+      // 1.31.0: per-vendor identifiers; backend validates required ones.
+      if (credDraft.username.trim()) identifiers.username = credDraft.username.trim()
+      if (credDraft.base_url.trim()) identifiers.base_url = credDraft.base_url.trim()
+      if (credDraft.domain.trim()) identifiers.domain = credDraft.domain.trim()
+      if (credDraft.account_id.trim()) identifiers.account_id = credDraft.account_id.trim()
+      if (credDraft.wg_api_key.trim()) identifiers.api_key = credDraft.wg_api_key.trim()
+      if (credDraft.organization_id.trim()) identifiers.organization_id = credDraft.organization_id.trim()
+      if (credDraft.network_id.trim()) identifiers.network_id = credDraft.network_id.trim()
+      const needsBase = ['firewall_api','firewall_paloalto','firewall_fortios','firewall_ftd','firewall_checkpoint','firewall_sophos','firewall_sonicwall','firewall_watchguard'].includes(credDraft.kind)
+      if (needsBase && !identifiers.base_url) { setCredFeedback('Base URL is required for this firewall credential.'); return }
+      if (credDraft.kind === 'firewall_watchguard' && (!identifiers.account_id || !identifiers.api_key)) { setCredFeedback('WatchGuard needs the account ID and API key from WatchGuard Cloud → Managed Access.'); return }
+      if (credDraft.kind === 'firewall_meraki' && !identifiers.organization_id) { setCredFeedback('Meraki organisation ID is required.'); return }
     }
     setCredSaving(true)
     try {
@@ -2931,14 +3180,25 @@ export default function Settings() {
               {visibleEngineIds.has('engine-firewall') && (
                 <EngineRow {...engineRowProps({ id: 'engine-firewall', name: 'Firewall', enabledKey: 'firewall_enabled' })}>
             <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-              OPNsense firewall discovery — rules, NAT, objects and VPN, read-only. MosNIC NEVER pushes, edits,
+              Multi-vendor firewall discovery — rules, NAT, objects and VPN, read-only. MosNIC NEVER pushes, edits,
               deletes or reorders a rule. Rule contents are senior/manager/superadmin only (firewall.rules).
               When off, the Firewall pages disappear and the API returns 403.
             </p>
             <div className="mt-3 grid gap-4 sm:grid-cols-2 [&>*]:min-w-0">
-              <Field dense label="Vendor" htmlFor="set-firewall-vendor" hint="OPNsense only in v1. Other vendors are a future list, not a setting.">
+              <Field dense label="Vendor" htmlFor="set-firewall-vendor" hint="Default vendor. Pick per box on the run form, or per device in firewall_vendor_by_device.">
                 <select id="set-firewall-vendor" className={inputCls} value={eng('firewall_vendor')} onChange={(e) => setEng('firewall_vendor', e.target.value)}>
-                  <option value="opnsense">OPNsense</option>
+                                    <option value="opnsense">OPNsense</option>
+                  <option value="paloalto">Palo Alto PAN-OS</option>
+                  <option value="fortios">Fortinet FortiOS</option>
+                  <option value="asa">Cisco ASA</option>
+                  <option value="ftd">Cisco FTD (FMC)</option>
+                  <option value="srx">Juniper SRX</option>
+                  <option value="checkpoint">Check Point</option>
+                  <option value="sophos">Sophos Firewall</option>
+                  <option value="sonicwall">SonicWall SonicOS</option>
+                  <option value="watchguard">WatchGuard Firebox</option>
+                  <option value="meraki">Meraki MX</option>
+                  <option value="pfsense">pfSense</option>
                 </select>
               </Field>
               <Field dense label="Collection methods" htmlFor="set-firewall-collection" hint="Tried in order: API, then SNMP, then read-only SSH.">
@@ -2950,6 +3210,140 @@ export default function Settings() {
               <Field dense label="Poll interval (minutes)" htmlFor="set-firewall-poll" hint="Rules change rarely — hourly, not every 5 minutes.">
                 <input id="set-firewall-poll" type="number" min={5} className={inputCls} value={eng('firewall_poll_minutes')} onChange={(e) => setEng('firewall_poll_minutes', e.target.value)} />
               </Field>
+            </div>
+                        </EngineRow>
+              )}
+              {visibleEngineIds.has('engine-netexec') && (
+                <EngineRow {...engineRowProps({ id: 'engine-netexec', name: 'NetExec', enabledKey: 'netexec_enabled' })}>
+            <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+              Windows / Active Directory auditor in plain language: shares, users, sessions and
+              weak logins on your own network only. It is <strong>off by default</strong>. Check
+              reads only; Prove tries the one login supplied; <strong>Full checks for weak /
+              common passwords and can lock an account</strong> if it guesses wrong too many
+              times — use a test account, not a real one. Saved logins belong in Credentials
+              below and should be test accounts; a typed login is never stored.
+            </p>
+            <div className="mt-3 grid gap-4 sm:grid-cols-2 [&>*]:min-w-0">
+              <Field dense label="Default tier" htmlFor="set-netexec-tier" hint="Check is the safe default — reads only, no supplied login tried.">
+                <select id="set-netexec-tier" className={inputCls} value={eng('netexec_default_tier')} onChange={(e) => setEng('netexec_default_tier', e.target.value)}>
+                  <option value="check">Check — reads only</option>
+                  <option value="prove">Prove — tries the supplied login</option>
+                  <option value="full">Full — weak-password check (can lock accounts)</option>
+                </select>
+              </Field>
+              <Field dense label="Threads" htmlFor="set-netexec-threads" hint="Blank uses the tool’s own default. There is no cap.">
+                <input id="set-netexec-threads" type="number" min={1} className={inputCls} value={eng('netexec_default_threads')} onChange={(e) => setEng('netexec_default_threads', e.target.value)} placeholder="0" />
+              </Field>
+              <Field dense label="Timeout (seconds)" htmlFor="set-netexec-timeout" hint="0 = no time limit. A weak-password check across many computers is slow by design.">
+                <input id="set-netexec-timeout" type="number" min={0} className={inputCls} value={eng('netexec_timeout_seconds')} onChange={(e) => setEng('netexec_timeout_seconds', e.target.value)} />
+              </Field>
+              <Field dense label="Common-password list" htmlFor="set-netexec-wordlist" hint="Name of the list the weak-password check uses. “default” is the built-in short list.">
+                <input id="set-netexec-wordlist" className={inputCls} value={eng('netexec_wordlist')} onChange={(e) => setEng('netexec_wordlist', e.target.value)} />
+              </Field>
+              <Field dense label="Stop after failed logins (overall)" htmlFor="set-netexec-gfail" hint="Safety default 3 — raising it raises the chance of locking an account.">
+                <input id="set-netexec-gfail" type="number" min={0} className={inputCls} value={eng('netexec_spray_gfail_limit')} onChange={(e) => setEng('netexec_spray_gfail_limit', e.target.value)} />
+              </Field>
+              <Field dense label="Stop after failed logins (per account)" htmlFor="set-netexec-ufail" hint="Safety default 3 — raising it raises the chance of locking that account.">
+                <input id="set-netexec-ufail" type="number" min={0} className={inputCls} value={eng('netexec_spray_ufail_limit')} onChange={(e) => setEng('netexec_spray_ufail_limit', e.target.value)} />
+              </Field>
+            </div>
+                        </EngineRow>
+              )}
+              {visibleEngineIds.has('engine-bloodhound') && (
+                <EngineRow {...engineRowProps({ id: 'engine-bloodhound', name: 'BloodHound', enabledKey: 'bloodhound_enabled' })}>
+            <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+              Active Directory map in plain language: who can become Domain Admin, and how. It is{' '}
+              <strong>off by default</strong> and read-only — it never changes the domain. The graph
+              it builds is a complete map of who can become Domain Admin, so treat it as sensitive:
+              executive reports carry counts only, never account names or full paths. Turning it off
+              does not delete the collected graph. Domains are managed on the BloodHound page; a
+              scheduled re-collect needs a saved read-only login for that domain (Credentials below)
+              — never a Domain Admin login.
+            </p>
+            <div className="mt-3 grid gap-4 sm:grid-cols-2 [&>*]:min-w-0">
+              <Field dense label="Default collect scope" htmlFor="set-bloodhound-scope" hint="Domain controllers only is the quiet default. Deep contacts every computer and needs confirmation per run.">
+                <select id="set-bloodhound-scope" className={inputCls} value={eng('bloodhound_default_scope')} onChange={(e) => setEng('bloodhound_default_scope', e.target.value)}>
+                  <option value="dc_only">Domain controllers only</option>
+                  <option value="standard">Standard</option>
+                  <option value="deep">Deep</option>
+                </select>
+              </Field>
+              <Field dense label="Scheduled re-collect" htmlFor="set-bloodhound-schedule" hint="Default for domains without their own schedule. Off unless a domain has a saved login.">
+                <select id="set-bloodhound-schedule" className={inputCls} value={eng('bloodhound_schedule')} onChange={(e) => setEng('bloodhound_schedule', e.target.value)}>
+                  <option value="off">Off</option>
+                  <option value="nightly">Nightly</option>
+                  <option value="weekly">Weekly</option>
+                </select>
+              </Field>
+              <Field dense label="Graph database memory (Neo4j heap)" htmlFor="set-bloodhound-heap" hint="For example 1G or 512M. Applies when the graph database container restarts.">
+                <input id="set-bloodhound-heap" className={inputCls} value={eng('bloodhound_neo4j_heap')} onChange={(e) => setEng('bloodhound_neo4j_heap', e.target.value)} placeholder="512m" />
+              </Field>
+              <Field dense label="Timeout (seconds)" htmlFor="set-bloodhound-timeout" hint="0 = no time limit. A deep collect across a domain is long.">
+                <input id="set-bloodhound-timeout" type="number" min={0} className={inputCls} value={eng('bloodhound_timeout_seconds')} onChange={(e) => setEng('bloodhound_timeout_seconds', e.target.value)} />
+              </Field>
+              <Field dense label="Collect throttle (milliseconds)" htmlFor="set-bloodhound-throttle" hint="Blank uses the tool’s own default.">
+                <input id="set-bloodhound-throttle" type="number" min={0} className={inputCls} value={eng('bloodhound_collect_throttle_ms')} onChange={(e) => setEng('bloodhound_collect_throttle_ms', e.target.value)} placeholder="0" />
+              </Field>
+            </div>
+                        </EngineRow>
+              )}
+              {visibleEngineIds.has('engine-traceroute') && (
+                <EngineRow {...engineRowProps({ id: 'engine-traceroute', name: 'Traceroute', enabledKey: 'traceroute_enabled' })}>
+            <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+              Traffic path hop by hop: which routers packets pass through, who operates them,
+              and where delay or probe-reply loss appears. It <strong>sends probe packets</strong>{' '}
+              but logs in nowhere and exploits nothing, and it is <strong>off by default</strong>.
+              Public internet destinations stay off until you switch them on below, and even
+              then a run needs the <span className="font-mono text-xs">traceroute.run.public</span>{' '}
+              permission plus a typed confirmation naming the destination.
+            </p>
+            <div className="mt-3 grid gap-4 sm:grid-cols-2 [&>*]:min-w-0">
+              <label className="flex items-start gap-2 text-sm">
+                <input type="checkbox" className="mt-0.5 h-4 w-4 shrink-0 accent-teal-600" checked={engBool('traceroute_public_enabled')} onChange={(e) => setEngBool('traceroute_public_enabled', e.target.checked)} />
+                <span>
+                  <span className="block font-medium">Allow public destinations</span>
+                  <span className="block text-xs text-slate-500 dark:text-slate-400">Off by default. LAN destinations work without this.</span>
+                </span>
+              </label>
+              <Field dense label="Default probe type" htmlFor="set-traceroute-probe-type" hint="What the run form starts with. HTTP/HTTPS are TCP probes to ports 80/443 — no page is fetched.">
+                <select id="set-traceroute-probe-type" className={inputCls} value={eng('traceroute_default_probe_type')} onChange={(e) => setEng('traceroute_default_probe_type', e.target.value)}>
+                  <option value="icmp">ICMP</option>
+                  <option value="udp">UDP</option>
+                  <option value="tcp">TCP</option>
+                  <option value="http">HTTP (TCP/80)</option>
+                  <option value="https">HTTPS (TCP/443)</option>
+                  <option value="dns">DNS (port 53)</option>
+                </select>
+              </Field>
+              <Field dense label="Default max hops" htmlFor="set-traceroute-max-hops" hint="1–64.">
+                <input id="set-traceroute-max-hops" type="number" min={1} max={64} className={inputCls} value={eng('traceroute_default_max_hops')} onChange={(e) => setEng('traceroute_default_max_hops', e.target.value)} />
+              </Field>
+              <Field dense label="Default probes per hop" htmlFor="set-traceroute-probes" hint="1–200. More probes make loss and jitter more trustworthy.">
+                <input id="set-traceroute-probes" type="number" min={1} max={200} className={inputCls} value={eng('traceroute_default_probes_per_hop')} onChange={(e) => setEng('traceroute_default_probes_per_hop', e.target.value)} />
+              </Field>
+              <Field dense label="Default timeout (seconds)" htmlFor="set-traceroute-timeout" hint="0.2–5 seconds per probe.">
+                <input id="set-traceroute-timeout" type="number" min={0} step="0.1" className={inputCls} value={eng('traceroute_default_timeout_seconds')} onChange={(e) => setEng('traceroute_default_timeout_seconds', e.target.value)} />
+              </Field>
+              <Field dense label="Default probe interval (milliseconds)" htmlFor="set-traceroute-interval" hint="Gap between probes to the same destination.">
+                <input id="set-traceroute-interval" type="number" min={0} className={inputCls} value={eng('traceroute_default_interval_ms')} onChange={(e) => setEng('traceroute_default_interval_ms', e.target.value)} />
+              </Field>
+              <Field dense label="Default packet size (bytes)" htmlFor="set-traceroute-packet-size" hint="28–512 bytes.">
+                <input id="set-traceroute-packet-size" type="number" min={28} max={512} className={inputCls} value={eng('traceroute_default_packet_size')} onChange={(e) => setEng('traceroute_default_packet_size', e.target.value)} />
+              </Field>
+              <label className="flex items-start gap-2 text-sm">
+                <input type="checkbox" className="mt-0.5 h-4 w-4 shrink-0 accent-teal-600" checked={engBool('traceroute_paris_mode')} onChange={(e) => setEngBool('traceroute_paris_mode', e.target.checked)} />
+                <span>
+                  <span className="block font-medium">Paris mode by default</span>
+                  <span className="block text-xs text-slate-500 dark:text-slate-400">Keeps probes on one path where load balancing would mix parallel routes.</span>
+                </span>
+              </label>
+              <label className="flex items-start gap-2 text-sm">
+                <input type="checkbox" className="mt-0.5 h-4 w-4 shrink-0 accent-teal-600" checked={engBool('traceroute_reverse_dns')} onChange={(e) => setEngBool('traceroute_reverse_dns', e.target.checked)} />
+                <span>
+                  <span className="block font-medium">Reverse DNS names by default</span>
+                  <span className="block text-xs text-slate-500 dark:text-slate-400">Look up a name for each responding hop.</span>
+                </span>
+              </label>
             </div>
                         </EngineRow>
               )}
@@ -3045,7 +3439,7 @@ export default function Settings() {
                     </span>
                     {c.fingerprint && <span className="ml-2 font-mono text-xs text-slate-400">…{c.fingerprint}</span>}
                   </div>
-                  <Button type="button" variant="secondary" disabled={credTestBusy[c.id] || c.kind === 'ssh_password' || c.kind === 'firewall_api' || c.kind === 'snmp_v1v2c' || c.kind === 'snmp_v3' || c.kind === 'wmi'} title={c.kind === 'ssh_password' ? 'No connection probe exists for SSH logins yet' : c.kind === 'firewall_api' ? 'No connection probe exists for firewall API credentials yet — run a firewall discovery to test it' : c.kind === 'snmp_v1v2c' || c.kind === 'snmp_v3' ? 'No connection probe exists for SNMP credentials yet — run an SNMP discovery to test it' : c.kind === 'wmi' ? 'No connection probe exists for WMI logins yet — run a WMI discovery to test it' : undefined} onClick={() => void testCredential(c)}>
+                  <Button type="button" variant="secondary" disabled={credTestBusy[c.id] || c.kind === 'ssh_password' || c.kind.startsWith('firewall_') || c.kind === 'snmp_v1v2c' || c.kind === 'snmp_v3' || c.kind === 'wmi' || c.kind === 'netexec' || c.kind === 'bloodhound'} title={c.kind === 'ssh_password' ? 'No connection probe exists for SSH logins yet' : c.kind.startsWith('firewall_') ? 'No connection probe exists for firewall credentials yet — run a firewall discovery to test it' : c.kind === 'snmp_v1v2c' || c.kind === 'snmp_v3' ? 'No connection probe exists for SNMP credentials yet — run an SNMP discovery to test it' : c.kind === 'wmi' ? 'No connection probe exists for WMI logins yet — run a WMI discovery to test it' : c.kind === 'netexec' ? 'No connection probe exists for NetExec logins yet — run a NetExec Prove check to test it' : c.kind === 'bloodhound' ? 'No connection probe exists for BloodHound logins yet — run a BloodHound collect to test it' : undefined} onClick={() => void testCredential(c)}>
                     {credTestBusy[c.id] ? 'Testing…' : 'Test'}
                   </Button>
                   <Button type="button" variant="secondary" onClick={() => setCredDraft(credDraftFromRow(c))}>Edit</Button>
@@ -3100,13 +3494,13 @@ export default function Settings() {
                     </Field>
                   </>
                 )}
-                {(credDraft.kind === 'ssh_password' || credDraft.kind === 'snmp_v3' || credDraft.kind === 'wmi') && (
+                {(credDraft.kind === 'ssh_password' || credDraft.kind === 'snmp_v3' || credDraft.kind === 'wmi' || credDraft.kind === 'netexec' || credDraft.kind === 'bloodhound') && (
                   <>
                     <Field dense label="Username" htmlFor="cred-username" hint={credDraft.kind === 'ssh_password' ? 'The Linux account (an identifier, not a secret).' : credDraft.kind === 'snmp_v3' ? 'The SNMPv3 user name (an identifier, not a secret).' : 'The Windows account (an identifier, not a secret).'}>
-                      <input id="cred-username" className={inputCls} value={credDraft.username} onChange={(e) => setCredDraft({ ...credDraft, username: e.target.value })} autoComplete="off" placeholder={credDraft.kind === 'wmi' ? 'e.g. administrator' : 'e.g. mosnic'} />
+                      <input id="cred-username" className={inputCls} value={credDraft.username} onChange={(e) => setCredDraft({ ...credDraft, username: e.target.value })} autoComplete="off" placeholder={credDraft.kind === 'wmi' || credDraft.kind === 'netexec' || credDraft.kind === 'bloodhound' ? 'e.g. testuser' : 'e.g. mosnic'} />
                     </Field>
-                    {credDraft.kind === 'wmi' && (
-                      <Field dense label="Domain (optional)" htmlFor="cred-domain" hint="Windows/AD domain for the WMI account. Leave empty for a local account on the target.">
+                    {(credDraft.kind === 'wmi' || credDraft.kind === 'netexec' || credDraft.kind === 'bloodhound') && (
+                      <Field dense label="Domain (optional)" htmlFor="cred-domain" hint="Windows/AD domain for the account. Leave empty for a local account on the target.">
                         <input id="cred-domain" className={inputCls} value={credDraft.domain} onChange={(e) => setCredDraft({ ...credDraft, domain: e.target.value })} autoComplete="off" placeholder="e.g. HOME" />
                       </Field>
                     )}
@@ -3160,18 +3554,43 @@ export default function Settings() {
                     </select>
                   </Field>
                 )}
-                {credDraft.kind === 'firewall_api' && (
+                {FIREWALL_CRED_KINDS.includes(credDraft.kind) && (
                   <>
-                    <Field dense label="API key id" htmlFor="cred-username" hint="The OPNsense API key id (an identifier, not a secret).">
-                      <input id="cred-username" className={inputCls} value={credDraft.username} onChange={(e) => setCredDraft({ ...credDraft, username: e.target.value })} autoComplete="off" placeholder="e.g. 9f2c…" />
+                    <Field dense label={credDraft.kind === 'firewall_api' ? 'API key id' : credDraft.kind === 'firewall_watchguard' ? 'Access ID (read-only)' : 'Username'} htmlFor="cred-username" hint="An identifier, not a secret. Use a read-only account — MosNIC never changes firewall rules.">
+                      <input id="cred-username" className={inputCls} value={credDraft.username} onChange={(e) => setCredDraft({ ...credDraft, username: e.target.value })} autoComplete="off" />
                     </Field>
-                    <Field dense label="Base URL" htmlFor="cred-base-url" hint="The firewall's web address, e.g. https://192.168.1.1 — the API is called here.">
+                    <Field dense label="Base URL" htmlFor="cred-base-url" hint={credDraft.kind === 'firewall_watchguard' ? 'Regional WatchGuard Cloud API host, e.g. https://api.usa.cloud.watchguard.com' : credDraft.kind === 'firewall_checkpoint' ? 'Management server address (not the gateway).' : credDraft.kind === 'firewall_ftd' ? 'FMC address (FDM is a follow-on).' : "The firewall's web/API address, e.g. https://192.168.1.1"}>
                       <input id="cred-base-url" className={inputCls} value={credDraft.base_url} onChange={(e) => setCredDraft({ ...credDraft, base_url: e.target.value })} autoComplete="off" placeholder="https://192.168.1.1" />
                     </Field>
+                    {credDraft.kind === 'firewall_checkpoint' && (
+                      <Field dense label="Domain (MDS, optional)" htmlFor="cred-domain">
+                        <input id="cred-domain" className={inputCls} value={credDraft.domain} onChange={(e) => setCredDraft({ ...credDraft, domain: e.target.value })} autoComplete="off" />
+                      </Field>
+                    )}
+                    {credDraft.kind === 'firewall_watchguard' && (
+                      <>
+                        <Field dense label="Account ID" htmlFor="cred-account-id">
+                          <input id="cred-account-id" className={inputCls} value={credDraft.account_id} onChange={(e) => setCredDraft({ ...credDraft, account_id: e.target.value })} autoComplete="off" />
+                        </Field>
+                        <Field dense label="WatchGuard API key" htmlFor="cred-wg-api-key" hint="From WatchGuard Cloud → Administration → Managed Access (identifier).">
+                          <input id="cred-wg-api-key" className={inputCls} value={credDraft.wg_api_key} onChange={(e) => setCredDraft({ ...credDraft, wg_api_key: e.target.value })} autoComplete="off" />
+                        </Field>
+                      </>
+                    )}
+                    {credDraft.kind === 'firewall_meraki' && (
+                      <>
+                        <Field dense label="Organisation ID" htmlFor="cred-org-id">
+                          <input id="cred-org-id" className={inputCls} value={credDraft.organization_id} onChange={(e) => setCredDraft({ ...credDraft, organization_id: e.target.value })} autoComplete="off" />
+                        </Field>
+                        <Field dense label="Network ID (optional)" htmlFor="cred-network-id" hint="Leave blank to read every network the key can see.">
+                          <input id="cred-network-id" className={inputCls} value={credDraft.network_id} onChange={(e) => setCredDraft({ ...credDraft, network_id: e.target.value })} autoComplete="off" />
+                        </Field>
+                      </>
+                    )}
                   </>
                 )}
                 <Field
-                  label={credDraft.kind === 'prowler_aws' ? 'Secret access key' : credDraft.kind === 'prowler_azure' ? 'Client secret' : credDraft.kind === 'prowler_gcp' ? 'Service account JSON' : credDraft.kind === 'ssh_password' ? 'Password' : credDraft.kind === 'firewall_api' ? 'API secret' : credDraft.kind === 'snmp_v1v2c' ? 'Community string' : credDraft.kind === 'snmp_v3' ? 'Auth password' : credDraft.kind === 'wmi' ? 'Password' : 'API key'}
+                  label={credDraft.kind === 'prowler_aws' ? 'Secret access key' : credDraft.kind === 'prowler_azure' ? 'Client secret' : credDraft.kind === 'prowler_gcp' ? 'Service account JSON' : credDraft.kind === 'ssh_password' ? 'Password' : FIREWALL_CRED_KINDS.includes(credDraft.kind) ? 'Secret (API key / token / password)' : credDraft.kind === 'snmp_v1v2c' ? 'Community string' : credDraft.kind === 'snmp_v3' ? 'Auth password' : credDraft.kind === 'wmi' || credDraft.kind === 'netexec' || credDraft.kind === 'bloodhound' ? 'Password' : 'API key'}
                   htmlFor="cred-secret"
                   hint={credDraft.id ? 'Leave blank to keep the stored secret.' : 'Stored encrypted in the vault — never shown back.'}
                 >
@@ -3198,13 +3617,34 @@ export default function Settings() {
           <ConfirmDialog
             open={credDeleteTarget !== null}
             title="Delete credential?"
-            message={credDeleteTarget ? `Delete "${credDeleteTarget.name}"? ${credDeleteTarget.kind === 'ssh_password' ? 'SSH runs using this login will fail' : credDeleteTarget.kind === 'firewall_api' ? 'Firewall runs using this credential will fall back to SNMP/SSH collection' : credDeleteTarget.kind === 'snmp_v1v2c' || credDeleteTarget.kind === 'snmp_v3' ? 'SNMP runs using this credential will fail' : credDeleteTarget.kind === 'wmi' ? 'WMI runs using this login will fail' : 'Prowler or subfinder runs using it will fail'} — the credential cannot be recovered.` : ''}
+            message={credDeleteTarget ? `Delete "${credDeleteTarget.name}"? ${credDeleteTarget.kind === 'ssh_password' ? 'SSH runs using this login will fail' : credDeleteTarget.kind.startsWith('firewall_') ? 'Firewall runs using this credential will fall back to SNMP/SSH collection' : credDeleteTarget.kind === 'snmp_v1v2c' || credDeleteTarget.kind === 'snmp_v3' ? 'SNMP runs using this credential will fail' : credDeleteTarget.kind === 'wmi' ? 'WMI runs using this login will fail' : credDeleteTarget.kind === 'netexec' ? 'NetExec runs using this login will fail' : credDeleteTarget.kind === 'bloodhound' ? 'BloodHound collects using this login will fail' : 'Prowler or subfinder runs using it will fail'} — the credential cannot be recovered.` : ''}
             confirmLabel="Delete"
             onClose={() => setCredDeleteTarget(null)}
             onConfirm={() => { if (credDeleteTarget) void deleteCredential(credDeleteTarget) }}
           />
         </SectionCard>
-        <SectionCard title="RADIUS authentication" {...sectionProps('radius')}>
+        <SectionCard title="Authentication" {...sectionProps('authentication')} className="lg:col-span-2">
+          <h3 className="mb-2 text-sm font-semibold">Local sign-in</h3>
+          <p className="mb-2 text-sm text-slate-500 dark:text-slate-400">
+            Local accounts always work, even when every other method is down. This is the
+            fallback that keeps the admin account reachable — local is always tried last
+            and cannot be removed. A method that rejects ends sign-in; a method that is
+            unreachable falls through to the next one.
+          </p>
+          <div className="mb-6">
+            <h4 className="mb-2 text-sm font-medium">Method order</h4>
+            {authMethodOrder.map((method, i) => (
+              <div key={method} className="mb-1 flex items-center gap-2 text-sm">
+                <span className="w-24 font-medium">{method === 'radius' ? 'RADIUS' : method === 'tacacs' ? 'TACACS+' : 'Local'}</span>
+                <Button type="button" variant="ghost" disabled={method === 'local' || i === 0}
+                  onClick={() => moveAuthMethod(i, -1)}>Up</Button>
+                <Button type="button" variant="ghost" disabled={method === 'local' || i >= authMethodOrder.length - 2}
+                  onClick={() => moveAuthMethod(i, 1)}>Down</Button>
+                {method === 'local' && <span className="text-slate-500 dark:text-slate-400">(always last)</span>}
+              </div>
+            ))}
+          </div>
+          <h3 className="mb-2 border-t border-slate-200 pt-4 text-sm font-semibold dark:border-slate-700">RADIUS</h3>
           <label className="flex items-center gap-2 text-sm">
             <input type="checkbox" className="h-4 w-4 accent-teal-600" checked={radiusEnabled} onChange={(e) => setRadiusEnabled(e.target.checked)} />
             Enable RADIUS authentication
@@ -3285,6 +3725,164 @@ export default function Settings() {
               </p>
             )}
           </div>
+          <h3 className="mb-2 mt-6 border-t border-slate-200 pt-4 text-sm font-semibold dark:border-slate-700">TACACS+</h3>
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" className="h-4 w-4 accent-teal-600" checked={tacacsEnabled} onChange={(e) => setTacacsEnabled(e.target.checked)} />
+            Enable TACACS+ authentication
+          </label>
+          <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+            Users accepted by TACACS+ are auto-provisioned; if the server is unreachable,
+            sign-in falls through. TACACS+ body obfuscation is not encryption — run it on
+            a trusted LAN only. The shared secret is stored encrypted; leave the masked
+            value to keep it. If the app SECRET_KEY is rotated, re-enter it here.
+          </p>
+          <div className="mt-4 grid gap-4 sm:grid-cols-2 [&>*]:min-w-0">
+            <Field dense label="TACACS+ server" htmlFor="set-tacacs-host" hint="Hostname or IP of the TACACS+ server.">
+              <input id="set-tacacs-host" className={inputCls} value={tacacsHost} onChange={(e) => setTacacsHost(e.target.value)} placeholder="192.168.1.53" disabled={!tacacsEnabled} />
+            </Field>
+            <Field dense label="Port" htmlFor="set-tacacs-port" hint="Usually 49.">
+              <input id="set-tacacs-port" type="number" min={1} max={65535} className={inputCls} value={tacacsPort} onChange={(e) => setTacacsPort(Number(e.target.value))} disabled={!tacacsEnabled} />
+            </Field>
+            <Field dense label="Shared secret" htmlFor="set-tacacs-secret" hint="Leave the masked value to keep the stored secret.">
+              <input id="set-tacacs-secret" type="password" className={inputCls} value={tacacsSecret} onChange={(e) => setTacacsSecret(e.target.value)} autoComplete="off" disabled={!tacacsEnabled} />
+            </Field>
+            <Field dense label="Auth type" htmlFor="set-tacacs-auth-type" hint="PAP or ASCII. CHAP is not implemented.">
+              <select id="set-tacacs-auth-type" className={inputCls} value={tacacsAuthType} onChange={(e) => setTacacsAuthType(e.target.value)} disabled={!tacacsEnabled}>
+                <option value="pap">PAP</option>
+                <option value="ascii">ASCII</option>
+              </select>
+            </Field>
+            <div className="grid grid-cols-2 gap-4 [&>*]:min-w-0">
+              <Field dense label="Timeout (s)" htmlFor="set-tacacs-timeout" hint="Seconds to wait per attempt.">
+                <input id="set-tacacs-timeout" type="number" min={1} max={120} className={inputCls} value={tacacsTimeout} onChange={(e) => setTacacsTimeout(Number(e.target.value))} disabled={!tacacsEnabled} />
+              </Field>
+              <Field dense label="Retries" htmlFor="set-tacacs-retries" hint="Total attempts.">
+                <input id="set-tacacs-retries" type="number" min={1} max={10} className={inputCls} value={tacacsRetries} onChange={(e) => setTacacsRetries(Number(e.target.value))} disabled={!tacacsEnabled} />
+              </Field>
+            </div>
+            <Field dense label="Role attribute" htmlFor="set-tacacs-role-attr" hint="AV pair carrying the role, e.g. mosnic-role.">
+              <input id="set-tacacs-role-attr" className={inputCls} value={tacacsRoleAttr} onChange={(e) => setTacacsRoleAttr(e.target.value)} disabled={!tacacsEnabled} />
+            </Field>
+          </div>
+          <div className="mt-4">
+            <h4 className="mb-2 text-sm font-medium">Role mapping (role attribute value → MosNIC role)</h4>
+            {tacacsRoleMapRows.map((row, i) => (
+              <div key={i} className="mb-2 flex items-center gap-2">
+                <input className={inputCls} value={row.group} placeholder="Value, e.g. NetAdmins" disabled={!tacacsEnabled}
+                  onChange={(e) => setTacacsRoleMapRows(tacacsRoleMapRows.map((r, j) => (j === i ? { ...r, group: e.target.value } : r)))} />
+                <select className={inputCls} value={row.role} disabled={!tacacsEnabled}
+                  onChange={(e) => setTacacsRoleMapRows(tacacsRoleMapRows.map((r, j) => (j === i ? { ...r, role: e.target.value } : r)))}>
+                  {ROLES.map((r) => (<option key={r} value={r}>{ROLE_LABELS[r]}</option>))}
+                </select>
+                <Button type="button" variant="ghost" disabled={!tacacsEnabled}
+                  onClick={() => setTacacsRoleMapRows(tacacsRoleMapRows.filter((_, j) => j !== i))}>Remove</Button>
+              </div>
+            ))}
+            <Button type="button" variant="secondary" disabled={!tacacsEnabled}
+              onClick={() => setTacacsRoleMapRows([...tacacsRoleMapRows, { group: '', role: 'junior' }])}>Add mapping</Button>
+          </div>
+          <div className="mt-4">
+            <h4 className="mb-2 text-sm font-medium">priv-lvl mapping (fallback, only when mapped here)</h4>
+            {tacacsPrivMapRows.map((row, i) => (
+              <div key={i} className="mb-2 flex items-center gap-2">
+                <input className={inputCls} value={row.group} placeholder="priv-lvl, e.g. 15" disabled={!tacacsEnabled}
+                  onChange={(e) => setTacacsPrivMapRows(tacacsPrivMapRows.map((r, j) => (j === i ? { ...r, group: e.target.value } : r)))} />
+                <select className={inputCls} value={row.role} disabled={!tacacsEnabled}
+                  onChange={(e) => setTacacsPrivMapRows(tacacsPrivMapRows.map((r, j) => (j === i ? { ...r, role: e.target.value } : r)))}>
+                  {ROLES.map((r) => (<option key={r} value={r}>{ROLE_LABELS[r]}</option>))}
+                </select>
+                <Button type="button" variant="ghost" disabled={!tacacsEnabled}
+                  onClick={() => setTacacsPrivMapRows(tacacsPrivMapRows.filter((_, j) => j !== i))}>Remove</Button>
+              </div>
+            ))}
+            <Button type="button" variant="secondary" disabled={!tacacsEnabled}
+              onClick={() => setTacacsPrivMapRows([...tacacsPrivMapRows, { group: '', role: 'junior' }])}>Add mapping</Button>
+          </div>
+          <div className="mt-4">
+            <h4 className="mb-2 text-sm font-medium">Test connection</h4>
+            <p className="mb-2 text-sm text-slate-500 dark:text-slate-400">
+              Sends a real authentication attempt using the <em>saved</em> TACACS+ settings — save first if you changed them.
+            </p>
+            <div className="flex flex-wrap items-end gap-2">
+              <div className="min-w-36 flex-1">
+                <Field dense label="Test username" htmlFor="set-tacacs-test-user">
+                  <input id="set-tacacs-test-user" className={inputCls} value={tacacsTestUser} onChange={(e) => setTacacsTestUser(e.target.value)} autoComplete="off" />
+                </Field>
+              </div>
+              <div className="min-w-36 flex-1">
+                <Field dense label="Test password" htmlFor="set-tacacs-test-pass">
+                  <input id="set-tacacs-test-pass" type="password" className={inputCls} value={tacacsTestPass} onChange={(e) => setTacacsTestPass(e.target.value)} autoComplete="off" />
+                </Field>
+              </div>
+              <Button type="button" variant="secondary" disabled={tacacsTestBusy || !tacacsTestUser || !tacacsTestPass} onClick={testTacacs}>
+                {tacacsTestBusy ? 'Testing…' : 'Test connection'}
+              </Button>
+            </div>
+            {tacacsTestResult && (
+              <p className="mt-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-800" role="status">{tacacsTestResult}</p>
+            )}
+          </div>
+          <h3 className="mb-2 mt-6 border-t border-slate-200 pt-4 text-sm font-semibold dark:border-slate-700">Entra ID SSO</h3>
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" className="h-4 w-4 accent-teal-600" checked={entraEnabled} onChange={(e) => setEntraEnabled(e.target.checked)} />
+            Enable Microsoft sign-in (Entra ID SSO)
+          </label>
+          <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+            Register MosNIC as a single-tenant Web app in Entra with redirect URI
+            {' '}<span className="font-mono">{entraPublicBaseUrl.replace(/\/$/, '')}/auth/entra/callback</span>,
+            delegated openid/profile/email, and groupMembershipClaims set to SecurityGroup.
+            SSO needs HTTPS — Entra rejects http redirect URIs, so use the :8443 address
+            and trust its certificate once in your browser. The client secret is stored
+            encrypted; leave the masked value to keep it.
+          </p>
+          <div className="mt-4 grid gap-4 sm:grid-cols-2 [&>*]:min-w-0">
+            <Field dense label="Tenant ID" htmlFor="set-entra-tenant" hint="Directory (tenant) GUID from the app registration.">
+              <input id="set-entra-tenant" className={inputCls} value={entraTenantId} onChange={(e) => setEntraTenantId(e.target.value)} autoComplete="off" disabled={!entraEnabled} />
+            </Field>
+            <Field dense label="Client ID" htmlFor="set-entra-client" hint="Application (client) GUID.">
+              <input id="set-entra-client" className={inputCls} value={entraClientId} onChange={(e) => setEntraClientId(e.target.value)} autoComplete="off" disabled={!entraEnabled} />
+            </Field>
+            <Field dense label="Client secret" htmlFor="set-entra-secret" hint="Leave the masked value to keep the stored secret.">
+              <input id="set-entra-secret" type="password" className={inputCls} value={entraClientSecret} onChange={(e) => setEntraClientSecret(e.target.value)} autoComplete="off" disabled={!entraEnabled} />
+            </Field>
+            <Field dense label="Public base URL" htmlFor="set-entra-base" hint="Must match the redirect URI registered in Entra exactly.">
+              <input id="set-entra-base" className={inputCls} value={entraPublicBaseUrl} onChange={(e) => setEntraPublicBaseUrl(e.target.value)} autoComplete="off" disabled={!entraEnabled} />
+            </Field>
+          </div>
+          <div className="mt-4">
+            <h4 className="mb-2 text-sm font-medium">Role mapping (Entra group object ID → MosNIC role)</h4>
+            {entraRoleMapRows.map((row, i) => (
+              <div key={i} className="mb-2 flex items-center gap-2">
+                <input className={inputCls} value={row.group} placeholder="Group object ID (GUID)" disabled={!entraEnabled}
+                  onChange={(e) => setEntraRoleMapRows(entraRoleMapRows.map((r, j) => (j === i ? { ...r, group: e.target.value } : r)))} />
+                <select className={inputCls} value={row.role} disabled={!entraEnabled}
+                  onChange={(e) => setEntraRoleMapRows(entraRoleMapRows.map((r, j) => (j === i ? { ...r, role: e.target.value } : r)))}>
+                  {ROLES.map((r) => (<option key={r} value={r}>{ROLE_LABELS[r]}</option>))}
+                </select>
+                <Button type="button" variant="ghost" disabled={!entraEnabled}
+                  onClick={() => setEntraRoleMapRows(entraRoleMapRows.filter((_, j) => j !== i))}>Remove</Button>
+              </div>
+            ))}
+            <Button type="button" variant="secondary" disabled={!entraEnabled}
+              onClick={() => setEntraRoleMapRows([...entraRoleMapRows, { group: '', role: 'junior' }])}>Add mapping</Button>
+          </div>
+          <div className="mt-4">
+            <Button type="button" variant="secondary" disabled={entraTestBusy} onClick={testEntra}>
+              {entraTestBusy ? 'Testing…' : 'Test connection'}
+            </Button>
+            {entraTestResult && (
+              <p className="mt-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-800" role="status">{entraTestResult}</p>
+            )}
+          </div>
+          <h3 className="mb-2 mt-6 border-t border-slate-200 pt-4 text-sm font-semibold dark:border-slate-700">Two-factor authentication</h3>
+          <p className="mb-4 text-sm text-slate-500 dark:text-slate-400">
+            Roles listed here must have two-factor authentication (TOTP) enabled for
+            local-password sign-in. RADIUS, TACACS+ and Microsoft sign-ins skip MosNIC
+            TOTP — the external provider owns the second factor.
+          </p>
+          <Field dense label="Roles that require two-factor authentication" htmlFor="set-totp-roles" hint="Comma-separated role names, e.g. superadmin, senior. Leave empty to require it for nobody.">
+            <input id="set-totp-roles" className={inputCls} value={totpRequiredRoles} onChange={(e) => setTotpRequiredRoles(e.target.value)} placeholder="superadmin, senior" />
+          </Field>
         </SectionCard>
         <SectionCard title="Email / SMTP" {...sectionProps('email')}>
           <p className="mb-4 text-sm text-slate-500 dark:text-slate-400">
@@ -3401,6 +3999,111 @@ export default function Settings() {
               </span>
             </span>
           </label>
+          <div className="mt-6 border-t border-slate-200 pt-4 dark:border-slate-800 md:col-span-2">
+            <h3 className="mb-1 text-sm font-semibold">NetBox write-back (1.35.0)</h3>
+            <p className="mb-4 text-sm text-slate-500 dark:text-slate-400">
+              Write SNMP/CDP/LLDP discoveries back to NetBox. Off by default and review-first:
+              dry-run shows the diff, apply needs the approved diff. Sites/tenants are never
+              invented from a scan. Nothing is ever deleted.
+            </p>
+            <label className="mb-3 flex items-start gap-2 text-sm">
+              <input type="checkbox" className="mt-0.5 h-4 w-4 accent-teal-600" checked={netboxWb.netbox_writeback_enabled === 'true'} onChange={(e) => setWb('netbox_writeback_enabled', String(e.target.checked))} />
+              <span>Enable write-back (apply)<span className="block text-xs text-slate-500 dark:text-slate-400">While off, preflight/dry-run only read NetBox and apply is refused.</span></span>
+            </label>
+            <div className="grid gap-3 md:grid-cols-2">
+              <Field dense label="Mode" htmlFor="set-netbox-wb-mode" hint="Review: assisted bootstrap, apply needs the approved diff. Assisted: auto-apply only if that gate is on. Strict: existing catalogue only.">
+                <select id="set-netbox-wb-mode" className={inputCls} value={netboxWb.netbox_writeback_mode} onChange={(e) => setWb('netbox_writeback_mode', e.target.value)}>
+                  <option value="review">Review (recommended)</option>
+                  <option value="assisted">Assisted</option>
+                  <option value="strict">Strict existing-only</option>
+                </select>
+              </Field>
+              <Field dense label="Write URL (optional)" htmlFor="set-netbox-write-url" hint="Empty reuses the system NetBox URL above.">
+                <input id="set-netbox-write-url" className={inputCls} value={netboxWb.netbox_write_url} onChange={(e) => setWb('netbox_write_url', e.target.value)} placeholder="http://192.168.1.17:8000" />
+              </Field>
+              <Field dense label="Write token" htmlFor="set-netbox-write-token" hint="Separate least-privilege token (view/add/change, no delete). Shown as ******** when saved; never returned.">
+                <input id="set-netbox-write-token" type="password" className={inputCls} value={netboxWb.netbox_write_token} onChange={(e) => setWb('netbox_write_token', e.target.value)} placeholder="NetBox write token" autoComplete="off" />
+              </Field>
+              <Field dense label="Tag name" htmlFor="set-netbox-wb-tag-name">
+                <input id="set-netbox-wb-tag-name" className={inputCls} value={netboxWb.netbox_writeback_tag_name} onChange={(e) => setWb('netbox_writeback_tag_name', e.target.value)} />
+              </Field>
+              <Field dense label="Tag slug" htmlFor="set-netbox-wb-tag-slug" hint="Lowercase letters, digits and hyphens. Union-applied; existing tags are kept.">
+                <input id="set-netbox-wb-tag-slug" className={inputCls} value={netboxWb.netbox_writeback_tag_slug} onChange={(e) => setWb('netbox_writeback_tag_slug', e.target.value)} />
+              </Field>
+              <Field dense label="Default site name" htmlFor="set-netbox-wb-site-name">
+                <input id="set-netbox-wb-site-name" className={inputCls} value={netboxWb.netbox_writeback_default_site_name} onChange={(e) => setWb('netbox_writeback_default_site_name', e.target.value)} placeholder="Home" />
+              </Field>
+              <Field dense label="Default site slug" htmlFor="set-netbox-wb-site-slug">
+                <input id="set-netbox-wb-site-slug" className={inputCls} value={netboxWb.netbox_writeback_default_site_slug} onChange={(e) => setWb('netbox_writeback_default_site_slug', e.target.value)} placeholder="home" />
+              </Field>
+              <Field dense label="Default tenant name (optional)" htmlFor="set-netbox-wb-tenant-name" hint="Empty = no tenant. Never invented.">
+                <input id="set-netbox-wb-tenant-name" className={inputCls} value={netboxWb.netbox_writeback_default_tenant_name} onChange={(e) => setWb('netbox_writeback_default_tenant_name', e.target.value)} />
+              </Field>
+              <Field dense label="Default tenant slug" htmlFor="set-netbox-wb-tenant-slug">
+                <input id="set-netbox-wb-tenant-slug" className={inputCls} value={netboxWb.netbox_writeback_default_tenant_slug} onChange={(e) => setWb('netbox_writeback_default_tenant_slug', e.target.value)} />
+              </Field>
+              <Field dense label="Default role name" htmlFor="set-netbox-wb-role-name">
+                <input id="set-netbox-wb-role-name" className={inputCls} value={netboxWb.netbox_writeback_default_role_name} onChange={(e) => setWb('netbox_writeback_default_role_name', e.target.value)} />
+              </Field>
+              <Field dense label="Default role slug" htmlFor="set-netbox-wb-role-slug">
+                <input id="set-netbox-wb-role-slug" className={inputCls} value={netboxWb.netbox_writeback_default_role_slug} onChange={(e) => setWb('netbox_writeback_default_role_slug', e.target.value)} />
+              </Field>
+              <Field dense label="Placeholder manufacturer" htmlFor="set-netbox-wb-mfr">
+                <input id="set-netbox-wb-mfr" className={inputCls} value={netboxWb.netbox_writeback_placeholder_manufacturer} onChange={(e) => setWb('netbox_writeback_placeholder_manufacturer', e.target.value)} />
+              </Field>
+              <Field dense label="Placeholder device type" htmlFor="set-netbox-wb-type">
+                <input id="set-netbox-wb-type" className={inputCls} value={netboxWb.netbox_writeback_placeholder_device_type} onChange={(e) => setWb('netbox_writeback_placeholder_device_type', e.target.value)} />
+              </Field>
+              <Field dense label="Placeholder platform (optional)" htmlFor="set-netbox-wb-platform" hint="Empty = omit platform when unknown.">
+                <input id="set-netbox-wb-platform" className={inputCls} value={netboxWb.netbox_writeback_placeholder_platform} onChange={(e) => setWb('netbox_writeback_placeholder_platform', e.target.value)} />
+              </Field>
+              <Field dense label="Placeholder manufacturer slug" htmlFor="set-netbox-wb-mfr-slug" hint="Empty = derived from the name.">
+                <input id="set-netbox-wb-mfr-slug" className={inputCls} value={netboxWb.netbox_writeback_placeholder_manufacturer_slug} onChange={(e) => setWb('netbox_writeback_placeholder_manufacturer_slug', e.target.value)} />
+              </Field>
+              <Field dense label="Placeholder device type slug" htmlFor="set-netbox-wb-type-slug" hint="Empty = derived from the name.">
+                <input id="set-netbox-wb-type-slug" className={inputCls} value={netboxWb.netbox_writeback_placeholder_device_type_slug} onChange={(e) => setWb('netbox_writeback_placeholder_device_type_slug', e.target.value)} />
+              </Field>
+              <Field dense label="Placeholder platform slug" htmlFor="set-netbox-wb-platform-slug" hint="Empty = derived from the name.">
+                <input id="set-netbox-wb-platform-slug" className={inputCls} value={netboxWb.netbox_writeback_placeholder_platform_slug} onChange={(e) => setWb('netbox_writeback_placeholder_platform_slug', e.target.value)} />
+              </Field>
+            </div>
+            <div className="mt-4">
+              <h4 className="mb-1 text-sm font-semibold">What to write back</h4>
+              <p className="mb-2 text-xs text-slate-500 dark:text-slate-400">
+                Pick the discovery/inventory object types to write back. Prerequisites are
+                auto-included — for example IP addresses also write their interfaces and
+                devices, and cables also write both endpoint interfaces and any
+                neighbour-only device.
+              </p>
+              <NetBoxObjectTypes
+                value={netboxWb.netbox_writeback_object_types}
+                legacy={{
+                  prefix_bootstrap: netboxWb.netbox_writeback_prefix_bootstrap === 'true',
+                  neighbour_creation: netboxWb.netbox_writeback_neighbour_creation === 'true',
+                  cable_creation: netboxWb.netbox_writeback_cable_creation === 'true',
+                }}
+                onChange={(value) => {
+                  const effective = effectiveObjectTypes(parseObjectTypes(value) ?? [])
+                  setNetboxWb((prev) => ({
+                    ...prev,
+                    netbox_writeback_object_types: value,
+                    netbox_writeback_prefix_bootstrap: String(effective.includes('prefixes')),
+                    netbox_writeback_neighbour_creation: String(effective.includes('neighbours')),
+                    netbox_writeback_cable_creation: String(effective.includes('cables')),
+                  }))
+                }}
+              />
+            </div>
+            {([
+              ['netbox_writeback_use_default_site', 'Use the default site for unmapped devices'],
+              ['netbox_writeback_auto_apply', 'Auto-apply gate (assisted mode only)'],
+            ] as [string, string][]).map(([key, label]) => (
+              <label key={key} className="mt-2 flex items-start gap-2 text-sm">
+                <input type="checkbox" className="mt-0.5 h-4 w-4 accent-teal-600" checked={netboxWb[key] === 'true'} onChange={(e) => setWb(key, String(e.target.checked))} />
+                <span>{label}</span>
+              </label>
+            ))}
+          </div>
         </SectionCard>
         <SectionCard title="Syslog / SIEM" {...sectionProps('syslog')}>
           <p className="mb-4 text-sm text-slate-500 dark:text-slate-400">
@@ -3659,8 +4362,11 @@ export default function Settings() {
           <div className="mt-6 border-t border-slate-200 pt-4 dark:border-slate-700">
             <h3 className="mb-2 text-sm font-medium">CVE watch list</h3>
             <p className="mb-2 text-sm text-slate-500 dark:text-slate-400">
-              Vendors and products to watch. The nightly update checks NVD for new CVEs matching these and alerts you
-              — the same alerts as any other new finding. Matching a CVE against the exact version on one of your
+              Shared vendors and products that create alerts. The nightly update checks NVD for new CVEs matching
+              these and alerts you — the same alerts as any other new finding. Each user can also choose their own
+              vendors and technologies on the CVE watch page to see only related CVEs in their feed; that personal
+              selection and their personal page filters (dates, keywords, severity) do not change these shared alerts. CVE watch works while the threat-intelligence feeds above are off —
+              it reads NVD, not those feeds. Matching a CVE against the exact version on one of your
               devices is a later step, not this one.
             </p>
             {cveWatchList.length === 0 ? (
@@ -3692,13 +4398,33 @@ export default function Settings() {
                       }
                     }}
                     placeholder="e.g. Cisco IOS"
-                    disabled={!iocEnabled}
                   />
                 </Field>
               </div>
               <Button type="button" variant="secondary" disabled={!cveWatchDraft.trim()} onClick={addCveWatchEntry}>
                 Add to watch list
               </Button>
+            </div>
+            <div className="mt-4 max-w-md">
+              <Field
+                dense
+                label="Minimum severity for CVE watch alerts"
+                htmlFor="set-cve-watch-min-severity"
+                hint="This floor affects alerts only — the CVE watch feed still shows every severity. CVEs below the floor are recorded and shown, just never alerted, and lowering the floor later never sends alerts for CVEs already seen."
+              >
+                <select
+                  id="set-cve-watch-min-severity"
+                  className={inputCls}
+                  value={cveWatchMinSeverity}
+                  onChange={(e) => setCveWatchMinSeverity(e.target.value)}
+                >
+                  <option value="none">None — alert on every new CVE</option>
+                  <option value="low">Low and above</option>
+                  <option value="medium">Medium and above</option>
+                  <option value="high">High and above</option>
+                  <option value="critical">Critical only</option>
+                </select>
+              </Field>
             </div>
           </div>
         </SectionCard>
@@ -4216,31 +4942,23 @@ export default function Settings() {
         )}
         </fieldset>
       </form>
-      {/* 1.25.0 (D1): one "Two-factor authentication" card with two
-          labelled halves — the system policy (which roles must use
-          it, saved via saveSection('totp')) and the signed-in user's
-          own setup (TotpSection, unchanged). The halves keep their
-          separate save paths and gates: the policy half only renders
-          for users who may edit settings. The card reuses collapse
-          id 'totp', so a stored preference for the old roles card
-          carries over, and it joins the collapse-all lists through
-          SECTION_IDS. It sits outside the form (half of it is
-          per-user, not a system setting) and must not be submitted
-          by the page-level Save settings. */}
-      {(!filtering || matchesSection('totp')) && (
+      {/* 1.36.0: the TOTP role policy moved into the unified
+          Authentication section; this card keeps only the signed-in
+          user's own setup (per-user, outside the form). */}
+      {(!filtering || matchesSection('authentication')) && (
       <div className="mt-4">
-        <Card id="section-totp" className="scroll-mt-20 p-5">
+        <Card id="section-totp-own" className="scroll-mt-20 p-5">
           <div className="mb-4 flex items-start gap-3">
             <button
               type="button"
-              onClick={() => toggleSection('totp')}
-              aria-expanded={!effectiveCollapsed('totp')}
-              aria-label={effectiveCollapsed('totp') ? 'Expand Two-factor authentication' : 'Collapse Two-factor authentication'}
-              title={effectiveCollapsed('totp') ? 'Expand Two-factor authentication' : 'Collapse Two-factor authentication'}
+              onClick={() => toggleSection('totp-own')}
+              aria-expanded={!effectiveCollapsed('totp-own')}
+              aria-label={effectiveCollapsed('totp-own') ? 'Expand Two-factor authentication — your setup' : 'Collapse Two-factor authentication — your setup'}
+              title={effectiveCollapsed('totp-own') ? 'Expand Two-factor authentication — your setup' : 'Collapse Two-factor authentication — your setup'}
               className="flex min-w-0 items-center gap-2 text-left"
             >
               <svg
-                className={`h-4 w-4 shrink-0 text-slate-500 transition-transform dark:text-slate-400 ${effectiveCollapsed('totp') ? '' : 'rotate-90'}`}
+                className={`h-4 w-4 shrink-0 text-slate-500 transition-transform dark:text-slate-400 ${effectiveCollapsed('totp-own') ? '' : 'rotate-90'}`}
                 fill="none"
                 viewBox="0 0 24 24"
                 stroke="currentColor"
@@ -4251,41 +4969,12 @@ export default function Settings() {
               >
                 <path d="M9 6l6 6-6 6" />
               </svg>
-              <h2 className="text-base font-semibold">Two-factor authentication</h2>
+              <h2 className="text-base font-semibold">Two-factor authentication — your setup</h2>
             </button>
           </div>
-          {!effectiveCollapsed('totp') && (
-            <div className="space-y-6">
-              {canEdit && (
-                <div>
-                  <h3 className="mb-2 text-sm font-semibold">Who has to use it</h3>
-                  <p className="mb-4 text-sm text-slate-500 dark:text-slate-400">
-                    Roles listed here must have two-factor authentication (TOTP) enabled before they can
-                    finish signing in — a user in a listed role without TOTP gets a setup prompt at
-                    sign-in instead of a session. Leave it empty and TOTP stays opt-in for everyone.
-                  </p>
-                  <Field dense label="Roles that require two-factor authentication" htmlFor="set-totp-roles" hint="Comma-separated role names, e.g. superadmin, senior. Leave empty to require it for nobody.">
-                    <input id="set-totp-roles" className={inputCls} value={totpRequiredRoles} onChange={(e) => setTotpRequiredRoles(e.target.value)} placeholder="superadmin, senior" />
-                  </Field>
-                  <div className="mt-3 flex items-center gap-3">
-                    <Button type="button" variant="secondary" disabled={!!sectionBusy['totp']} onClick={() => void saveSection('totp')}>
-                      {sectionBusy['totp'] ? 'Saving…' : 'Save'}
-                    </Button>
-                    {sectionFeedback['totp'] && (
-                      <p
-                        role={sectionFeedback['totp'].kind === 'error' ? 'alert' : 'status'}
-                        className={sectionFeedback['totp'].kind === 'error' ? 'text-sm text-red-600 dark:text-red-400' : 'text-sm text-emerald-700 dark:text-emerald-400'}
-                      >
-                        {sectionFeedback['totp'].text}
-                      </p>
-                    )}
-                  </div>
-                </div>
-              )}
-              <div>
-                <h3 className="mb-2 text-sm font-semibold">Your own setup</h3>
-                <TotpSection bare />
-              </div>
+          {!effectiveCollapsed('totp-own') && (
+            <div>
+              <TotpSection bare />
             </div>
           )}
         </Card>

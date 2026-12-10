@@ -10,11 +10,11 @@ ConfigDrift / PatchTracking already did; Correlation and Flow gain
 it here). Global search never hides a page for being off.
 
 D2 (Mo 2026-12-05: "Single"): ONE dashboard tab labelled "Deep
-Discovery" holding exactly the three 1.30.0 summary widgets
-(config-drift-summary, syslog-ingest, flow-summary) — no per-method
-tabs, no per-method widgets. Registry stays at 38 widgets for the
-Deep Discovery tab itself; 1.30.5 adds four traffic widgets
-(scope "all", NOT deep-discovery), so the registry is 42.
+Discovery" holding the scoped summary widgets — no per-method tabs.
+Originally the three 1.30.0 widgets; 1.30.5 added four traffic
+widgets (scope "all", NOT deep-discovery) and 1.30.20 added the
+seven remaining Deep Discovery methods plus threat-feeds/network-map
+(scope "all"), so the tab holds ten widgets and the registry is 51.
 """
 import json
 import re
@@ -144,25 +144,29 @@ def test_correlation_and_flow_pages_show_disabled_banner():
 def test_deep_discovery_tab_in_registry():
     assert TAB_ORDER[-1] == "deep-discovery"
     assert TAB_LABELS["deep-discovery"] == "Deep Discovery"
-    assert len(TAB_ORDER) == 14
-    # Registry count is unchanged: no engine-deep-discovery-summary
-    # widget was invented for the group tab. 1.30.5 adds four traffic
-    # widgets (scope "all"), so the registry is 38 + 4 = 42 — the
-    # Deep Discovery tab itself still holds exactly the three 1.30.0
-    # widgets below.
-    assert len(WIDGETS) == 42
+    assert len(TAB_ORDER) == 17
+    # No engine-deep-discovery-summary widget was invented for the
+    # group tab. 1.30.20: registry is 51 and the tab holds ten
+    # scoped widgets (the three 1.30.0 + seven methods).
+    assert len(WIDGETS) == 57
     assert "engine-deep-discovery-summary" not in WIDGET_BY_KEY
-    # Exactly the three 1.30.0 widgets are assigned to the tab.
     assert set(DEEP_DISCOVERY_WIDGETS) == {
-        "config-drift-summary", "syslog-ingest", "flow-summary"}
+        "config-drift-summary", "syslog-ingest", "flow-summary",
+        "neighbours-summary", "firewall-summary", "sweep-summary",
+        "wmi-summary", "zeroconf-summary", "banner-summary",
+        "correlation-summary"}
     for key in DEEP_DISCOVERY_WIDGETS:
         assert WIDGET_BY_KEY[key]["scope"] == "deep-discovery", key
     assert sorted(w["key"] for w in WIDGETS
                   if w.get("scope") == "deep-discovery") == sorted(DEEP_DISCOVERY_WIDGETS)
-    # The tab's engines/permissions are the three widgets' engines.
-    assert DEEP_DISCOVERY_ENGINES == ("config_drift", "syslog_ingest", "flow")
+    # The tab's engines/permissions are the ten widgets' engines.
+    assert DEEP_DISCOVERY_ENGINES == (
+        "config_drift", "syslog_ingest", "flow", "neighbours",
+        "firewall", "sweep", "wmi", "zeroconf", "banner", "correlation")
     assert DEEP_DISCOVERY_PERMISSIONS == (
-        "config_drift.view", "syslog_ingest.view", "flow.view")
+        "config_drift.view", "syslog_ingest.view", "flow.view",
+        "neighbours.view", "firewall.view", "sweep.view", "wmi.view",
+        "zeroconf.view", "banner.view", "correlation.view")
 
 
 def test_frontend_tab_and_widget_scopes():
@@ -178,7 +182,7 @@ def test_frontend_tab_and_widget_scopes():
 
 
 def test_deep_discovery_widgets_visible_on_its_tab(client, auth_headers):
-    # Save a tab layout showing exactly the three widgets, then the
+    # Save a tab layout showing exactly the ten widgets, then the
     # widgets endpoint for the tab lists them visible — and a KPI
     # (Global scope) can never render there.
     r = client.put("/api/v1/my-settings", json={"dashboard_tabs": {
@@ -192,7 +196,7 @@ def test_deep_discovery_widgets_visible_on_its_tab(client, auth_headers):
                    params={"tab": "deep-discovery"}, headers=auth_headers)
     assert r.status_code == 200, r.text
     widgets = {w["key"]: w for w in r.json()["widgets"]}
-    assert len(widgets) == 42  # + 4 traffic widgets (1.30.5, scope "all")
+    assert len(widgets) == 57  # 1.30.20 registry
     for key in DEEP_DISCOVERY_WIDGETS:
         assert widgets[key]["visible"] is True, key
         assert widgets[key]["scope"] == "deep-discovery", key
@@ -213,10 +217,14 @@ def test_deep_discovery_tab_rejects_other_widgets_layout(client, auth_headers):
 
 
 def test_deep_discovery_tab_row_in_dashboard_tabs(client, auth_headers):
-    # All three engines off: no Deep Discovery row (only Global).
+    # All ten engines off: no Deep Discovery row (only Global).
     # 1.30.5: the flow engine's toggle is traffic_enabled, not the
     # dormant flow_enabled row (one-toggle reconciliation).
-    for key in ("config_drift_enabled", "syslog_ingest_enabled", "traffic_enabled"):
+    for key in ("config_drift_enabled", "syslog_ingest_enabled",
+                "traffic_enabled", "neighbours_enabled",
+                "firewall_enabled", "sweep_enabled", "wmi_enabled",
+                "zeroconf_enabled", "banner_enabled",
+                "correlation_enabled"):
         _enable(client, auth_headers, key, False)
     r = client.get("/api/v1/dashboard/tabs", headers=auth_headers)
     assert r.status_code == 200, r.text

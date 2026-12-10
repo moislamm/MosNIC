@@ -38,6 +38,11 @@ CHART_KEYS = [
     # traffic-over-time, which is graphical.
     "traffic-top-talkers", "traffic-top-apps",
     "traffic-over-time", "traffic-top-domains",
+    # 1.30.20: patch/drift/syslog/flow gain a chart (all three
+    # modes) but keep the stats default — dashboards do not change
+    # uninvited.
+    "patch-status", "config-drift-summary", "syslog-ingest",
+    "flow-summary",
 ]
 KPI_KEYS = [
     "kpi-total-devices", "kpi-active-hosts", "kpi-open-ports",
@@ -77,8 +82,13 @@ def test_registry_chart_widgets_offer_all_three_modes():
         # "both" default is deliberate: top talkers/apps/domains pair
         # their numbers (device links, bytes) with the chart, and a
         # graphical-only default would hide the numbers the widget
-        # exists for.
-        assert widget_default_display(WIDGET_BY_KEY[key]) in ("graphical", "both")
+        # exists for. The 1.30.20 four keep stats (see CHART_KEYS).
+        if key in ("patch-status", "config-drift-summary",
+                   "syslog-ingest", "flow-summary"):
+            assert widget_default_display(WIDGET_BY_KEY[key]) == "stats"
+        else:
+            assert widget_default_display(
+                WIDGET_BY_KEY[key]) in ("graphical", "both")
 
 
 def test_registry_posture_offers_all_three_modes_default_both():

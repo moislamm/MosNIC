@@ -106,4 +106,26 @@ BEAT_SCHEDULE = {
         "task": "worker.celery_app.resume_flow_listeners",
         "schedule": 300.0,
     },
+    # Master Scan poller (1.30.11, brief §1.2): every 60 seconds —
+    # the state machine that advances master runs. Mirrored in
+    # worker/celery_app.py — keep both in sync.
+    "check-master-scans-every-minute": {
+        "task": "worker.celery_app.check_master_scans",
+        "schedule": 60.0,
+    },
+    # Geo location data (1.30.14): monthly DB-IP Lite download on
+    # the 5th at 04:00 — editions are dated by month and appear
+    # early in the month, so the 5th leaves margin; the task falls
+    # back to the previous month on a 404. Mirrored in
+    # worker/celery_app.py — keep both in sync.
+    # NetBox write-back schedule (1.35.9): every 60s, OFF and
+    # dry-run-only by default. Mirrored in worker/celery_app.py.
+    "check-netbox-writeback-schedule-every-minute": {
+        "task": "worker.celery_app.check_netbox_writeback_schedule",
+        "schedule": 60.0,
+    },
+    "refresh-geo-data-monthly": {
+        "task": "worker.celery_app.refresh_geo_data",
+        "schedule": crontab(day_of_month=5, hour=4, minute=0),
+    },
 }

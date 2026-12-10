@@ -10,11 +10,10 @@ delete or reorder a rule in this release:
 
 Fingerprinting first — never trust the user's word alone. Vendor
 detection is explicit; an unknown firewall stays "unknown", never
-a guessed vendor. Supported in v1: OPNsense only. pfSense, ASA,
-FortiGate, PAN-OS, SRX, Check Point, Sophos, SonicWall,
-WatchGuard, nft/iptables hosts (incl. AegisFW) and Windows
-Firewall are future/out-of-v1 — no runner, parser, table, RBAC key
-or report is built for them here.
+a guessed vendor. Supported: OPNsense, Palo Alto, FortiOS, ASA, FTD (FMC), SRX,
+Check Point, Sophos, SonicWall, WatchGuard (cloud), Meraki MX and
+pfSense — one engine, no new RBAC keys. nft/iptables hosts (incl.
+AegisFW) and Windows Firewall remain out of scope.
 
 Analysis, not just a dump: overly permissive rules (any-any,
 management from WAN), disabled rules still present, shadowed /
@@ -38,7 +37,7 @@ from sqlalchemy.orm import Session
 
 from ..models import FirewallNat, FirewallObject, FirewallRule, FirewallVpn
 
-SUPPORTED_VENDOR = "opnsense"
+SUPPORTED_VENDOR = "opnsense"  # legacy default; see scanner/firewall_vendors
 MGMT_PORTS = {"22", "443", "8443", "3389", "5900"}
 ANY_VALUES = {"any", "0.0.0.0/0", "::/0", "*", ""}
 
@@ -100,12 +99,11 @@ def _net_covers(earlier, later) -> bool:
 def fingerprint_firewall(sysdescr: str | None = None,
                          http_title: str | None = None,
                          open_ports: list | None = None) -> str:
-    """'opnsense' when the evidence names OPNsense, else 'unknown'.
-    An unknown firewall is an explicit state, never a guessed vendor."""
-    hay = f"{sysdescr or ''} {http_title or ''}".lower()
-    if "opnsense" in hay:
-        return "opnsense"
-    return "unknown"
+    """The vendor slug the evidence names, else 'unknown'. An
+    unknown firewall is an explicit state, never a guessed vendor."""
+    from scanner.firewall_vendors import fingerprint_vendor
+    return fingerprint_vendor(sysdescr=sysdescr,
+                              http_title=http_title) or "unknown"
 
 
 # ---------------------------------------------------------------------------
@@ -490,9 +488,12 @@ def firewall_topology(db: Session, device_id) -> dict:
             .filter(FirewallVpn.device_id == device_id).all())
     rules = (db.query(FirewallRule)
              .filter(FirewallRule.device_id == device_id).count())
+    vendor_row = (db.query(FirewallRule.vendor)
+                  .filter(FirewallRule.device_id == device_id,
+                          FirewallRule.vendor.isnot(None)).first())
     return {
         "device_id": str(device_id),
-        "vendor": SUPPORTED_VENDOR,
+        "vendor": (vendor_row[0] if vendor_row else SUPPORTED_VENDOR),
         "zones": [{"vlan_id": vlan, "interfaces": names}
                   for vlan, names in sorted(
                       zones.items(), key=lambda kv: str(kv[0]))],

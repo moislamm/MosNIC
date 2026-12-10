@@ -503,7 +503,7 @@ def test_findings_api_contract(client, auth_headers):
                       "zeroconf": 0, "banner": 0, "flow": 0,
                       "firewall-rules": 0, "firewall-nat": 0,
                       "firewall-vpn": 0, "correlation": 0},
-        "with_cve": 1,
+        "with_cve": 1, "full_mode": 0,
         "by_host": [{"host": "192.168.1.10", "device_id": dev_id, "count": 2},
                     {"host": "192.168.1.11", "device_id": None, "count": 1}]}, r.text
     r = client.get(f"/api/v1/findings/summary?device_id={dev_id}", headers=auth_headers)
@@ -517,7 +517,7 @@ def test_findings_api_contract(client, auth_headers):
                                       "zeroconf": 0, "banner": 0, "flow": 0,
                                       "firewall-rules": 0, "firewall-nat": 0,
                                       "firewall-vpn": 0, "correlation": 0},
-                        "with_cve": 1,
+                        "with_cve": 1, "full_mode": 0,
                         "by_host": [{"host": "192.168.1.10", "device_id": dev_id, "count": 2}]}
     # Per-scan and per-device endpoints.
     r = client.get(f"/api/v1/scans/{scan_id}/findings", headers=auth_headers)
